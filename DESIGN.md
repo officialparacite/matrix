@@ -60,6 +60,7 @@ Matrix is a node canvas for bash in Herdr, modeled on the Grid in Bitwig Studio.
     pins/        pinned cable data (kept in git: they work as tests)
     picks/       recorded picks from interactive nodes
     nodes/       user nodes saved for this project only
+    notes.json   notes on this project's nodes (kept in git: they're its help)
     cache/       kept output from the last runs
     .gitignore   contains: cache/
   ```
@@ -178,7 +179,7 @@ Labels aren't types. Nobody needs the words stream, value, list or status. Peopl
 4. **Writing:** the bash it produces from its fields.
 5. **Reading:** the bash it recognizes, so explode can turn text back into this node.
 6. **Exit codes:** what each one means. For grep, 0 means it found lines, 1 means it found none, and 2 means it failed.
-7. **Help:** what the node does in plain words, what each field and switch does, and a small example.
+7. **Help:** the node's notes (4.8): what it does in plain words and what each field, switch and port does, plus a small example.
 
 Every later feature uses these seven:
 - Previews and pins rerun only pure nodes.
@@ -253,7 +254,7 @@ input = ["error a", "Error b", "ok"]
 - **A new Keep lines works at once:** with no text it writes `grep ''`, which keeps every line, so the node shows data the moment it lands.
 - **`read`** says which bash this node recognizes. A flag it doesn't list makes that command a plain Command node instead.
 - **`[exit]`** feeds the error reports. grep's 1 isn't a failure.
-- **F1 help's arrows** use each port's and each field's `help`.
+- **`summary` and each `help` are the node's notes** (4.8). F1 help's arrows show them.
 - **The example's output isn't stored.** matrix-core works it out by running the node on the example input.
 
 ### 4.4 Families and help
@@ -280,7 +281,7 @@ example   in:  error a        out:  error a
 
 **Recommended:**
 - **The copy is live.** It's the real node, drawn by the same code as the canvas. Untick ignore case in the help window and the node on the canvas changes too, and the example's output drops to just `error a`.
-- **The arrows cover every part:** each field and switch, each port, and the bash under the node. They're drawn the same way as cables.
+- **The arrows cover every part:** each field and switch, each port, and the bash under the node. They're drawn the same way as cables. Each arrow's text is that part's note (4.8).
 - **The example runs on real data where it's safe.** For a pure node with data on its cables, the example runs on that data. Other nodes show their example without running it.
 - **There's a second way in.** A small ? on the selected node opens the same window. On a Mac keyboard, F1 dims the screen unless you hold fn, so F1 can't be the only way.
 - **With nothing selected,** F1 opens Matrix's key list, the same as F1 in RAM's Files.
@@ -299,7 +300,7 @@ example   in:  error a        out:  error a
 - **Files** (change the world): Write, Append, Copy, Move, Rename, Delete, Make folder.
 - **Network** (changes the world): Send, Run on another machine.
 - **Interactive** (needs a person): Pick, Ask, Confirm, Edit, Page.
-- **Display** (like Bitwig's Oscilloscope): Peek at a cable, Note, and Check, which stops the run when data doesn't match.
+- **Display** (like Bitwig's Oscilloscope): Peek at a cable, and Check, which stops the run when data doesn't match. Notes aren't nodes: they sit on nodes (4.8).
 - **Structure:** Script node, Command, Sub-grid, Module, Inside folder.
 
 Inside folder is a frame around nodes that run in another folder. In bash it's `( cd "dir" && ... )`. It makes `cd` visible: a bare `cd` changes the folder for everything after it, and no cable can show that.
@@ -353,6 +354,7 @@ Inside folder is a frame around nodes that run in another folder. In bash it's `
   - From a script: select some nodes, choose Save as node, name it, and tick which fields show on the new node.
   - From scratch: add an empty Script node, write the bash in it, and choose Save as node.
   - Either way, the bash becomes a node file in the same format as a factory node (4.3). Its `write.bash` is that bash with the ticked fields as slots. The cables going in and out become its ports, and you pick its family.
+  - Its help is its notes: the ones on the nodes you saved, and on the fields and ports you kept (4.8).
 - **Its effect comes from its parts.** A user node is pure only if every part is pure. Bash written from scratch starts as unknown until you set it, and unknown is treated as changing the world. So Matrix never reruns a user node by itself by accident.
 - **Where it's saved:** `~/.config/matrix/nodes/` to use it everywhere, or the project's `.matrix/nodes/` for one project.
 - **In the palette,** user nodes sit beside the factory nodes, marked as yours.
@@ -385,7 +387,7 @@ Inside folder is a frame around nodes that run in another folder. In bash it's `
   - `2> f` becomes a stderr cable to a file.
   - `2>&1` becomes a mark on the cable.
 - **Variables:** an assignment `x=$(...)` gives a value output, and plain uses of `$x` become cables from it.
-- **Comments and here-docs:** comments show as notes on the next node. Here-docs stay Script nodes in v1.
+- **Comments and here-docs:** comments show on the node below them (4.8). Here-docs stay Script nodes in v1.
 
 **New: quoting.**
 - A field becomes exactly one argument.
@@ -404,6 +406,44 @@ Inside folder is a frame around nodes that run in another folder. In bash it's `
 - **Undo:** the canvas keeps the texts it wrote. One key writes back the previous text. It's refused if the file changed in between, for example from an edit in nvim.
 - **Outside edits:** the canvas watches the script's folder with Herdr's `watchFolder` and reopens the file when it changes. On Linux, `watchFolder` refuses trees of over 4096 folders, so the canvas then checks the file itself every second.
 - **A file that doesn't parse** keeps the last good canvas, marked red, with the parse error shown as a report.
+
+### 4.8 Comments and notes
+
+**Decided:**
+- There are two kinds of text you can put on a node. **Comments** are written into the bash script. **Notes** live only in Matrix and never reach the .sh file.
+- A comment on a node is written on top of that node when the canvas becomes bash.
+- Notes are the help manual for nodes you make. Everything follows the same simple rule: a node's help is its notes, whoever made the node.
+
+**Recommended:**
+- **Comments** are `#` lines in the .sh, right above the node's bash, so anyone who reads the script in an editor sees them. Bash has no place for a comment inside a command, so a comment belongs to a whole node.
+  - **In the middle of a pipe,** Matrix breaks the line only before the commented stage. A comment "keep only the errors" on Keep lines writes:
+    ```bash
+    cat 'my logs'/*.log |
+      # keep only the errors
+      grep -i 'error' |
+      wc -l
+    ```
+    The same works after `&&` and inside a loop's body. All three were checked on bash 3.2 and 5.3.
+  - **Reading a script:** the `#` lines above a statement or a stage show on the node below them. Comment lines at the top of a file that describe the whole script belong to the script, and show in the Inspector when nothing is selected. A comment at the end of a line (`wc -l  # count them`) shows on the node that ends the line. Matrix itself only writes comments above.
+- **Notes** can sit on a node, or on one of its fields or ports.
+- **How they look:** a node's comment and note sit on top of it as tabs. A comment shows a `#` in the code's colors, because it's part of the bash. A note shows a speech-bubble mark in its own color (sand, `#e4d3a0`, in the mockup). Notes on fields and ports don't show on the canvas. They show as F1 help's arrows, and in the hint line when the part is hovered. Hovering a tab says where its text lives: "logs.sh, line 3" or "only in Matrix".
+- **They belong to their node.** A comment or note moves with its node and goes when the node is deleted. Undo brings both back.
+- **Switching kinds:** a note's right-click menu can write it into the script as a comment, and a comment's can take it out of the script and keep it as a note.
+- **Notes are the help manual.** Take Count matches from section 10: Keep lines and Count lines saved as one node, with one field, word. Its notes:
+  - on the node: "counts the lines that mention a word"
+  - on the word field: "the word to look for, in any case"
+  - on its out port: "a number"
+
+  Saving the node writes them into its node file, as the node's `summary` and the `help` of the field and the port (4.3). F1 opens the help window with them as its title and arrows (4.4), and hovering the field shows its note in the hint line. Using the node in a script copies its bash and its comments into the script, but not its notes. F1 finds the notes in the node file.
+- **One kind of help everywhere.** A factory node's help is its notes too, written by Matrix's makers. A module's help (section 10) is the comment at the top of its main script.
+
+**New:**
+- **Where a script's notes live:** `.matrix/notes.json` in the project, kept in git so the notes travel with the project. Each note records its file, its node's place (row and stage), a hash of the node's text, the part it's on (`node`, `field:<id>` or `port:<id>`) and its text. After an outside edit, matrix-core finds each note's node again the way it finds pins (section 8). A note it can't place shows as lost in the Inspector instead of vanishing.
+- **Adding them:**
+  - the right-click menu: Add comment, Add note
+  - `#` on a selected node adds a comment (after the clash check in section 18)
+  - a line typed into the bar that starts with `#` becomes a comment on the selected node
+  - a key for notes is still open (section 17)
 
 ## 5. The bar and the palette
 
@@ -650,6 +690,8 @@ Here's what makes the Grid easy to pick up, and how Matrix does the same:
 
 ### 13.5 Look
 
+**Decided:** `mockup/mockup.png`, drawn by `mockup/make_mockup.py`, is the look to build ("I like what we already have"). Nodes have no colored line along their top edge.
+
 **Recommended:**
 - **Cables:** curves (Herdr's `paint_path` with cubic béziers). Each kind of data gets its own color and line style.
 - **Nodes:** colored by family, with an icon.
@@ -657,7 +699,6 @@ Here's what makes the Grid easy to pick up, and how Matrix does the same:
 - **Motion:** cables move only while data flows through them. An always-on animation cost about a quarter of a CPU core on the owner's Linux PC.
 - **Theme:** RAM's phosphor-green theme.
 - **Words:** they stay in the hint line, help and Inspector. Panels use icons, colors and badges.
-- **Mockup first:** an SVG mockup of the canvas, like RAM's layouts/ram.svg, is shown to the owner before the canvas is built (phase 2).
 
 ### 13.6 Mouse and keys
 
@@ -672,6 +713,7 @@ Here's what makes the Grid easy to pick up, and how Matrix does the same:
   | `y` / `p` | copy and paste nodes, as bash text |
   | `u` | undo |
   | `/` | find nodes by text |
+  | `#` | add a comment to the selected node |
   | Enter | open (go inside) |
   | Esc | go back out |
   | arrows, `h j k l` | move the selection |
@@ -735,6 +777,7 @@ These are facts from the owner's saved notes, which give the details: "herdr-mod
   }
   ```
   matrix-core expands globs itself for badges. It never runs `$(...)` to do so.
+  Each node also carries its `comment` and its `notes` by part, the script carries its own, and `lost_notes` lists the notes that couldn't be placed (4.8).
 - **`matrix-core edit FILE --expect HASH --op JSON`** applies one operation and returns `{"hash", "changes": [{"span", "text"}], "canvas": {…}}`. The operations:
 
   | Operation | What it does |
@@ -749,6 +792,7 @@ These are facts from the owner's saved notes, which give the details: "herdr-mod
   | `collapse {nodes, name}` | make a sub-grid |
   | `expand {node}` | open a sub-grid back into its nodes |
   | `save_node {nodes \| script, name, fields, family, where}` | save a user node, from selected nodes or a Script node's bash |
+  | `comment {node, text}` | write, change or remove the comment above a node |
 - **`matrix-core parse-line TEXT`** returns `{"nodes", "cables", "rest"}` for the bar.
 - **`matrix-core nodes [--search WORDS]`** returns node types for the palette and help: names, families, fields, ports, help, and the example's output.
 - **`matrix-core run FILE [--background] [--in-terminal] [--time-limit S] [--from CABLE --data FILE]`** returns `{"run": id, "dir": path}` at once with `--background`. The run folder holds:
@@ -758,6 +802,7 @@ These are facts from the owner's saved notes, which give the details: "herdr-mod
   - `report.json`, written at the end
 - **`matrix-core report DIR`** returns `{"done", "nodes": {id: {"status", "code", "ms"}}, "cables": {id: {"lines", "bytes", "head": [...]}}, "errors": [...]}`.
 - **`matrix-core pin FILE --cable ID`** saves a pin. **`matrix-core check FILE`** lists the cables whose data changed.
+- **`matrix-core note FILE --node ID [--part field:ID | port:ID] --text TEXT`** saves a note in `.matrix/notes.json`. Empty text removes it.
 - **`matrix-core tap FILE [--cap BYTES]`** and **`matrix-core trash -- FILES`** are used inside runs and scripts.
 - **`matrix run FILE [ARGS]`** and **`matrix open FILE`** are for people in a terminal.
 
@@ -775,6 +820,7 @@ These are facts from the owner's saved notes, which give the details: "herdr-mod
 - **Quoting property test:** random field text goes through the writer into real bash, and `printf '[%s]\n'` must show exactly that text as one argument. The random text includes spaces, quotes, `*`, `$`, newlines, a leading `-` and unicode.
 - **Conversions:** empty lists, items with spaces, trailing newlines, and NUL-separated lists (`mapfile -d ''`).
 - **The rules:** loop limits, file feedback, recorded picks, pins, error reports in both systems' wording, and the trash helper.
+- **Comments and notes:** a comment above a pipe stage, after `&&` and in a loop body runs the same as without it on both bash versions, and reads back onto the same node. Notes find their nodes again after outside edits, and a note that can't be placed shows as lost.
 - **The canvas:**
   - a stub suite that refuses what Herdr refuses, like RAM's verify.mjs
   - an end-to-end suite that drives the real matrix-core
@@ -790,10 +836,10 @@ These are facts from the owner's saved notes, which give the details: "herdr-mod
 **New.** Each phase starts after the owner says go, and ends with the owner's hand test before anything is pushed.
 
 0. **Render probe.** A throwaway mod in a test copy of Herdr draws 300 nodes with curved cables. You drag one and zoom, and it times every render on the Mac and on the Linux PC. Done when the times are written into this document and the owner has chosen between Herdr and standalone.
-1. **matrix-core open.** shfmt parsing; rows and stages; pipes, `&&` and `||`; For each; functions as sub-grids; Script and Command nodes; the phase-1 node files; layout; `nodes`; JSON. Done when the corpus round-trips byte for byte on both systems.
+1. **matrix-core open.** shfmt parsing; rows and stages; pipes, `&&` and `||`; For each; functions as sub-grids; Script and Command nodes; comments; the phase-1 node files; layout; `nodes`; JSON. Done when the corpus round-trips byte for byte on both systems.
 2. **The canvas, read-only.** The SVG mockup gets approved first. Then a script opens in its own tab with nodes, cables, zoom, the Inspector, F1 help and the hint line.
 3. **Runs.** Instrumented copies, taps, statuses, progress, limits and reports; `matrix run`; the canvas shows data and red nodes. Done when the equivalence suite passes.
-4. **Editing.** The bar (words and bash); adding and removing nodes; fields; cables; undo; outside edits.
+4. **Editing.** The bar (words and bash); adding and removing nodes; fields; cables; undo; outside edits; comments and notes.
 5. **Previews and pins.** Pure reruns, kept data, pins, determinism icons and ShellCheck.
 6. **The rest of the node rules.** Sub-grids, modules, user nodes, interactive nodes, the loop and file-feedback rules, and the guard rails.
 7. **Install.** matrix-bash from source, matrix-core, shfmt (pinned), the mod, and the one-prompt install; then RAM's "Open in Matrix".
@@ -808,7 +854,8 @@ Each comes with its recommendation:
 5. **Keys:** the proposal in 13.6, after the clash check.
 6. **Where Matrix opens:** its own tab per script, from the command palette, Files and `matrix open`.
 7. **How matrix-bash is installed:** built from GNU's source at install, pinned per release.
-8. **Everything else** marked Recommended or New.
+8. **The key for adding a note:** pick one with the clash check. Until then, the right-click menu.
+9. **Everything else** marked Recommended or New.
 
 ## 18. How the owner wants the work done
 
@@ -870,5 +917,6 @@ These come from the owner's saved notes, named in quotes. Read the notes before 
   - For each's empty-pattern check runs 0 rounds.
   - The loop-limit pattern in 4.2 works.
   - BSD sed accepts `sed -i.bak`.
+  - A comment on its own line after `cmd |` and a line break, after `cmd &&` and a line break, or inside a `for` loop's body runs the same as without it.
 - **bash on Linux** (repology.org): Debian 12 has 5.2.15 and Debian 13 has 5.2.37; Ubuntu 22.04 has 5.1, 24.04 has 5.2.21 and 26.04 has 5.3; RHEL 8 has 4.4.20 and RHEL 9 has 5.1.8.
 - **Timing** (the agent's sandboxed shell): starting bash took about 12 ms, and the example pipeline about 26 ms. Starting rift takes about 6 ms.
