@@ -38,12 +38,12 @@ def test_doctor_and_nodes():
         "keep-lines", "replace-text", "awk", "jq", "cut-cols", "sort-lines", "take-lines", "tail-lines", "count-lines",
         "set-var", "math", "if-cond", "compare", "and-then", "or-else",
         "for-each", "while-lines", "find-files", "write-file", "make-dir",
-        "script", "command", "top-errors",
+        "script", "command", "func-def", "top-errors",
     ):
         assert need in all_ids, f"missing starter node {need} in {all_ids}"
     cat_ids = [c["id"] for c in cats]
     assert cat_ids == ["io", "text", "variables", "conditions", "loops", "files", "shell", "yours"], f"unexpected categories: {cat_ids}"
-    print("[PASS] doctor & 8 programmatic categories / 29 curated Unix blocks")
+    print("[PASS] doctor & 8 programmatic categories / 30 curated Unix blocks")
 
 
 def test_law1_and_law2_real_bash(tmp):
@@ -763,6 +763,66 @@ def test_checkpoint2_power_pack_awk_jq_fzf_write_curl(tmp):
     print("[PASS] Checkpoint 2 (awk/jq code-faceplates + recipes, fzf mock-pick, write >, tail, cut, curl [NET])")
 
 
+def test_checkpoint3_nested_subgrids_if_for_while_fn(tmp):
+    sub = os.path.join(tmp, "cp3_sub")
+    os.makedirs(sub, exist_ok=True)
+    for name, body in [("alpha.log", "INFO a\n"), ("beta.log", "ERROR b\n"), ("gamma.log", "WARN c\n")]:
+        with open(os.path.join(sub, name), "w") as f:
+            f.write(body)
+
+    # 1. `for-each` Sub-Grid + Iteration Scrubber (`alpha.log` -> `beta.log`) + edit folding
+    sid = f"e2e-cp3-for-{os.getpid()}"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "scratch",
+        "cwd": sub,
+        "cmd": 'for f in *.log; do [ -e "$f" ] || continue; echo "$f"; done',
+    })
+    for_id = v["nodes"][0]["id"]
+    assert v["nodes"][0]["can_dive"] is True and v["nodes"][0]["iter_count"] == 3, v["nodes"][0]
+    v = run_cmd(sid, {"op": "dive_subgrid", "node_id": for_id, "lane": None})
+    assert v["subgrid"]["iter_var"] == "f" and v["subgrid"]["iter_items"] == ["alpha.log", "beta.log", "gamma.log"], v["subgrid"]
+    inner_id = v["nodes"][0]["id"]
+    assert v["scopes"][str(inner_id)]["out_head"] == ["alpha.log"], v["scopes"]
+    v = run_cmd(sid, {"op": "set_subgrid_iter", "index": 1})
+    assert v["scopes"][str(inner_id)]["out_head"] == ["beta.log"], v["scopes"]
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 2, "gy": 14})
+    v = run_cmd(sid, {"op": "get_view"})
+    cat_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "read-file")
+    v = run_cmd(sid, {"op": "set_field", "node_id": cat_id, "field": "paths", "value": "$f"})
+    assert v["scopes"][str(cat_id)]["out_head"] == ["ERROR b"], v["scopes"]
+    v = run_cmd(sid, {"op": "exit_subgrid", "to_depth": None})
+    assert v.get("subgrid") is None and 'cat "$f"' in v["bash"], v["bash"]
+    real_out = subprocess.check_output(["bash", "-c", v["bash"]], cwd=sub, text=True)
+    assert "alpha.log" in real_out and "ERROR b" in real_out, repr(real_out)
+    run_cmd(sid, {"op": "close_session"})
+
+    # 2. `if-cond` live `taken_lane` + THEN/ELSE lane switching + `func-def` + `rg-fzf` import
+    sid2 = f"e2e-cp3-if-fn-{os.getpid()}"
+    rg_src = (
+        'die() {\n  echo "err: $1" >&2\n  exit 1\n}\n'
+        'for cmd in rg fzf bat jq; do echo "$cmd"; done\n'
+        'if [ -f alpha.log ]; then echo has_alpha; else echo missing; fi\n'
+    )
+    v = run_cmd(sid2, {"op": "open_session", "session_id": sid2, "mode": "scratch", "cwd": sub, "cmd": rg_src})
+    assert v["bash"] == rg_src, f"Law 1 violated: {v['bash']!r}"
+    ntypes = [n["node_type"] for n in v["nodes"]]
+    assert ntypes == ["func-def", "for-each", "if-cond"], ntypes
+    if_n = next(n for n in v["nodes"] if n["node_type"] == "if-cond")
+    assert if_n["taken_lane"] == "then", if_n
+    v = run_cmd(sid2, {"op": "dive_subgrid", "node_id": if_n["id"], "lane": "then"})
+    assert v["subgrid"]["lane"] == "then" and v["subgrid"]["taken_lane"] == "then", v["subgrid"]
+    v = run_cmd(sid2, {"op": "switch_subgrid_lane", "lane": "else"})
+    assert v["subgrid"]["lane"] == "else", v["subgrid"]
+    else_id = v["nodes"][0]["id"]
+    run_cmd(sid2, {"op": "set_field", "node_id": else_id, "field": "text", "value": "no_alpha"})
+    v = run_cmd(sid2, {"op": "exit_subgrid", "to_depth": 0})
+    assert "else echo no_alpha; fi" in v["bash"], v["bash"]
+    run_cmd(sid2, {"op": "close_session"})
+    print("[PASS] Checkpoint 3 (True Nested Sub-Grids: if THEN/ELSE lanes, for/while Iteration Scrubber, fn(), rg-fzf import)")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -778,6 +838,7 @@ def main():
         test_port_modes_var_hoisting_math_and_compare(tmp)
         test_checkpoint1_extra_flags_help_cmd_and_dry_run_effects(tmp)
         test_checkpoint2_power_pack_awk_jq_fzf_write_curl(tmp)
+        test_checkpoint3_nested_subgrids_if_for_while_fn(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

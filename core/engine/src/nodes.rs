@@ -47,6 +47,7 @@ const FACTORY_TOMLS: &[(&str, &str)] = &[
     // Shell
     ("script", include_str!("../../../nodes/structure/script.toml")),
     ("command", include_str!("../../../nodes/structure/command.toml")),
+    ("func-def", include_str!("../../../nodes/structure/func-def.toml")),
     ("block", include_str!("../../../nodes/structure/block.toml")),
 ];
 
@@ -381,6 +382,7 @@ impl NodeRegistry {
                 | "if-cond"
                 | "for-each"
                 | "while-lines"
+                | "func-def"
                 | "write-file"
         ) {
             return false;
@@ -490,26 +492,93 @@ impl NodeRegistry {
             }
             return body.to_string();
         }
+        if node_type == "func-def" && !reg.is_factory_override {
+            let name_raw = fields
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("process")
+                .trim();
+            let name = if is_valid_ident(name_raw) { name_raw } else { "process" };
+            let body_raw = fields
+                .get("body")
+                .and_then(|v| v.as_str())
+                .unwrap_or("echo \"$1\"")
+                .trim();
+            let body = if body_raw.is_empty() { ":" } else { body_raw };
+            if body.contains('\n') {
+                return format!("{name}() {{\n{}\n}}", indent_multiline(body));
+            }
+            let clean = body.trim_end_matches(';').trim();
+            let clean = if clean.is_empty() { ":" } else { clean };
+            return format!("{name}() {{ {clean}; }}");
+        }
+        if node_type == "print" && !reg.is_factory_override {
+            let no_nl = fields.get("no_newline").and_then(|v| v.as_bool()).unwrap_or(false);
+            let extra = extra_flags_str(fields);
+            let text_expr = if let Some(w) = wired_args.get("text") {
+                w.clone()
+            } else {
+                let raw_t = fields.get("text").and_then(|v| v.as_str()).unwrap_or("");
+                if raw_t.contains('$') {
+                    double_quote_interpolated(raw_t)
+                } else {
+                    quote_arg(raw_t)
+                }
+            };
+            let mut parts = vec!["echo".to_string()];
+            if !extra.is_empty() {
+                parts.push(extra);
+            }
+            if no_nl {
+                parts.push("-n".to_string());
+            }
+            parts.push(text_expr);
+            return parts.join(" ");
+        }
         if node_type == "for-each" {
             let var = fields.get("var").and_then(|v| v.as_str()).unwrap_or("f");
             let var = if is_valid_ident(var) { var } else { "f" };
-            let pat = fields.get("pattern").and_then(|v| v.as_str()).unwrap_or("*.log");
+            let pat = fields.get("pattern").and_then(|v| v.as_str()).unwrap_or("*.log").trim();
             let body_raw = fields
                 .get("body")
                 .and_then(|v| v.as_str())
                 .unwrap_or("echo \"$f\"")
-                .trim()
-                .trim_end_matches(';')
                 .trim();
             let body = if body_raw.is_empty() { ":" } else { body_raw };
+            let is_glob = wired_args.contains_key("items")
+                || pat.contains('*')
+                || pat.contains('?')
+                || pat.contains('[');
             let items_expr = if let Some(w) = wired_args.get("items") {
                 w.clone()
-            } else {
+            } else if is_glob {
                 quote_glob(pat)
+            } else {
+                let words: Vec<String> = pat.split_whitespace().map(quote_arg).collect();
+                if words.is_empty() {
+                    "''".to_string()
+                } else {
+                    words.join(" ")
+                }
             };
-            return format!(
-                "for {var} in {items_expr}; do [ -e \"${var}\" ] || continue; {body}; done"
-            );
+            if body.contains('\n') {
+                let guard = if is_glob {
+                    format!("  [ -e \"${var}\" ] || continue\n")
+                } else {
+                    String::new()
+                };
+                return format!(
+                    "for {var} in {items_expr}; do\n{guard}{}\ndone",
+                    indent_multiline(body)
+                );
+            }
+            let clean = body.trim_end_matches(';').trim();
+            let clean = if clean.is_empty() { ":" } else { clean };
+            return if is_glob {
+                format!("for {var} in {items_expr}; do [ -e \"${var}\" ] || continue; {clean}; done")
+            } else {
+                format!("for {var} in {items_expr}; do {clean}; done")
+            };
         }
         if node_type == "while-lines" {
             let var = fields.get("var").and_then(|v| v.as_str()).unwrap_or("line");
@@ -518,11 +587,17 @@ impl NodeRegistry {
                 .get("body")
                 .and_then(|v| v.as_str())
                 .unwrap_or("echo \"$line\"")
-                .trim()
-                .trim_end_matches(';')
                 .trim();
             let body = if body_raw.is_empty() { ":" } else { body_raw };
-            return format!("while IFS= read -r {var}; do {body}; done");
+            if body.contains('\n') {
+                return format!(
+                    "while IFS= read -r {var}; do\n{}\ndone",
+                    indent_multiline(body)
+                );
+            }
+            let clean = body.trim_end_matches(';').trim();
+            let clean = if clean.is_empty() { ":" } else { clean };
+            return format!("while IFS= read -r {var}; do {clean}; done");
         }
         if node_type == "set-var" && !reg.is_factory_override {
             let name_raw = fields.get("name").and_then(|v| v.as_str()).unwrap_or("VAR").trim();
@@ -564,13 +639,27 @@ impl NodeRegistry {
         if node_type == "if-cond" && !reg.is_factory_override {
             let cond = fields.get("cond").and_then(|v| v.as_str()).unwrap_or("[ -f app.log ]").trim();
             let cond = if cond.is_empty() { "true" } else { cond };
-            let then_b = fields.get("then_body").and_then(|v| v.as_str()).unwrap_or("true").trim().trim_end_matches(';').trim();
-            let then_b = if then_b.is_empty() { ":" } else { then_b };
-            let else_b = fields.get("else_body").and_then(|v| v.as_str()).unwrap_or("").trim().trim_end_matches(';').trim();
-            return if else_b.is_empty() {
-                format!("if {cond}; then {then_b}; fi")
+            let then_raw = fields.get("then_body").and_then(|v| v.as_str()).unwrap_or("true").trim();
+            let then_b = if then_raw.is_empty() { ":" } else { then_raw };
+            let else_b = fields.get("else_body").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if then_b.contains('\n') || else_b.contains('\n') {
+                return if else_b.is_empty() {
+                    format!("if {cond}; then\n{}\nfi", indent_multiline(then_b))
+                } else {
+                    format!(
+                        "if {cond}; then\n{}\nelse\n{}\nfi",
+                        indent_multiline(then_b),
+                        indent_multiline(else_b)
+                    )
+                };
+            }
+            let then_one = then_b.trim_end_matches(';').trim();
+            let then_one = if then_one.is_empty() { ":" } else { then_one };
+            let else_one = else_b.trim_end_matches(';').trim();
+            return if else_one.is_empty() {
+                format!("if {cond}; then {then_one}; fi")
             } else {
-                format!("if {cond}; then {then_b}; else {else_b}; fi")
+                format!("if {cond}; then {then_one}; else {else_one}; fi")
             };
         }
         if node_type == "replace-text" && !reg.is_factory_override {
@@ -786,7 +875,7 @@ impl NodeRegistry {
                         }
                         "glob" => {
                             let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
-                            quote_glob(s)
+                            quote_glob_or_var(s)
                         }
                         "select" => {
                             let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
@@ -872,6 +961,8 @@ impl NodeRegistry {
                             "live scope".to_string()
                         } else if r.spec.id == "for-each" {
                             "for f in".to_string()
+                        } else if r.spec.id == "func-def" {
+                            "fn() { ... }".to_string()
                         } else if r.spec.id == "top-errors" {
                             "awk|uniq|head".to_string()
                         } else {
@@ -890,7 +981,13 @@ impl NodeRegistry {
                                     .and_then(|v| v.as_integer())
                                     .unwrap_or(5)
                             ),
-                            "frame" => "for f".to_string(),
+                            "frame" => match r.spec.id.as_str() {
+                                "if-cond" => "if / else".to_string(),
+                                "while-lines" => "while read".to_string(),
+                                "func-def" => "fn() { }".to_string(),
+                                "block" => "sub-grid".to_string(),
+                                _ => "for f".to_string(),
+                            },
                             _ => r
                                 .spec
                                 .ui
@@ -964,6 +1061,46 @@ impl NodeRegistry {
     }
 }
 
+fn quote_glob_or_var(raw: &str) -> String {
+    let t = raw.trim().trim_matches('"');
+    let var_inner = t
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| t.strip_prefix('$'));
+    if let Some(v) = var_inner {
+        if is_valid_ident(v) || (v.len() == 1 && v.as_bytes()[0].is_ascii_digit()) {
+            return format!("\"${v}\"");
+        }
+    }
+    quote_glob(raw)
+}
+
+fn indent_multiline(body: &str) -> String {
+    if body.contains("<<") {
+        return body.to_string();
+    }
+    body.lines()
+        .map(|l| if l.trim().is_empty() { String::new() } else { format!("  {l}") })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn double_quote_interpolated(raw: &str) -> String {
+    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
+        return raw.to_string();
+    }
+    let mut escaped = String::with_capacity(raw.len() + 4);
+    let mut prev_bs = false;
+    for ch in raw.chars() {
+        if ch == '"' && !prev_bs {
+            escaped.push('\\');
+        }
+        escaped.push(ch);
+        prev_bs = ch == '\\' && !prev_bs;
+    }
+    format!("\"{escaped}\"")
+}
+
 fn extra_flags_str(fields: &HashMap<String, Value>) -> String {
     let raw = fields
         .get("extra_flags")
@@ -1027,7 +1164,10 @@ fn format_control_value(
                 "0".to_string()
             }
         }
-        Some("glob") => quote_glob(fields.get(field).and_then(|v| v.as_str()).unwrap_or("")),
+        Some("glob") => {
+            let raw = fields.get(field).and_then(|v| v.as_str()).unwrap_or("");
+            quote_glob_or_var(raw)
+        }
         _ => quote_arg(fields.get(field).and_then(|v| v.as_str()).unwrap_or("")),
     }
 }

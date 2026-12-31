@@ -783,19 +783,69 @@ fn compute_line_diff(old: &[String], new: &[String]) -> (usize, usize, Vec<Strin
     (added, removed, out)
 }
 
+/// Build a safe Bash variable + positional `$1` prelude for live preview inside Sub-Grids.
+fn build_var_prelude(var_env: &[(String, String)]) -> String {
+    let mut prelude = String::new();
+    for (k, v) in var_env {
+        if k == "$1" {
+            prelude.push_str(&format!("set -- {}; ", crate::quoting::quote_arg(v)));
+        } else if is_valid_ident(k) {
+            prelude.push_str(&format!("{k}={}; ", crate::quoting::quote_arg(v)));
+        }
+    }
+    prelude
+}
+
+/// Compute up to 64 iteration items for a `for-each` loop (glob matches or space-separated word list).
+pub fn compute_for_each_items(pattern: &str, cwd: &str) -> Vec<String> {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return Vec::new();
+    }
+    if pat.contains('*') || pat.contains('?') || pat.contains('[') {
+        list_glob_matches(pat, cwd, 64)
+    } else {
+        pat.split_whitespace().take(64).map(|s| s.to_string()).collect()
+    }
+}
+
+/// Safely evaluate an `if-cond` condition expression to determine which branch (`"then"` vs `"else"`) is active.
+pub fn eval_if_taken_lane(cond: &str, cwd: &str, var_env: &[(String, String)]) -> Option<String> {
+    let c = cond.trim();
+    if c.is_empty() || !is_safe_pure_bash(c) {
+        return None;
+    }
+    let exec_cmd = if c.contains('$') && !var_env.is_empty() {
+        format!("{}{c}", build_var_prelude(var_env))
+    } else {
+        c.to_string()
+    };
+    match run_pure_stage(&exec_cmd, cwd, &[]) {
+        Ok((_, _, code, _)) => Some(if code == 0 { "then" } else { "else" }.to_string()),
+        Err(_) => None,
+    }
+}
+
 /// Evaluate live telemetry scopes + virtual dry-run EffectReceipts across both pinned
-/// terminal-block pipelines AND safe scratch/read graphs.
+/// terminal-block pipelines AND safe scratch/read graphs (with optional Sub-Grid context vars!).
 pub fn evaluate_live_preview(
     graph: &GraphState,
     reg: &NodeRegistry,
     cwd: &str,
     pinned_node_id: Option<u32>,
     spool_path: Option<&str>,
-) -> (HashMap<u32, NodeScope>, Vec<EffectReceipt>) {
+    initial_vars: &[(String, String)],
+) -> (
+    HashMap<u32, NodeScope>,
+    Vec<EffectReceipt>,
+    HashMap<u32, String>,
+    HashMap<u32, Vec<u8>>,
+) {
     let mut scopes: HashMap<u32, NodeScope> = HashMap::new();
     let mut data_out: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut exit_codes: HashMap<u32, i32> = HashMap::new();
-    let mut var_env: Vec<(String, String)> = Vec::new();
+    let mut taken_lanes: HashMap<u32, String> = HashMap::new();
+    let mut var_env: Vec<(String, String)> = initial_vars.to_vec();
     let solo_allowed: Option<HashSet<u32>> = graph.solo_node_id.map(|sid| graph.ancestors_of(sid));
     let mut gated_nodes: HashSet<u32> = HashSet::new();
 
@@ -1197,10 +1247,7 @@ pub fn evaluate_live_preview(
                     let rendered = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
                     if is_safe_pure_bash(&rendered) {
                         live_execs += 1;
-                        let mut prelude = String::new();
-                        for (k, v) in &var_env {
-                            prelude.push_str(&format!("{k}={}; ", crate::quoting::quote_arg(v)));
-                        }
+                        let prelude = build_var_prelude(&var_env);
                         let eval_cmd = format!("{prelude}{rendered}; printf '%s' \"${vname}\"");
                         match run_pure_stage(&eval_cmd, cwd, &[]) {
                             Ok((ob, _, 0, _)) => String::from_utf8_lossy(&ob).to_string(),
@@ -1446,6 +1493,38 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
+            // Special Case F: `func-def` defines a reusable Bash function without executing its body
+            if n.node_type == "func-def" {
+                let fn_name = n
+                    .fields
+                    .get("name")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("process")
+                    .trim();
+                let fn_name = if fn_name.is_empty() { "process" } else { fn_name };
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines: 0,
+                        out_lines: 0,
+                        out_bytes: 0,
+                        in_head: Vec::new(),
+                        out_head: Vec::new(),
+                        stderr_head: Vec::new(),
+                        exit_code: Some(0),
+                        duration_ms: Some(0),
+                        status_text: format!("defined {fn_name}() · click ↘ Dive"),
+                        pinned: false,
+                        lifecycle: "done_ok".into(),
+                        scope_mode: "idle".into(),
+                    },
+                );
+                exit_codes.insert(n.id, 0);
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
+            }
+
             let is_pure_cmd_node = n.node_type == "command"
                 && n.fields
                     .get("raw")
@@ -1558,8 +1637,22 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
+            // For `if-cond`, evaluate its pure condition to show live `● THEN` / `● ELSE` branch badge
+            // even when a branch body contains side effects!
+            if n.node_type == "if-cond" && live_execs < max_live_execs {
+                let cond = n.fields.get("cond").and_then(|v| v.as_str()).unwrap_or("");
+                if let Some(lane) = eval_if_taken_lane(cond, cwd, &var_env) {
+                    live_execs += 1;
+                    taken_lanes.insert(n.id, lane);
+                }
+            }
+
             let cmd = reg.render_bash(&n.node_type, &n.fields, &wired_args);
             if !is_safe_pure_bash(&cmd) {
+                let taken_hint = taken_lanes
+                    .get(&n.id)
+                    .map(|l| format!("{} active · preview paused", l.to_uppercase()))
+                    .unwrap_or_else(|| "blocked unsafe preview · runs on Run".to_string());
                 scopes.insert(
                     n.id,
                     NodeScope {
@@ -1571,7 +1664,7 @@ pub fn evaluate_live_preview(
                         stderr_head: Vec::new(),
                         exit_code: None,
                         duration_ms: None,
-                        status_text: "blocked unsafe preview · runs on Run".to_string(),
+                        status_text: taken_hint,
                         pinned: false,
                         lifecycle: "gated".into(),
                         scope_mode: "idle".into(),
@@ -1590,11 +1683,7 @@ pub fn evaluate_live_preview(
             live_execs += 1;
 
             let exec_cmd = if cmd.contains('$') && !var_env.is_empty() {
-                let mut prelude = String::new();
-                for (k, v) in &var_env {
-                    prelude.push_str(&format!("{k}={}; ", crate::quoting::quote_arg(v)));
-                }
-                format!("{prelude}{cmd}")
+                format!("{}{cmd}", build_var_prelude(&var_env))
             } else {
                 cmd.clone()
             };
@@ -1604,11 +1693,16 @@ pub fn evaluate_live_preview(
                     let out_lines = count_lines(&out_bytes);
                     let out_len = out_bytes.len();
                     let err_head = head_lines(&err_bytes, MAX_STDERR_HEAD_LINES);
-                    let status_text = reg
+                    let base_status = reg
                         .get(&n.node_type)
                         .and_then(|r| r.spec.exit.get(&code.to_string()))
                         .map(|ex| ex.means.clone())
                         .unwrap_or_else(|| format!("exit {code}"));
+                    let status_text = if let Some(lane) = taken_lanes.get(&n.id) {
+                        format!("{} taken · exit {code}", lane.to_uppercase())
+                    } else {
+                        base_status
+                    };
                     let smode = if n.node_type == "compare" {
                         "status"
                     } else if n.node_type == "math" {
@@ -1695,7 +1789,7 @@ pub fn evaluate_live_preview(
         &gated_nodes,
         &mut scopes,
     );
-    (scopes, effects)
+    (scopes, effects, taken_lanes, data_out)
 }
 
 fn format_bytes(b: usize) -> String {

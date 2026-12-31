@@ -633,6 +633,12 @@ impl<'a> AstToGraph<'a> {
                 }
                 self.make_script_node(st, gx, gy)
             }
+            "FuncDecl" => {
+                if let Some(res) = self.try_parse_func_decl(st, cmd, gx, gy) {
+                    return Some(res);
+                }
+                self.make_script_node(st, gx, gy)
+            }
             "CallExpr" => self.parse_call_expr(st, gx, gy),
             _ => self.make_script_node(st, gx, gy),
         }
@@ -780,20 +786,23 @@ impl<'a> AstToGraph<'a> {
             return None;
         }
         let do_stmts = wc.get("Do")?.as_array()?;
-        if do_stmts.is_empty() || do_stmts.len() > 2 {
+        if do_stmts.is_empty() || do_stmts.len() > 24 {
             return None;
         }
+        let raw_span = slice_span(self.src, st);
+        let is_multiline = raw_span.contains('\n');
         let mut body_parts = Vec::new();
         for ds in do_stmts {
             let txt = slice_span(self.src, ds).trim().trim_end_matches(';').trim();
-            if txt.contains('\n') || txt.is_empty() {
-                return None;
+            if txt.is_empty() {
+                continue;
             }
-            body_parts.push(txt.to_string());
+            body_parts.push(dedent_block(txt));
         }
+        let sep = if is_multiline || body_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
         let mut fields = self.reg.default_fields("while-lines");
         fields.insert("var".into(), Value::String(var.to_string()));
-        fields.insert("body".into(), Value::String(body_parts.join("; ")));
+        fields.insert("body".into(), Value::String(body_parts.join(sep)));
         let nid = self.graph.alloc_node_id();
         self.graph.nodes.push(GraphNode {
             id: nid,
@@ -810,20 +819,22 @@ impl<'a> AstToGraph<'a> {
     fn try_parse_if_cond(&mut self, st: &Value, ic: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
         let cond_stmts = ic.get("Cond")?.as_array()?;
         let then_stmts = ic.get("Then")?.as_array()?;
-        if cond_stmts.len() != 1 || then_stmts.is_empty() || then_stmts.len() > 2 {
+        if cond_stmts.len() != 1 || then_stmts.is_empty() || then_stmts.len() > 24 {
             return None;
         }
         let cond = slice_span(self.src, &cond_stmts[0]).trim().trim_end_matches(';').trim();
         if cond.is_empty() || cond.contains('\n') {
             return None;
         }
+        let raw_span = slice_span(self.src, st);
+        let is_multiline = raw_span.contains('\n');
         let mut then_parts = Vec::new();
         for ts in then_stmts {
             let txt = slice_span(self.src, ts).trim().trim_end_matches(';').trim();
-            if txt.is_empty() || txt.contains('\n') {
-                return None;
+            if txt.is_empty() {
+                continue;
             }
-            then_parts.push(txt.to_string());
+            then_parts.push(dedent_block(txt));
         }
         let mut else_parts = Vec::new();
         if let Some(el) = ic.get("Else") {
@@ -838,22 +849,24 @@ impl<'a> AstToGraph<'a> {
                     return None;
                 }
                 let el_then = el.get("Then")?.as_array()?;
-                if el_then.len() > 2 {
+                if el_then.len() > 24 {
                     return None;
                 }
                 for es in el_then {
                     let txt = slice_span(self.src, es).trim().trim_end_matches(';').trim();
-                    if txt.is_empty() || txt.contains('\n') {
-                        return None;
+                    if txt.is_empty() {
+                        continue;
                     }
-                    else_parts.push(txt.to_string());
+                    else_parts.push(dedent_block(txt));
                 }
             }
         }
+        let then_sep = if is_multiline || then_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
+        let else_sep = if is_multiline || else_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
         let mut fields = self.reg.default_fields("if-cond");
         fields.insert("cond".into(), Value::String(cond.to_string()));
-        fields.insert("then_body".into(), Value::String(then_parts.join("; ")));
-        fields.insert("else_body".into(), Value::String(else_parts.join("; ")));
+        fields.insert("then_body".into(), Value::String(then_parts.join(then_sep)));
+        fields.insert("else_body".into(), Value::String(else_parts.join(else_sep)));
         let nid = self.graph.alloc_node_id();
         self.graph.nodes.push(GraphNode {
             id: nid,
@@ -874,38 +887,89 @@ impl<'a> AstToGraph<'a> {
         }
         let var = lp.get("Name")?.get("Value")?.as_str()?.to_string();
         let items = lp.get("Items")?.as_array()?;
-        let pat_raw = items
-            .iter()
-            .map(|w| word_literal(w).unwrap_or_else(|| slice_span(self.src, w).to_string()))
-            .collect::<Vec<_>>()
-            .join(" ");
+        let mut pat_items = Vec::with_capacity(items.len());
+        for w in items {
+            let raw_w = slice_span(self.src, w);
+            // Keep dynamic variable/array expansions (`"${ARR[@]}"`, `$(...)`) verbatim in a Script node
+            if raw_w.contains('$') || raw_w.contains('`') {
+                return None;
+            }
+            pat_items.push(word_literal(w).unwrap_or_else(|| raw_w.to_string()));
+        }
+        let pat_raw = pat_items.join(" ");
         let do_stmts = fc.get("Do")?.as_array()?;
-        if do_stmts.len() > 3 {
+        if do_stmts.len() > 24 {
             return None;
         }
+        let raw_span = slice_span(self.src, st);
+        let is_multiline = raw_span.contains('\n');
         let mut body_parts = Vec::new();
         for ds in do_stmts {
             let txt = slice_span(self.src, ds).trim().trim_end_matches(';').trim();
             if txt.is_empty() {
                 continue;
             }
-            if txt.contains('\n') {
-                return None;
-            }
             // Skip Matrix's empty-glob guard `[ -e "$f" ] || continue`
             if txt == format!("[ -e \"${var}\" ] || continue") || txt == format!("[[ -e \"${var}\" ]] || continue") {
                 continue;
             }
-            body_parts.push(txt.to_string());
+            body_parts.push(dedent_block(txt));
         }
+        let sep = if is_multiline || body_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
         let mut fields = self.reg.default_fields("for-each");
         fields.insert("var".into(), Value::String(var));
         fields.insert("pattern".into(), Value::String(pat_raw));
-        fields.insert("body".into(), Value::String(body_parts.join("; ")));
+        fields.insert("body".into(), Value::String(body_parts.join(sep)));
         let nid = self.graph.alloc_node_id();
         self.graph.nodes.push(GraphNode {
             id: nid,
             node_type: "for-each".to_string(),
+            gx,
+            gy,
+            fields,
+            span: span_of(st),
+            ..Default::default()
+        });
+        Some((nid, nid, gx + 22))
+    }
+
+    fn try_parse_func_decl(&mut self, st: &Value, fd: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
+        let name = fd.get("Name")?.get("Value")?.as_str()?.trim();
+        if !crate::quoting::is_valid_ident(name) {
+            return None;
+        }
+        let body_st = fd.get("Body")?;
+        let has_body_redirs = body_st
+            .get("Redirs")
+            .and_then(|r| r.as_array())
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        if has_body_redirs {
+            return None;
+        }
+        let body_cmd = body_st.get("Cmd")?;
+        if body_cmd.get("Type")?.as_str()? != "Block" {
+            return None;
+        }
+        let lb = body_cmd.get("Lbrace")?.get("Offset")?.as_u64()? as usize;
+        let rb = body_cmd.get("Rbrace")?.get("Offset")?.as_u64()? as usize;
+        if lb + 1 > rb || rb > self.src.len() {
+            return None;
+        }
+        let inner_raw = &self.src[lb + 1..rb];
+        let body = dedent_block(inner_raw.trim_matches(|c| c == '\r' || c == '\n'));
+        let body = if !body.contains('\n') {
+            body.trim().trim_end_matches(';').trim().to_string()
+        } else {
+            body
+        };
+        let mut fields = self.reg.default_fields("func-def");
+        fields.insert("name".into(), Value::String(name.to_string()));
+        fields.insert("body".into(), Value::String(body));
+        let nid = self.graph.alloc_node_id();
+        self.graph.nodes.push(GraphNode {
+            id: nid,
+            node_type: "func-def".to_string(),
             gx,
             gy,
             fields,
@@ -1411,6 +1475,8 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
                     if is_matrix_fanout_var(&vref) {
                         wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
                         fields.insert(fname.clone(), Value::String(String::new()));
+                    } else if item.spec.id == "read-file" && fname == "paths" {
+                        fields.insert(fname.clone(), Value::String(format!("${vref}")));
                     } else {
                         // Preserve dynamic `$VAR` args losslessly via Command node so quoting never turns `$VAR` literal!
                         return None;
@@ -1477,6 +1543,30 @@ fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String
 
 fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn dedent_block(s: &str) -> String {
+    if !s.contains('\n') {
+        return s.trim().to_string();
+    }
+    let min_indent = s
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
+        .min()
+        .unwrap_or(0);
+    s.lines()
+        .map(|l| {
+            if l.trim().is_empty() {
+                ""
+            } else if l.len() >= min_indent {
+                &l[min_indent..]
+            } else {
+                l.trim_start()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
 }
 
 fn match_single_slot_template(

@@ -10,9 +10,37 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 pub const MAX_UNDO: usize = 64;
+pub const MAX_SUBGRID_DEPTH: usize = 8;
 pub const MAX_SESSIONS: usize = 32;
 pub const MAX_SCRATCH_FILES: usize = 32;
 const STALE_AGE: Duration = Duration::from_secs(24 * 3600);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubGridFrame {
+    pub parent_graph: GraphState,
+    #[serde(default)]
+    pub parent_undo: Vec<GraphState>,
+    #[serde(default)]
+    pub parent_redo: Vec<GraphState>,
+    pub parent_node_id: u32,
+    pub parent_node_type: String,
+    pub label: String,
+    pub lane: String,
+    #[serde(default)]
+    pub available_lanes: Vec<String>,
+    #[serde(default)]
+    pub iter_var: Option<String>,
+    #[serde(default)]
+    pub iter_index: usize,
+    #[serde(default)]
+    pub iter_items: Vec<String>,
+    #[serde(default)]
+    pub taken_lane: Option<String>,
+    #[serde(default)]
+    pub extra_vars: Vec<(String, String)>,
+    #[serde(default)]
+    pub pre_edit_parent: Option<GraphState>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionData {
@@ -34,6 +62,8 @@ pub struct SessionData {
     pub scratch: Option<ScratchInfo>,
     #[serde(default)]
     pub last_run: Option<RunResult>,
+    #[serde(default)]
+    pub subgrid_stack: Vec<SubGridFrame>,
 }
 
 impl SessionData {
@@ -44,6 +74,31 @@ impl SessionData {
             self.undo.drain(0..excess);
         }
         self.redo.clear();
+    }
+
+    /// Collect active Sub-Grid loop/function/parent context variables (outermost -> innermost)
+    /// for live preview inside nested Sub-Grids.
+    pub fn active_context_vars(&self) -> Vec<(String, String)> {
+        let mut vars: Vec<(String, String)> = Vec::new();
+        for frame in &self.subgrid_stack {
+            for (k, v) in &frame.extra_vars {
+                if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == k) {
+                    slot.1 = v.clone();
+                } else {
+                    vars.push((k.clone(), v.clone()));
+                }
+            }
+            if let Some(ref iv) = frame.iter_var {
+                if let Some(item) = frame.iter_items.get(frame.iter_index) {
+                    if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == iv) {
+                        slot.1 = item.clone();
+                    } else {
+                        vars.push((iv.clone(), item.clone()));
+                    }
+                }
+            }
+        }
+        vars
     }
 }
 

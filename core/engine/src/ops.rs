@@ -5,10 +5,13 @@
 //! split/collapse, Save-as-node, Undo/Redo) executes deterministically here in Rust.
 use crate::graph::{GraphNode, GraphState, GraphWire};
 use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, toml_to_json_pub, write_user_node_toml, NodeRegistry};
-use crate::preview::{evaluate_live_preview, run_full_graph_in_matrix};
+use crate::preview::{compute_for_each_items, evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, sanitize_slug, split_extra_flags};
-use crate::session::{delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData};
+use crate::session::{
+    delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData,
+    SubGridFrame, MAX_SUBGRID_DEPTH,
+};
 use crate::shfmt::{parse_bash_to_graph, script_can_split, split_script_one_level};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -99,8 +102,9 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 redo: Vec::new(),
                 scratch: None,
                 last_run: None,
+                subgrid_stack: Vec::new(),
             };
-            let bash = sess.graph.emit_bash(&reg);
+            let bash = fold_full_bash(&sess, &reg);
             if !bash.trim().is_empty() {
                 sess.scratch = write_scratch_script(&sess.title, &bash).ok();
             }
@@ -123,7 +127,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             let mut problems = Vec::new();
             apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
             sess.rev += 1;
-            let bash = sess.graph.emit_bash(&reg);
+            let bash = fold_full_bash(&sess, &reg);
             if !bash.trim().is_empty() {
                 sess.scratch = write_scratch_script(&sess.title, &bash).ok();
             }
@@ -909,7 +913,7 @@ pub fn apply_in_memory(
             let bash = if let Some(sid) = sess.graph.solo_node_id {
                 sess.graph.emit_bash_up_to(sid, reg)
             } else {
-                sess.graph.emit_bash(reg)
+                fold_full_bash(sess, reg)
             };
             let res = run_full_graph_in_matrix(&bash, &sess.cwd, sess.last_run.as_ref(), sess.rev + 1);
             sess.last_run = Some(res);
@@ -1308,8 +1312,258 @@ pub fn apply_in_memory(
             }
         }
 
+        MatrixCommand::DiveSubGrid { node_id, lane } => {
+            if sess.subgrid_stack.len() >= MAX_SUBGRID_DEPTH {
+                return Err(format!("max Sub-Grid nesting depth ({MAX_SUBGRID_DEPTH}) reached"));
+            }
+            let node = sess
+                .graph
+                .node(node_id)
+                .cloned()
+                .ok_or_else(|| format!("node {node_id} not found"))?;
+            if !can_dive_node_type(&node.node_type) {
+                return Err(format!("node '{}' cannot be opened as a Sub-Grid", node.node_type));
+            }
+
+            let parent_ctx = sess.active_context_vars();
+            let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
+                (sess.pinned_node_id, sess.spool_path.as_deref())
+            } else {
+                (None, None)
+            };
+            let (_scopes, _effects, parent_taken_lanes, parent_data_out) =
+                evaluate_live_preview(&sess.graph, reg, &sess.cwd, pin_id, sp_path, &parent_ctx);
+
+            // Inherit evaluated parent `set-var` variables into the Sub-Grid context!
+            let mut extra_vars: Vec<(String, String)> = Vec::new();
+            for pn in &sess.graph.nodes {
+                if pn.node_type == "set-var" && !pn.bypassed {
+                    if let Some(vn) = pn.fields.get("name").and_then(|v| v.as_str()).map(|s| s.trim()) {
+                        if !vn.is_empty() {
+                            let val = parent_data_out
+                                .get(&pn.id)
+                                .map(|b| String::from_utf8_lossy(b).trim_end_matches(&['\r', '\n'][..]).to_string())
+                                .unwrap_or_else(|| {
+                                    pn.fields
+                                        .get("value")
+                                        .and_then(|v| v.as_str())
+                                        .unwrap_or("")
+                                        .to_string()
+                                });
+                            extra_vars.push((vn.to_string(), val));
+                        }
+                    }
+                }
+            }
+
+            let (available_lanes, active_lane, iter_var, iter_items, taken_lane) =
+                match node.node_type.as_str() {
+                    "if-cond" => {
+                        let tl = parent_taken_lanes.get(&node_id).cloned();
+                        let chosen = match lane.as_deref() {
+                            Some("else") => "else",
+                            Some("then") => "then",
+                            _ => "then",
+                        };
+                        (
+                            vec!["then".to_string(), "else".to_string()],
+                            chosen.to_string(),
+                            None,
+                            Vec::new(),
+                            tl,
+                        )
+                    }
+                    "for-each" => {
+                        let var = node
+                            .fields
+                            .get("var")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("f")
+                            .to_string();
+                        let items = if let Some(iw) = sess
+                            .graph
+                            .wires
+                            .iter()
+                            .find(|w| w.to_node == node_id && matches!(w.role, WireRole::List | WireRole::Capture))
+                        {
+                            parent_data_out
+                                .get(&iw.from_node)
+                                .map(|b| {
+                                    String::from_utf8_lossy(b)
+                                        .lines()
+                                        .take(64)
+                                        .map(|s| s.to_string())
+                                        .collect::<Vec<_>>()
+                                })
+                                .unwrap_or_default()
+                        } else {
+                            let pat = node
+                                .fields
+                                .get("pattern")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("*.log");
+                            compute_for_each_items(pat, &sess.cwd)
+                        };
+                        (vec!["body".to_string()], "body".to_string(), Some(var), items, None)
+                    }
+                    "while-lines" => {
+                        let var = node
+                            .fields
+                            .get("var")
+                            .and_then(|v| v.as_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("line")
+                            .to_string();
+                        let items = sess
+                            .graph
+                            .wires
+                            .iter()
+                            .find(|w| w.to_node == node_id && w.role == WireRole::Pipe)
+                            .and_then(|iw| parent_data_out.get(&iw.from_node))
+                            .map(|b| {
+                                String::from_utf8_lossy(b)
+                                    .lines()
+                                    .take(64)
+                                    .map(|s| s.to_string())
+                                    .collect::<Vec<_>>()
+                            })
+                            .unwrap_or_default();
+                        (vec!["body".to_string()], "body".to_string(), Some(var), items, None)
+                    }
+                    "func-def" => {
+                        let s1 = node
+                            .fields
+                            .get("sample_arg1")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        if !s1.is_empty() {
+                            extra_vars.push(("$1".to_string(), s1));
+                        }
+                        (vec!["body".to_string()], "body".to_string(), None, Vec::new(), None)
+                    }
+                    _ => (vec!["code".to_string()], "code".to_string(), None, Vec::new(), None),
+                };
+
+            let field_name = lane_field_name(&node.node_type, &active_lane);
+            let body_text = node
+                .fields
+                .get(field_name)
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            let inner_graph = parse_subgrid_lane_body(body_text, reg, problems);
+            let label = subgrid_label(&node);
+
+            let parent_graph = std::mem::replace(&mut sess.graph, inner_graph);
+            let parent_undo = std::mem::take(&mut sess.undo);
+            let parent_redo = std::mem::take(&mut sess.redo);
+            sess.subgrid_stack.push(SubGridFrame {
+                parent_graph,
+                parent_undo,
+                parent_redo,
+                parent_node_id: node_id,
+                parent_node_type: node.node_type,
+                label,
+                lane: active_lane,
+                available_lanes,
+                iter_var,
+                iter_index: 0,
+                iter_items,
+                taken_lane,
+                extra_vars,
+                pre_edit_parent: None,
+            });
+        }
+
+        MatrixCommand::SwitchSubGridLane { lane } => {
+            let Some(frame) = sess.subgrid_stack.last_mut() else {
+                return Err("not inside a Sub-Grid".into());
+            };
+            if !frame.available_lanes.contains(&lane) {
+                return Err(format!("lane '{lane}' not available in this Sub-Grid"));
+            }
+            if frame.lane == lane {
+                return Ok(());
+            }
+            let snap = if frame.pre_edit_parent.is_none() {
+                Some(frame.parent_graph.clone())
+            } else {
+                None
+            };
+            let changed = fold_into_parent(
+                &mut frame.parent_graph,
+                frame.parent_node_id,
+                &frame.parent_node_type,
+                &frame.lane,
+                &sess.graph,
+                reg,
+            );
+            if changed && frame.pre_edit_parent.is_none() {
+                frame.pre_edit_parent = snap;
+            }
+            frame.lane = lane;
+            let field_name = lane_field_name(&frame.parent_node_type, &frame.lane);
+            let next_body = frame
+                .parent_graph
+                .node(frame.parent_node_id)
+                .and_then(|n| n.fields.get(field_name))
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            sess.graph = parse_subgrid_lane_body(&next_body, reg, problems);
+            sess.undo.clear();
+            sess.redo.clear();
+        }
+
+        MatrixCommand::SetSubGridIter { index } => {
+            if let Some(frame) = sess.subgrid_stack.last_mut() {
+                if !frame.iter_items.is_empty() {
+                    frame.iter_index = index.min(frame.iter_items.len() - 1);
+                }
+            }
+        }
+
+        MatrixCommand::ExitSubGrid { to_depth } => {
+            if sess.subgrid_stack.is_empty() {
+                return Ok(());
+            }
+            let target = to_depth
+                .unwrap_or_else(|| sess.subgrid_stack.len().saturating_sub(1))
+                .min(sess.subgrid_stack.len());
+            while sess.subgrid_stack.len() > target {
+                let Some(mut frame) = sess.subgrid_stack.pop() else {
+                    break;
+                };
+                let had_lane_edit = frame.pre_edit_parent.is_some();
+                let before_parent = frame
+                    .pre_edit_parent
+                    .take()
+                    .unwrap_or_else(|| frame.parent_graph.clone());
+                let changed = fold_into_parent(
+                    &mut frame.parent_graph,
+                    frame.parent_node_id,
+                    &frame.parent_node_type,
+                    &frame.lane,
+                    &sess.graph,
+                    reg,
+                );
+                sess.graph = frame.parent_graph;
+                sess.undo = frame.parent_undo;
+                sess.redo = frame.parent_redo;
+                if changed || had_lane_edit {
+                    sess.undo.push(before_parent);
+                    if sess.undo.len() > crate::session::MAX_UNDO {
+                        let excess = sess.undo.len() - crate::session::MAX_UNDO;
+                        sess.undo.drain(0..excess);
+                    }
+                    sess.redo.clear();
+                }
+            }
+        }
+
         MatrixCommand::WriteScratch { name } => {
-            let bash = sess.graph.emit_bash(reg);
+            let bash = fold_full_bash(sess, reg);
             let hint = name.as_deref().unwrap_or(&sess.title);
             sess.scratch = Some(write_scratch_script(hint, &bash)?);
         }
@@ -1780,13 +2034,20 @@ fn bridge_and_detach_node(graph: &mut GraphState, nid: u32) {
 }
 
 pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diagnostic>) -> GraphView {
-    let bash = sess.graph.emit_bash(reg);
-    let (scopes, mut effects) = evaluate_live_preview(
+    let bash = fold_full_bash(sess, reg);
+    let ctx_vars = sess.active_context_vars();
+    let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
+        (sess.pinned_node_id, sess.spool_path.as_deref())
+    } else {
+        (None, None)
+    };
+    let (scopes, mut effects, taken_lanes, _data_out) = evaluate_live_preview(
         &sess.graph,
         reg,
         &sess.cwd,
-        sess.pinned_node_id,
-        sess.spool_path.as_deref(),
+        pin_id,
+        sp_path,
+        &ctx_vars,
     );
     if sess.last_run.as_ref().map(|r| r.rev == sess.rev).unwrap_or(false) {
         for ef in &mut effects {
@@ -2055,13 +2316,25 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 preview_wired_args.insert(field, expr);
             }
             let node_bash = reg.render_bash(&n.node_type, &n.fields, &preview_wired_args);
-            let defined_vars: HashSet<String> = sess
+            let mut defined_vars: HashSet<String> = sess
                 .graph
                 .nodes
                 .iter()
                 .filter(|x| x.node_type == "set-var")
                 .filter_map(|x| x.fields.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
                 .collect();
+            for (ck, _) in &ctx_vars {
+                defined_vars.insert(ck.trim_start_matches('$').to_string());
+            }
+            for frame in &sess.subgrid_stack {
+                if let Some(ref iv) = frame.iter_var {
+                    defined_vars.insert(iv.clone());
+                }
+                if frame.parent_node_type == "func-def" {
+                    defined_vars.insert("1".into());
+                    defined_vars.insert("2".into());
+                }
+            }
             let pre_cords = if n.node_type == "probe" {
                 Vec::new()
             } else if n.node_type == "set-var" {
@@ -2077,7 +2350,19 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                     extract_pre_cords(val_str, &def)
                 }
             } else {
-                extract_pre_cords(&node_bash, &defined_vars)
+                let mut node_def = defined_vars.clone();
+                if matches!(n.node_type.as_str(), "for-each" | "while-lines") {
+                    if let Some(lv) = n.fields.get("var").and_then(|v| v.as_str()).map(|s| s.trim()) {
+                        if !lv.is_empty() {
+                            node_def.insert(lv.to_string());
+                        }
+                    }
+                } else if n.node_type == "func-def" {
+                    for d in ["1", "2", "3", "4", "5", "6", "7", "8", "9"] {
+                        node_def.insert(d.to_string());
+                    }
+                }
+                extract_pre_cords(&node_bash, &node_def)
             };
             let supports_extra_flags = reg.supports_extra_flags(&n.node_type);
             let extra_flags = n
@@ -2107,6 +2392,16 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 .get("mock_pick")
                 .and_then(|v| v.as_u64())
                 .unwrap_or(0) as usize;
+            let can_dive = can_dive_node_type(&n.node_type);
+            let taken_lane = taken_lanes.get(&n.id).cloned();
+            let iter_count = if n.node_type == "for-each" {
+                let pat = n.fields.get("pattern").and_then(|v| v.as_str()).unwrap_or("");
+                compute_for_each_items(pat, &sess.cwd).len()
+            } else if n.node_type == "while-lines" {
+                scope.map(|sc| sc.in_lines).unwrap_or(0)
+            } else {
+                0
+            };
             NodeView {
                 id: n.id,
                 node_type: n.node_type.clone(),
@@ -2127,6 +2422,9 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 pin_label,
                 is_frame,
                 can_split,
+                can_dive,
+                taken_lane,
+                iter_count,
                 bypassed: n.bypassed,
                 soloed: sess.graph.solo_node_id == Some(n.id),
                 pre_cords,
@@ -2224,6 +2522,38 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
         None
     };
 
+    let subgrid = sess.subgrid_stack.last().map(|top| {
+        let mut breadcrumbs = vec![SubGridCrumb {
+            depth: 0,
+            label: "Root".into(),
+            lane: None,
+        }];
+        for (idx, fr) in sess.subgrid_stack.iter().enumerate() {
+            breadcrumbs.push(SubGridCrumb {
+                depth: idx + 1,
+                label: fr.label.clone(),
+                lane: if fr.available_lanes.len() > 1 {
+                    Some(fr.lane.clone())
+                } else {
+                    None
+                },
+            });
+        }
+        SubGridView {
+            depth: sess.subgrid_stack.len(),
+            node_id: top.parent_node_id,
+            node_type: top.parent_node_type.clone(),
+            label: top.label.clone(),
+            lane: top.lane.clone(),
+            available_lanes: top.available_lanes.clone(),
+            taken_lane: top.taken_lane.clone(),
+            iter_var: top.iter_var.clone(),
+            iter_index: top.iter_index,
+            iter_items: top.iter_items.clone(),
+            breadcrumbs,
+        }
+    });
+
     GraphView {
         rev: sess.rev,
         session_id: sess.session_id.clone(),
@@ -2244,9 +2574,154 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
         scratch: sess.scratch.clone(),
         last_run: sess.last_run.clone(),
         solo_node_id: sess.graph.solo_node_id,
+        subgrid,
         can_undo: !sess.undo.is_empty(),
         can_redo: !sess.redo.is_empty(),
     }
+}
+
+fn can_dive_node_type(node_type: &str) -> bool {
+    matches!(
+        node_type,
+        "if-cond" | "for-each" | "while-lines" | "func-def" | "block" | "script"
+    )
+}
+
+fn lane_field_name(node_type: &str, lane: &str) -> &'static str {
+    match (node_type, lane) {
+        ("if-cond", "else") => "else_body",
+        ("if-cond", _) => "then_body",
+        ("for-each" | "while-lines" | "func-def", _) => "body",
+        _ => "code",
+    }
+}
+
+fn truncate_str(s: &str, max_chars: usize) -> String {
+    let clean = s.replace('\n', " ");
+    let t = clean.trim();
+    if t.chars().count() <= max_chars {
+        t.to_string()
+    } else {
+        let mut out: String = t.chars().take(max_chars.saturating_sub(1)).collect();
+        out.push('…');
+        out
+    }
+}
+
+fn subgrid_label(n: &GraphNode) -> String {
+    match n.node_type.as_str() {
+        "if-cond" => {
+            let cond = n.fields.get("cond").and_then(|v| v.as_str()).unwrap_or("[ ... ]");
+            format!("if {}", truncate_str(cond, 22))
+        }
+        "for-each" => {
+            let var = n.fields.get("var").and_then(|v| v.as_str()).unwrap_or("f");
+            let pat = n.fields.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
+            format!("for {var} in {}", truncate_str(pat, 18))
+        }
+        "while-lines" => {
+            let var = n.fields.get("var").and_then(|v| v.as_str()).unwrap_or("line");
+            format!("while read {var}")
+        }
+        "func-def" => {
+            let name = n.fields.get("name").and_then(|v| v.as_str()).unwrap_or("fn");
+            format!("{name}()")
+        }
+        "block" => n
+            .fields
+            .get("label")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Block")
+            .to_string(),
+        _ => "script".to_string(),
+    }
+}
+
+fn parse_subgrid_lane_body(
+    body_text: &str,
+    reg: &NodeRegistry,
+    problems: &mut Vec<Diagnostic>,
+) -> GraphState {
+    let trimmed = body_text.trim();
+    if trimmed.is_empty() || trimmed == ":" {
+        return GraphState::new();
+    }
+    match parse_bash_to_graph(trimmed, reg, false) {
+        Ok(g) => g,
+        Err(e) => {
+            problems.push(Diagnostic {
+                severity: "warn".into(),
+                message: format!("Sub-Grid body opened verbatim: {e}"),
+                node_id: None,
+                help: None,
+            });
+            let mut g = GraphState::new();
+            g.original_source = Some(trimmed.to_string());
+            let mut fields = reg.default_fields("script");
+            fields.insert("code".into(), Value::String(trimmed.to_string()));
+            let nid = g.alloc_node_id();
+            g.nodes.push(GraphNode {
+                id: nid,
+                node_type: "script".into(),
+                gx: 2,
+                gy: 2,
+                fields,
+                span: Some((0, trimmed.len())),
+                bypassed: false,
+            });
+            g
+        }
+    }
+}
+
+fn fold_into_parent(
+    parent_graph: &mut GraphState,
+    parent_node_id: u32,
+    parent_node_type: &str,
+    lane: &str,
+    inner_graph: &GraphState,
+    reg: &NodeRegistry,
+) -> bool {
+    let new_body = if inner_graph.nodes.is_empty() {
+        String::new()
+    } else {
+        inner_graph.emit_bash(reg)
+    };
+    let field = lane_field_name(parent_node_type, lane);
+    let mut changed = false;
+    if let Some(n) = parent_graph.node_mut(parent_node_id) {
+        let old_val = n.fields.get(field).and_then(|v| v.as_str()).unwrap_or("");
+        if old_val.trim() != new_body.trim() {
+            n.fields.insert(field.to_string(), Value::String(new_body));
+            changed = true;
+        }
+    }
+    if changed && !parent_graph.dirty_nodes.contains(&parent_node_id) {
+        parent_graph.dirty_nodes.push(parent_node_id);
+    }
+    changed
+}
+
+/// Non-destructively fold any active Sub-Grid stack back to the complete root Bash script.
+pub fn fold_full_bash(sess: &SessionData, reg: &NodeRegistry) -> String {
+    if sess.subgrid_stack.is_empty() {
+        return sess.graph.emit_bash(reg);
+    }
+    let mut cur = sess.graph.clone();
+    for frame in sess.subgrid_stack.iter().rev() {
+        let mut parent = frame.parent_graph.clone();
+        fold_into_parent(
+            &mut parent,
+            frame.parent_node_id,
+            &frame.parent_node_type,
+            &frame.lane,
+            &cur,
+            reg,
+        );
+        cur = parent;
+    }
+    cur.emit_bash(reg)
 }
 
 /// Extract up to 3 unwired `$VAR` / `${VAR}` / `$1` references for Bitwig-style Pre-Cord stubs!

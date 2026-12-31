@@ -1,0 +1,47 @@
+version = 1
+id = "func-def"
+name = "fn()"
+family = "shell"
+effect = "pure"
+summary = "Reusable Bash function sub-grid"
+words = ["function", "fn", "def", "subroutine", "helper", "subgrid", "reusable"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "optional stdin when invoked" },
+]
+out = [
+  { id = "out", kind = "stream", help = "stdout when invoked" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "{name}() { {body}; }"
+
+[ui]
+frame = true
+badge = "fn()"
+
+[[ui.control]]
+field = "name"
+label = "name"
+widget = "text"
+default = "process"
+help = "function name (valid Bash identifier)"
+
+[[ui.control]]
+field = "sample_arg1"
+label = "sample $1"
+widget = "text"
+default = ""
+help = "preview-only $1 value when diving inside (never emitted in Bash)"
+
+[[ui.control]]
+field = "body"
+label = "body"
+widget = "text"
+default = "echo \"$1\""
+help = "function body — click ↘ Dive to edit as a visual sub-grid"
+
+[exit]
+0 = { means = "function defined", failed = false }

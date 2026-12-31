@@ -19,7 +19,7 @@ import {
   screenToWorld, nodeScreenRect, findPortHighlightTarget, findWireInsertTarget, findModuleDropTarget,
   hitTestWire, marqueeHitTest, knifeTrailHitWires, previewCollisionShifts, previewRightwardShifts,
   kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
-  truncate,
+  safeText, truncate,
 } from "./theme.js";
 import { PaletteView } from "./palette.js";
 import { CanvasView } from "./canvas.js";
@@ -651,6 +651,35 @@ export default class MatrixView extends View {
     this.dispatchCmd({ op: "promote_pre_cord", node_id: nodeId, var_name: varName }, cx);
   }
 
+  diveSubGrid(nodeId, lane, cx) {
+    this.sel = { nodeIds: [], wireIds: [] };
+    this.cancelActiveTextEdit(cx, true);
+    this.dispatchCmd({ op: "dive_subgrid", node_id: nodeId, lane: lane || null }, cx, () => {
+      this.fitView();
+    });
+  }
+
+  switchSubGridLane(lane, cx) {
+    if (!lane) return;
+    this.sel = { nodeIds: [], wireIds: [] };
+    this.cancelActiveTextEdit(cx, true);
+    this.dispatchCmd({ op: "switch_subgrid_lane", lane }, cx, () => {
+      this.fitView();
+    });
+  }
+
+  setSubGridIter(index, cx) {
+    this.dispatchCmd({ op: "set_subgrid_iter", index: Math.max(0, Math.floor(Number(index) || 0)) }, cx);
+  }
+
+  exitSubGrid(toDepth, cx) {
+    this.sel = { nodeIds: [], wireIds: [] };
+    this.cancelActiveTextEdit(cx, true);
+    this.dispatchCmd({ op: "exit_subgrid", to_depth: toDepth == null ? null : toDepth }, cx, () => {
+      this.fitView();
+    });
+  }
+
   setNodesBypass(nodeIds, bypassed, cx) {
     if (!Array.isArray(nodeIds) || nodeIds.length === 0) return;
     this.dispatchCmd({ op: "set_bypass", node_ids: nodeIds, bypassed: Boolean(bypassed) }, cx);
@@ -715,6 +744,11 @@ export default class MatrixView extends View {
       if (node?.can_split) {
         this.lastClickNodeId = null;
         this.dispatchCmd({ op: "split_script", node_id: nodeId }, cx);
+        return;
+      }
+      if (node?.can_dive) {
+        this.lastClickNodeId = null;
+        this.diveSubGrid(nodeId, null, cx);
         return;
       }
     }
@@ -2287,6 +2321,10 @@ export default class MatrixView extends View {
           this.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
           return;
         }
+        if (node?.can_dive) {
+          this.diveSubGrid(node.id, null, cx);
+          return;
+        }
       }
     }
   }
@@ -2657,6 +2695,217 @@ export default class MatrixView extends View {
           .child(div().w(this.inspectorWidth).h_full().flex_none().child(this.inspector))
       );
 
+    const sg = g?.subgrid || null;
+    let subgridBar = null;
+    if (sg) {
+      const crumbsRow = h_flex()
+        .flex_1()
+        .min_w(0)
+        .overflow_hidden()
+        .items_center()
+        .gap(5)
+        .child(
+          div()
+            .id("mx-sg-up")
+            .flex_none()
+            .px(8)
+            .py(3.5)
+            .rounded(5)
+            .bg(alpha(VIOLET, 0.24))
+            .border(1)
+            .border_color(alpha(VIOLET, 0.8))
+            .text_size(12)
+            .font_weight(700)
+            .text_color(WHITE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              this.exitSubGrid(null, cx);
+            })
+            .child("← Up [Esc]")
+        );
+      const crumbs = Array.isArray(sg.breadcrumbs) ? sg.breadcrumbs : [];
+      for (let i = 0; i < crumbs.length; i++) {
+        const cr = crumbs[i];
+        const isCurrent = cr.depth === sg.depth;
+        if (i > 0) {
+          crumbsRow.child(div().flex_none().text_size(12).text_color(DIM).child("›"));
+        }
+        const label = cr.lane ? `${cr.label} [${cr.lane.toUpperCase()}]` : cr.label;
+        crumbsRow.child(
+          div()
+            .id(`mx-sg-crumb-${cr.depth}`)
+            .flex_none()
+            .px(7)
+            .py(2.5)
+            .rounded(4)
+            .bg(isCurrent ? alpha(VIOLET, 0.2) : INPUT_BG)
+            .border(1)
+            .border_color(isCurrent ? VIOLET : BORDER_SUBTLE)
+            .text_size(11.5)
+            .font_weight(isCurrent ? 700 : 500)
+            .text_color(isCurrent ? WHITE : MUTED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              if (!isCurrent) this.exitSubGrid(cr.depth, cx);
+            })
+            .child(safeText(truncate(label, 28)))
+        );
+      }
+
+      const rightControls = h_flex().flex_none().items_center().gap(6);
+      if (Array.isArray(sg.available_lanes) && sg.available_lanes.length > 1) {
+        const laneGroup = h_flex().flex_none().items_center().gap(4);
+        for (let i = 0; i < sg.available_lanes.length; i++) {
+          const ln = sg.available_lanes[i];
+          const active = sg.lane === ln;
+          const taken = sg.taken_lane === ln;
+          const lnCol = ln === "then" ? GREEN : AMBER;
+          laneGroup.child(
+            div()
+              .id(`mx-sg-lane-${ln}`)
+              .flex_none()
+              .px(9)
+              .py(3.5)
+              .rounded(5)
+              .bg(active ? alpha(lnCol, 0.24) : INPUT_BG)
+              .border(1)
+              .border_color(active ? lnCol : taken ? alpha(lnCol, 0.55) : BORDER)
+              .text_size(11.5)
+              .font_weight(active ? 700 : 600)
+              .text_color(active ? WHITE : taken ? lnCol : MUTED)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                if (!active) this.switchSubGridLane(ln, cx);
+              })
+              .child(taken ? `● ${ln.toUpperCase()}` : ln.toUpperCase())
+          );
+        }
+        rightControls.child(laneGroup);
+      }
+
+      if (sg.iter_var) {
+        const items = Array.isArray(sg.iter_items) ? sg.iter_items : [];
+        if (items.length > 0) {
+          const idx = clamp(sg.iter_index || 0, 0, items.length - 1);
+          const curVal = items[idx] ?? "";
+          rightControls.child(
+            h_flex()
+              .id("mx-sg-scrubber")
+              .flex_none()
+              .items_center()
+              .gap(4)
+              .px(6)
+              .py(2.5)
+              .rounded(5)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(alpha(CYAN, 0.6))
+              .child(
+                div()
+                  .id("mx-sg-iter-prev")
+                  .px(5)
+                  .py(1)
+                  .rounded(3)
+                  .bg(idx > 0 ? alpha(CYAN, 0.16) : "#00000000")
+                  .text_size(11.5)
+                  .font_weight(700)
+                  .text_color(idx > 0 ? CYAN : DIM)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    if (idx > 0) this.setSubGridIter(idx - 1, cx);
+                  })
+                  .child("◀")
+              )
+              .child(
+                div()
+                  .px(4)
+                  .text_size(11.5)
+                  .font_weight(700)
+                  .text_color(AMBER)
+                  .child(safeText(`$${sg.iter_var}`))
+              )
+              .child(div().text_size(11.5).text_color(DIM).child("="))
+              .child(
+                div()
+                  .px(5)
+                  .py(1)
+                  .rounded(3)
+                  .bg(alpha(CYAN, 0.12))
+                  .text_size(11.5)
+                  .font_weight(600)
+                  .text_color(WHITE)
+                  .child(safeText(`"${truncate(curVal, 22)}"`))
+              )
+              .child(
+                div()
+                  .px(4)
+                  .text_size(11)
+                  .text_color(MUTED)
+                  .child(`(${idx + 1} / ${items.length})`)
+              )
+              .child(
+                div()
+                  .id("mx-sg-iter-next")
+                  .px(5)
+                  .py(1)
+                  .rounded(3)
+                  .bg(idx + 1 < items.length ? alpha(CYAN, 0.16) : "#00000000")
+                  .text_size(11.5)
+                  .font_weight(700)
+                  .text_color(idx + 1 < items.length ? CYAN : DIM)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    if (idx + 1 < items.length) this.setSubGridIter(idx + 1, cx);
+                  })
+                  .child("▶")
+              )
+          );
+        } else {
+          rightControls.child(
+            div()
+              .px(8)
+              .py(3)
+              .rounded(4)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER_SUBTLE)
+              .text_size(11.5)
+              .text_color(DIM)
+              .child(safeText(`$${sg.iter_var} · no sample items in cwd`))
+          );
+        }
+      } else if (sg.node_type === "func-def") {
+        rightControls.child(
+          div()
+            .px(8)
+            .py(3)
+            .rounded(4)
+            .bg(alpha(VIOLET, 0.16))
+            .border(1)
+            .border_color(alpha(VIOLET, 0.45))
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(VIOLET)
+            .child(safeText(`fn body · folds into ${sg.label}`))
+        );
+      }
+
+      subgridBar = h_flex()
+        .id("mx-subgrid-bar")
+        .w_full()
+        .h(38)
+        .flex_none()
+        .px(10)
+        .gap(8)
+        .items_center()
+        .justify_between()
+        .bg("#130f22")
+        .border_b(1)
+        .border_color(alpha(VIOLET, 0.55))
+        .child(crumbsRow)
+        .child(rightControls);
+    }
+
     return v_flex()
       .id("matrix-root")
       .size_full()
@@ -2679,6 +2928,8 @@ export default class MatrixView extends View {
           this.cancelDrag(cx);
         } else if (this.textEdit) {
           this.cancelActiveTextEdit(cx);
+        } else if (this.graph?.subgrid) {
+          this.exitSubGrid(null, cx);
         } else {
           this.requestClose(cx);
         }
@@ -2759,6 +3010,7 @@ export default class MatrixView extends View {
       .when(this.paletteOpen, el =>
         el.child(div().w_full().h(200).flex_none().child(this.palette))
       )
+      .when(Boolean(subgridBar), el => el.child(subgridBar))
       .child(workspace);
   }
 }

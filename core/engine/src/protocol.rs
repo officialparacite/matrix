@@ -215,6 +215,30 @@ pub enum MatrixCommand {
     CollapseToScript {
         node_ids: Vec<u32>,
     },
+    /// Dive into a container node (`if-cond`, `for-each`, `while-lines`, `func-def`, `block`, `script`)
+    /// as a first-class visual Sub-Grid (bounded stack depth <= 8).
+    #[serde(rename = "dive_subgrid")]
+    DiveSubGrid {
+        node_id: u32,
+        #[serde(default)]
+        lane: Option<String>,
+    },
+    /// Switch between lanes inside an active Sub-Grid (e.g. `if-cond` `"then"` <-> `"else"`).
+    #[serde(rename = "switch_subgrid_lane")]
+    SwitchSubGridLane {
+        lane: String,
+    },
+    /// Scrub the active iteration index inside a `for-each` / `while-lines` Sub-Grid.
+    #[serde(rename = "set_subgrid_iter")]
+    SetSubGridIter {
+        index: usize,
+    },
+    /// Exit back up to `to_depth` (0 = Root) or 1 level up when `None`, folding changes into the parent node.
+    #[serde(rename = "exit_subgrid")]
+    ExitSubGrid {
+        #[serde(default)]
+        to_depth: Option<usize>,
+    },
     ParseBashLine {
         text: String,
         #[serde(default)]
@@ -319,6 +343,12 @@ pub struct NodeView {
     pub pin_label: Option<String>,
     pub is_frame: bool,
     pub can_split: bool,
+    #[serde(default)]
+    pub can_dive: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taken_lane: Option<String>,
+    #[serde(default)]
+    pub iter_count: usize,
     #[serde(default)]
     pub bypassed: bool,
     #[serde(default)]
@@ -510,6 +540,35 @@ pub struct RunResult {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubGridCrumb {
+    pub depth: usize,
+    pub label: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lane: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SubGridView {
+    pub depth: usize,
+    pub node_id: u32,
+    pub node_type: String,
+    pub label: String,
+    pub lane: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_lanes: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taken_lane: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub iter_var: Option<String>,
+    #[serde(default)]
+    pub iter_index: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub iter_items: Vec<String>,
+    #[serde(default)]
+    pub breadcrumbs: Vec<SubGridCrumb>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphView {
     pub rev: u64,
     pub session_id: String,
@@ -533,6 +592,8 @@ pub struct GraphView {
     pub last_run: Option<RunResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub solo_node_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subgrid: Option<SubGridView>,
     pub can_undo: bool,
     pub can_redo: bool,
 }

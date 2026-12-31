@@ -548,6 +548,27 @@ export class CanvasView extends View {
                 .child("pinned")
             )
           )
+          .when(!isBypassed && !isGated && node.can_dive, e2 =>
+            e2.child(
+              div()
+                .id(`mx-dive-${node.id}`)
+                .px(Math.max(2, 6.5 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(VIOLET, 0.24))
+                .border(Math.max(0.5, 1.1 * z))
+                .border_color(alpha(VIOLET, 0.85))
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(WHITE)
+                .cursor_pointer()
+                .on_mouse_down("left", (_ev, cx) => {
+                  cx.stop_propagation();
+                  h.diveSubGrid(node.id, null, cx);
+                })
+                .child("↘ Dive")
+            )
+          )
           .when(!isBypassed && !isGated && node.can_split, e2 =>
             e2.child(
               div()
@@ -569,7 +590,7 @@ export class CanvasView extends View {
                 .child("Split")
             )
           )
-          .when(!isBypassed && !isSoloed && !isGated && node.node_type !== "block" && !node.pin_label && !node.can_split, e2 =>
+          .when(!isBypassed && !isSoloed && !isGated && node.node_type !== "block" && !node.pin_label && !node.can_split && !node.can_dive, e2 =>
             e2.child(
               div()
                 .px(Math.max(2, 6 * z))
@@ -1361,6 +1382,163 @@ export class CanvasView extends View {
       const cc = ctrls.find(c => c.field === "cond");
       const cond = String(cc?.value ?? "") || "[ ... ]";
       inner.child(inlineBox("cond", cond, Boolean(cc?.wired), 22, false));
+      const taken = node.taken_lane || null;
+      const ec = ctrls.find(c => c.field === "else_body");
+      const hasElse = Boolean(String(ec?.value ?? "").trim());
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(
+            div()
+              .id(`mx-if-then-${node.id}`)
+              .flex_1()
+              .px(Math.max(2, 5 * z))
+              .py(Math.max(0.8, 2 * z))
+              .rounded(rSm)
+              .bg(taken === "then" ? alpha(GREEN, 0.22) : INPUT_BG)
+              .border(bSm)
+              .border_color(taken === "then" ? GREEN : BORDER_SUBTLE)
+              .text_size(microFs)
+              .font_weight(700)
+              .text_color(isBypassed ? MUTE_GRAY : taken === "then" ? GREEN : MUTED)
+              .cursor_pointer()
+              .on_mouse_down("left", (ev, cx) => {
+                if (ev?.modifiers?.alt) return;
+                cx.stop_propagation();
+                h.diveSubGrid(node.id, "then", cx);
+              })
+              .child(taken === "then" ? "● THEN" : "THEN")
+          )
+          .child(
+            div()
+              .id(`mx-if-else-${node.id}`)
+              .flex_1()
+              .px(Math.max(2, 5 * z))
+              .py(Math.max(0.8, 2 * z))
+              .rounded(rSm)
+              .bg(taken === "else" ? alpha(AMBER, 0.22) : INPUT_BG)
+              .border(bSm)
+              .border_color(taken === "else" ? AMBER : hasElse ? alpha(AMBER, 0.4) : BORDER_SUBTLE)
+              .text_size(microFs)
+              .font_weight(700)
+              .text_color(isBypassed ? MUTE_GRAY : taken === "else" ? AMBER : hasElse ? FG : DIM)
+              .cursor_pointer()
+              .on_mouse_down("left", (ev, cx) => {
+                if (ev?.modifiers?.alt) return;
+                cx.stop_propagation();
+                h.diveSubGrid(node.id, "else", cx);
+              })
+              .child(taken === "else" ? "● ELSE" : hasElse ? "ELSE" : "+ ELSE")
+          )
+      );
+    } else if (node.node_type === "for-each") {
+      const pc = ctrls.find(c => c.field === "pattern");
+      const vc = ctrls.find(c => c.field === "var");
+      const pv = pc?.wired ? "← wired" : String(pc?.value ?? "*.log");
+      const vv = String(vc?.value ?? "f");
+      inner.child(inlineBox("pattern", pv || "*.log", Boolean(pc?.wired), 20, false));
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(Math.max(2, 4 * z))
+          .child(
+            div()
+              .px(Math.max(2, 5 * z))
+              .py(Math.max(0.6, 1.8 * z))
+              .rounded(rSm)
+              .bg(alpha(AMBER, 0.14))
+              .border(bSm)
+              .border_color(alpha(AMBER, 0.45))
+              .text_size(microFs)
+              .font_weight(700)
+              .text_color(isBypassed ? MUTE_GRAY : AMBER)
+              .child(safeText(`$${vv}`))
+          )
+          .child(
+            div()
+              .px(Math.max(2, 5 * z))
+              .py(Math.max(0.6, 1.8 * z))
+              .rounded(rSm)
+              .bg(alpha(VIOLET, 0.16))
+              .border(bSm)
+              .border_color(alpha(VIOLET, 0.45))
+              .text_size(microFs)
+              .font_weight(600)
+              .text_color(isBypassed ? MUTE_GRAY : VIOLET)
+              .child(node.iter_count > 0 ? `${node.iter_count} items` : "sub-grid")
+          )
+      );
+    } else if (node.node_type === "while-lines") {
+      const vc = ctrls.find(c => c.field === "var");
+      const bc = ctrls.find(c => c.field === "body");
+      const vv = String(vc?.value ?? "line");
+      const bv = String(bc?.value ?? "").replace(/\s+/g, " ").trim() || "echo \"$line\"";
+      inner.child(inlineBox("body", bv, false, 20, false));
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .justify_between()
+          .gap(Math.max(2, 4 * z))
+          .child(
+            div()
+              .px(Math.max(2, 5 * z))
+              .py(Math.max(0.6, 1.8 * z))
+              .rounded(rSm)
+              .bg(alpha(AMBER, 0.14))
+              .border(bSm)
+              .border_color(alpha(AMBER, 0.45))
+              .text_size(microFs)
+              .font_weight(700)
+              .text_color(isBypassed ? MUTE_GRAY : AMBER)
+              .child(safeText(`$${vv}`))
+          )
+          .child(
+            div()
+              .px(Math.max(2, 5 * z))
+              .py(Math.max(0.6, 1.8 * z))
+              .rounded(rSm)
+              .bg(alpha(VIOLET, 0.16))
+              .border(bSm)
+              .border_color(alpha(VIOLET, 0.45))
+              .text_size(microFs)
+              .font_weight(600)
+              .text_color(isBypassed ? MUTE_GRAY : VIOLET)
+              .child(node.iter_count > 0 ? `${node.iter_count} lines` : "per line")
+          )
+      );
+    } else if (node.node_type === "func-def") {
+      const nc = ctrls.find(c => c.field === "name");
+      const bc = ctrls.find(c => c.field === "body");
+      const nm = String(nc?.value ?? "process");
+      const bodyPreview = String(bc?.value ?? "").split("\n")[0]?.trim() || ":";
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(div().flex_none().text_size(microFs).font_weight(700).text_color(VIOLET).child("fn"))
+          .child(inlineBox("name", nm, false, 14, true))
+          .child(div().flex_none().text_size(microFs).font_weight(700).text_color(DIM).child("()"))
+      );
+      inner.child(
+        div()
+          .w_full()
+          .px(padX)
+          .py(Math.max(1, 2.5 * z))
+          .rounded(rSm)
+          .bg("#050c08")
+          .border(bSm)
+          .border_color(alpha(VIOLET, 0.45))
+          .truncate()
+          .text_size(microFs)
+          .text_color(isBypassed ? MUTE_GRAY : CYAN)
+          .child(truncate(bodyPreview, 24))
+      );
     } else {
       const mainCtrl = ctrls.find(c => c.widget !== "switch" && c.widget !== "stepper");
       if (mainCtrl) {

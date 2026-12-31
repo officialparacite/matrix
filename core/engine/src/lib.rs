@@ -36,6 +36,7 @@ mod tests {
             redo: Vec::new(),
             scratch: None,
             last_run: None,
+            subgrid_stack: Vec::new(),
         };
         (sess, reg)
     }
@@ -1384,6 +1385,166 @@ echo "done"
         let net_ef = vc.effects.iter().find(|e| e.node_id == 6).expect("curl NET receipt");
         assert_eq!(net_ef.action, "NET");
         assert!(net_ef.summary.contains("POST") && net_ef.summary.contains("https://api.local/hook"), "summary={}", net_ef.summary);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn checkpoint3_nested_subgrids_if_lanes_loop_scrubber_func_and_rg_fzf_import() {
+        let tmp = format!("/tmp/matrix_cp3_test_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        std::fs::write(format!("{tmp}/alpha.log"), "INFO alpha ok\n").unwrap();
+        std::fs::write(format!("{tmp}/beta.log"), "ERROR beta boom\n").unwrap();
+        std::fs::write(format!("{tmp}/gamma.log"), "WARN gamma slow\n").unwrap();
+
+        let mut probs = Vec::new();
+
+        // 1. `if-cond`: live `taken_lane` == `"then"`, dive THEN, edit, switch ELSE, drop node, exit -> folds cleanly + atomic Undo!
+        let (mut s_if, mut r_if) = make_sess("if [ -f alpha.log ]; then echo found; else echo missing; fi", false);
+        s_if.cwd = tmp.clone();
+        let v_if0 = build_view(&s_if, &r_if, Vec::new());
+        let if_node = v_if0.nodes.iter().find(|n| n.node_type == "if-cond").expect("if-cond");
+        assert!(if_node.can_dive);
+        assert_eq!(if_node.taken_lane.as_deref(), Some("then"), "alpha.log exists so THEN must be active");
+
+        apply_in_memory(&mut s_if, &mut r_if, MatrixCommand::DiveSubGrid { node_id: if_node.id, lane: Some("then".into()) }, &mut probs).unwrap();
+        let v_in_then = build_view(&s_if, &r_if, Vec::new());
+        let sg = v_in_then.subgrid.as_ref().expect("subgrid view");
+        assert_eq!(sg.lane, "then");
+        assert_eq!(sg.taken_lane.as_deref(), Some("then"));
+        assert_eq!(sg.available_lanes, vec!["then", "else"]);
+        let then_echo = v_in_then.nodes.iter().find(|n| n.node_type == "print").unwrap().id;
+        apply_in_memory(&mut s_if, &mut r_if, MatrixCommand::SetField { node_id: then_echo, field: "text".into(), value: Value::String("alpha_ready".into()) }, &mut probs).unwrap();
+
+        apply_in_memory(&mut s_if, &mut r_if, MatrixCommand::SwitchSubGridLane { lane: "else".into() }, &mut probs).unwrap();
+        let v_in_else = build_view(&s_if, &r_if, Vec::new());
+        assert_eq!(v_in_else.subgrid.as_ref().unwrap().lane, "else");
+        let else_echo = v_in_else.nodes.iter().find(|n| n.node_type == "print").unwrap().id;
+        apply_in_memory(&mut s_if, &mut r_if, MatrixCommand::SetField { node_id: else_echo, field: "text".into(), value: Value::String("no_alpha".into()) }, &mut probs).unwrap();
+
+        // Even BEFORE exiting Sub-Grid, `GraphView.bash` reflects the full folded root script!
+        let v_folded = build_view(&s_if, &r_if, Vec::new());
+        assert_eq!(v_folded.bash, "if [ -f alpha.log ]; then echo alpha_ready; else echo no_alpha; fi");
+
+        apply_in_memory(&mut s_if, &mut r_if, MatrixCommand::ExitSubGrid { to_depth: None }, &mut probs).unwrap();
+        let v_out = build_view(&s_if, &r_if, Vec::new());
+        assert!(v_out.subgrid.is_none());
+        assert_eq!(v_out.bash, "if [ -f alpha.log ]; then echo alpha_ready; else echo no_alpha; fi");
+
+        // Single atomic Undo at Root reverts BOTH lane edits cleanly!
+        apply_in_memory(&mut s_if, &mut r_if, MatrixCommand::Undo, &mut probs).unwrap();
+        assert_eq!(build_view(&s_if, &r_if, Vec::new()).bash, "if [ -f alpha.log ]; then echo found; else echo missing; fi");
+
+        // 2. `for-each` glob + Iteration Scrubber (`alpha.log` -> `beta.log`) live-updates inner `cat "$f"` & `echo "$f"`!
+        let (mut s_for, mut r_for) = make_sess("for f in *.log; do [ -e \"$f\" ] || continue; echo \"$f\"; done", false);
+        s_for.cwd = tmp.clone();
+        let v_for0 = build_view(&s_for, &r_for, Vec::new());
+        let for_id = v_for0.nodes[0].id;
+        assert_eq!(v_for0.nodes[0].iter_count, 3);
+        apply_in_memory(&mut s_for, &mut r_for, MatrixCommand::DiveSubGrid { node_id: for_id, lane: None }, &mut probs).unwrap();
+        let vf_in0 = build_view(&s_for, &r_for, Vec::new());
+        let fsg0 = vf_in0.subgrid.as_ref().unwrap();
+        assert_eq!(fsg0.iter_var.as_deref(), Some("f"));
+        assert_eq!(fsg0.iter_items, vec!["alpha.log", "beta.log", "gamma.log"]);
+        assert_eq!(vf_in0.scopes.get(&vf_in0.nodes[0].id).unwrap().out_head, vec!["alpha.log"]);
+        // No false `$f` pre-cord inside the loop Sub-Grid!
+        assert!(vf_in0.nodes[0].pre_cords.is_empty(), "pre_cords={:?}", vf_in0.nodes[0].pre_cords);
+
+        // Scrub to iteration 1 (`beta.log`) -> live preview immediately switches to `"beta.log"`!
+        apply_in_memory(&mut s_for, &mut r_for, MatrixCommand::SetSubGridIter { index: 1 }, &mut probs).unwrap();
+        let vf_in1 = build_view(&s_for, &r_for, Vec::new());
+        assert_eq!(vf_in1.subgrid.as_ref().unwrap().iter_index, 1);
+        assert_eq!(vf_in1.scopes.get(&vf_in1.nodes[0].id).unwrap().out_head, vec!["beta.log"]);
+
+        // Drop a `cat "$f"` inside the loop Sub-Grid -> reads `beta.log` live AND folds cleanly on exit!
+        apply_in_memory(&mut s_for, &mut r_for, MatrixCommand::DropNodeOnCanvas { node_type: "read-file".into(), gx: 2, gy: 14 }, &mut probs).unwrap();
+        let cat_id = s_for.graph.nodes.iter().find(|n| n.node_type == "read-file").unwrap().id;
+        apply_in_memory(&mut s_for, &mut r_for, MatrixCommand::SetField { node_id: cat_id, field: "paths".into(), value: Value::String("$f".into()) }, &mut probs).unwrap();
+        let vf_cat = build_view(&s_for, &r_for, Vec::new());
+        assert_eq!(vf_cat.scopes.get(&cat_id).unwrap().out_head, vec!["ERROR beta boom"]);
+        apply_in_memory(&mut s_for, &mut r_for, MatrixCommand::ExitSubGrid { to_depth: None }, &mut probs).unwrap();
+        let vf_done = build_view(&s_for, &r_for, Vec::new());
+        assert!(vf_done.bash.contains("cat \"$f\"") && vf_done.bash.contains("[ -e \"$f\" ] || continue"), "bash={}", vf_done.bash);
+
+        // 3. `for-each` explicit word list (`rg fzf bat jq`) MUST NOT emit `[ -e "$cmd" ] || continue`!
+        let (mut s_wl, mut r_wl) = make_sess("", false);
+        apply_in_memory(&mut s_wl, &mut r_wl, MatrixCommand::DropNodeOnCanvas { node_type: "for-each".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        let wl_id = s_wl.graph.nodes[0].id;
+        apply_in_memory(&mut s_wl, &mut r_wl, MatrixCommand::SetField { node_id: wl_id, field: "var".into(), value: Value::String("cmd".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_wl, &mut r_wl, MatrixCommand::SetField { node_id: wl_id, field: "pattern".into(), value: Value::String("rg fzf bat jq".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_wl, &mut r_wl, MatrixCommand::SetField { node_id: wl_id, field: "body".into(), value: Value::String("echo \"$cmd\"".into()) }, &mut probs).unwrap();
+        let v_wl = build_view(&s_wl, &r_wl, Vec::new());
+        assert_eq!(v_wl.bash, "for cmd in rg fzf bat jq; do echo \"$cmd\"; done");
+        let wl_out = Command::new("bash").arg("-c").arg(&v_wl.bash).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&wl_out.stdout), "rg\nfzf\nbat\njq\n");
+
+        // 4. `while-lines` Sub-Grid captures upstream lines into the Iteration Scrubber!
+        let (mut s_wh, mut r_wh) = make_sess("printf 'row1\\nrow2\\n' | while IFS= read -r item; do echo \"$item\"; done", false);
+        let wh_id = s_wh.graph.nodes.iter().find(|n| n.node_type == "while-lines").unwrap().id;
+        apply_in_memory(&mut s_wh, &mut r_wh, MatrixCommand::DiveSubGrid { node_id: wh_id, lane: None }, &mut probs).unwrap();
+        let v_wh0 = build_view(&s_wh, &r_wh, Vec::new());
+        assert_eq!(v_wh0.subgrid.as_ref().unwrap().iter_items, vec!["row1", "row2"]);
+        assert_eq!(v_wh0.scopes.get(&v_wh0.nodes[0].id).unwrap().out_head, vec!["row1"]);
+        apply_in_memory(&mut s_wh, &mut r_wh, MatrixCommand::SetSubGridIter { index: 1 }, &mut probs).unwrap();
+        let v_wh1 = build_view(&s_wh, &r_wh, Vec::new());
+        assert_eq!(v_wh1.scopes.get(&v_wh1.nodes[0].id).unwrap().out_head, vec!["row2"]);
+
+        // 5. `func-def` (`fn()`) with preview-only `sample_arg1` — never leaks into Bash!
+        let (mut s_fn, mut r_fn) = make_sess("", false);
+        apply_in_memory(&mut s_fn, &mut r_fn, MatrixCommand::DropNodeOnCanvas { node_type: "func-def".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        let fn_id = s_fn.graph.nodes[0].id;
+        apply_in_memory(&mut s_fn, &mut r_fn, MatrixCommand::SetField { node_id: fn_id, field: "name".into(), value: Value::String("greet".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fn, &mut r_fn, MatrixCommand::SetField { node_id: fn_id, field: "sample_arg1".into(), value: Value::String("Matrix".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fn, &mut r_fn, MatrixCommand::DiveSubGrid { node_id: fn_id, lane: None }, &mut probs).unwrap();
+        let v_fn_in = build_view(&s_fn, &r_fn, Vec::new());
+        assert_eq!(v_fn_in.scopes.get(&v_fn_in.nodes[0].id).unwrap().out_head, vec!["Matrix"]);
+        apply_in_memory(&mut s_fn, &mut r_fn, MatrixCommand::ExitSubGrid { to_depth: None }, &mut probs).unwrap();
+        let v_fn_out = build_view(&s_fn, &r_fn, Vec::new());
+        assert_eq!(v_fn_out.bash, "greet() { echo \"$1\"; }");
+        assert!(!v_fn_out.bash.contains("Matrix"), "sample_arg1 must NEVER leak into Bash!");
+
+        // 6. Real `rg-fzf`-scale multi-function script import: parses `func-def`, `for-each`, `if-cond`, Law 1 byte-for-byte!
+        let rg_fzf_src = r#"#!/usr/bin/env bash
+set -euo pipefail
+
+show_help() {
+  echo "Usage: rg-fzf [query]"
+}
+
+die() {
+  echo "error: $1" >&2
+  exit 1
+}
+
+for cmd in rg fzf bat jq; do
+  command -v "$cmd" >/dev/null || die "missing $cmd"
+done
+
+if [ -f alpha.log ]; then
+  cat alpha.log | grep -i info
+else
+  echo "no log"
+fi
+"#;
+        let (mut s_rg, mut r_rg) = make_sess(rg_fzf_src, false);
+        s_rg.cwd = tmp.clone();
+        let v_rg = build_view(&s_rg, &r_rg, Vec::new());
+        assert_eq!(v_rg.bash, rg_fzf_src, "Law 1 violated on rg-fzf-scale script!");
+        let fn_count = v_rg.nodes.iter().filter(|n| n.node_type == "func-def").count();
+        assert_eq!(fn_count, 2, "expected 2 func-def nodes (show_help, die); nodes={:?}", v_rg.nodes.iter().map(|n| &n.node_type).collect::<Vec<_>>());
+        assert!(v_rg.nodes.iter().any(|n| n.node_type == "for-each"), "expected for-each");
+        assert!(v_rg.nodes.iter().any(|n| n.node_type == "if-cond" && n.taken_lane.as_deref() == Some("then")));
+        // Diving into `die()` and exiting untouched preserves Law 1 byte-for-byte!
+        let die_node = v_rg.nodes.iter().find(|n| n.node_type == "func-def" && n.bash.starts_with("die(")).unwrap();
+        assert!(!die_node.pre_cords.contains(&"$1".to_string()), "func-def must not emit false $1 pre-cord: {:?}", die_node.pre_cords);
+        let for_cmd_node = v_rg.nodes.iter().find(|n| n.node_type == "for-each").unwrap();
+        assert!(!for_cmd_node.pre_cords.contains(&"$cmd".to_string()), "for-each must not emit false $cmd pre-cord: {:?}", for_cmd_node.pre_cords);
+        let die_id = die_node.id;
+        apply_in_memory(&mut s_rg, &mut r_rg, MatrixCommand::DiveSubGrid { node_id: die_id, lane: None }, &mut probs).unwrap();
+        assert_eq!(s_rg.graph.nodes.len(), 2, "die() body should parse into 2 inner nodes");
+        apply_in_memory(&mut s_rg, &mut r_rg, MatrixCommand::ExitSubGrid { to_depth: None }, &mut probs).unwrap();
+        assert_eq!(build_view(&s_rg, &r_rg, Vec::new()).bash, rg_fzf_src, "untouched dive+exit must preserve Law 1!");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -115,6 +115,7 @@ fn run_parse_line(args: &[String]) -> Result<String, String> {
         redo: Vec::new(),
         scratch: None,
         last_run: None,
+        subgrid_stack: Vec::new(),
     };
     let view = build_view(&sess, &reg, Vec::new());
     serde_json::to_string(&view).map_err(|e| e.to_string())

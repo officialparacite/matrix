@@ -383,6 +383,109 @@ export class InspectorView extends View {
         )
     );
 
+    // Sub-Grid Dive Controls (Nested visual graphs for if/else, for, while, fn(), block, script!)
+    if (node.can_dive) {
+      if (node.node_type === "if-cond") {
+        const taken = node.taken_lane || null;
+        items.push(
+          v_flex()
+            .w_full()
+            .flex_none()
+            .p(11)
+            .rounded(9)
+            .bg(CARD_BG)
+            .border(1)
+            .border_color(alpha(VIOLET, 0.55))
+            .gap(7)
+            .child(
+              h_flex()
+                .justify_between()
+                .items_center()
+                .child(div().text_size(12).font_weight(700).text_color(VIOLET).child("SUB-GRID BRANCHES"))
+                .when(Boolean(taken), el =>
+                  el.child(
+                    div()
+                      .text_size(11.5)
+                      .font_weight(700)
+                      .text_color(taken === "then" ? GREEN : AMBER)
+                      .child(`● ${taken.toUpperCase()} active`)
+                  )
+                )
+            )
+            .child(
+              h_flex()
+                .w_full()
+                .gap(7)
+                .child(
+                  div()
+                    .id(`mx-insp-dive-then-${node.id}`)
+                    .flex_1()
+                    .px(10)
+                    .py(7)
+                    .rounded(6)
+                    .bg(alpha(GREEN, taken === "then" ? 0.24 : 0.14))
+                    .border(1)
+                    .border_color(taken === "then" ? GREEN : alpha(GREEN, 0.55))
+                    .text_size(12.5)
+                    .font_weight(700)
+                    .text_color(WHITE)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.diveSubGrid(node.id, "then", cx);
+                    })
+                    .child(taken === "then" ? "↘ ● THEN" : "↘ Dive THEN")
+                )
+                .child(
+                  div()
+                    .id(`mx-insp-dive-else-${node.id}`)
+                    .flex_1()
+                    .px(10)
+                    .py(7)
+                    .rounded(6)
+                    .bg(alpha(AMBER, taken === "else" ? 0.24 : 0.14))
+                    .border(1)
+                    .border_color(taken === "else" ? AMBER : alpha(AMBER, 0.55))
+                    .text_size(12.5)
+                    .font_weight(700)
+                    .text_color(WHITE)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.diveSubGrid(node.id, "else", cx);
+                    })
+                    .child(taken === "else" ? "↘ ● ELSE" : "↘ Dive ELSE")
+                )
+            )
+        );
+      } else {
+        items.push(
+          div()
+            .id(`mx-insp-dive-${node.id}`)
+            .w_full()
+            .flex_none()
+            .px(12)
+            .py(8)
+            .rounded(7)
+            .bg(alpha(VIOLET, 0.2))
+            .border(1)
+            .border_color(VIOLET)
+            .text_size(13)
+            .font_weight(700)
+            .text_color(WHITE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.diveSubGrid(node.id, null, cx);
+            })
+            .child(
+              node.node_type === "for-each" || node.node_type === "while-lines"
+                ? `↘ Dive Into Loop Sub-Grid${node.iter_count > 0 ? ` (${node.iter_count} items)` : ""}`
+                : node.node_type === "func-def"
+                  ? "↘ Dive Into Function Sub-Grid"
+                  : "↘ Dive Into Sub-Grid"
+            )
+        );
+      }
+    }
+
     // Terminal Block Sub-Grid controls: PINNED/LIVE toggle, Scope Mode (subshell vs group), and cwd drift banner!
     if (node.node_type === "block") {
       const isPinned = node.source_mode === "pinned";
