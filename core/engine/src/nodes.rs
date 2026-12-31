@@ -403,16 +403,29 @@ impl NodeRegistry {
             let name_raw = fields.get("name").and_then(|v| v.as_str()).unwrap_or("VAR").trim();
             let name = if is_valid_ident(name_raw) { name_raw } else { "VAR" };
             let exported = fields.get("exported").and_then(|v| v.as_bool()).unwrap_or(false);
+            let literal = fields.get("literal").and_then(|v| v.as_bool()).unwrap_or(false);
             let val_expr = if let Some(w) = wired_args.get("value") {
                 w.clone()
             } else {
                 let raw_val = fields.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                if raw_val.starts_with("$(")
-                    || raw_val.starts_with("\"$")
-                    || raw_val.starts_with('$')
-                    || (raw_val.starts_with('"') && raw_val.ends_with('"') && raw_val.contains('$'))
+                if literal {
+                    quote_arg(raw_val)
+                } else if raw_val.starts_with("$(")
+                    || (raw_val.starts_with('"') && raw_val.ends_with('"') && raw_val.len() >= 2 && raw_val.contains('$'))
                 {
                     raw_val.to_string()
+                } else if raw_val.contains('$') {
+                    // Formatted / interpolated Bash string: auto-double-quote so `$VAR`, `${VAR}`, `$(cmd)` expand cleanly!
+                    let mut escaped = String::with_capacity(raw_val.len() + 4);
+                    let mut prev_bs = false;
+                    for ch in raw_val.chars() {
+                        if ch == '"' && !prev_bs {
+                            escaped.push('\\');
+                        }
+                        escaped.push(ch);
+                        prev_bs = ch == '\\' && !prev_bs;
+                    }
+                    format!("\"{escaped}\"")
                 } else {
                     quote_arg(raw_val)
                 }

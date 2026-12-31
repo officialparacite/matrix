@@ -6,10 +6,10 @@
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  CARD_BG, INPUT_BG, BORDER, WHITE, CYAN, AMBER, FG, MUTED, DIM, RED,
+  CARD_BG, INPUT_BG, BORDER, WHITE, CYAN, AMBER, GREEN, FG, MUTED, DIM, RED,
   GRID_UNIT, CARD_HEADER_H, CARD_PORT_INSET,
   sigColor, familyColor, alpha, clamp, wireControlPoints,
-  bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText,
+  bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,
 } from "./theme.js";
 
 export class OverlayView extends View {
@@ -21,10 +21,11 @@ export class OverlayView extends View {
     const h = this.host;
     const drag = h.drag;
     const modal = h.deleteModal;
+    const closeModal = h.closeModal;
     const quickAdd = h.quickAdd;
 
     // Zero-size idle stub when nothing is active
-    if (!drag && !modal && !quickAdd) {
+    if (!drag && !modal && !closeModal && !quickAdd) {
       return div().w(0).h(0);
     }
 
@@ -570,6 +571,139 @@ export class OverlayView extends View {
                         h.confirmDeleteModal(cx);
                       })
                       .child("Delete")
+                  )
+              )
+          )
+      );
+    }
+
+    // 10. Centered Close Confirmation Dialog (Apply to terminal vs Discard changes)
+    if (closeModal) {
+      const isBlk = closeModal.mode === "block";
+      layers.push(
+        div()
+          .id("mx-close-modal-backdrop")
+          .absolute()
+          .left(0)
+          .top(0)
+          .size_full()
+          .bg("#040806cc")
+          .flex()
+          .items_center()
+          .justify_center()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            h.closeCloseModal(cx);
+          })
+          .child(
+            v_flex()
+              .id("mx-close-modal-box")
+              .w(490)
+              .p(20)
+              .rounded(11)
+              .bg(CARD_BG)
+              .border(1.5)
+              .border_color(CYAN)
+              .gap(13)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                div()
+                  .text_size(16.5)
+                  .font_weight(700)
+                  .text_color(WHITE)
+                  .child(isBlk ? "Take changes back to terminal?" : "Save scratch script before closing?")
+              )
+              .child(
+                div()
+                  .text_size(13)
+                  .text_color(MUTED)
+                  .child(
+                    isBlk
+                      ? "Apply drops this Bash into your terminal prompt. Discard closes Matrix without touching your prompt."
+                      : "Save writes an executable .sh scratch script. Discard closes without saving."
+                  )
+              )
+              .when(Boolean(closeModal.bash), el =>
+                el.child(
+                  div()
+                    .px(11)
+                    .py(8)
+                    .rounded(6)
+                    .bg(INPUT_BG)
+                    .border(1)
+                    .border_color(BORDER)
+                    .text_size(12.5)
+                    .text_color(CYAN)
+                    .child(truncate(closeModal.bash, 140))
+                )
+              )
+              .child(
+                h_flex()
+                  .w_full()
+                  .justify_between()
+                  .items_center()
+                  .gap(8)
+                  .pt(4)
+                  .child(
+                    div()
+                      .id("mx-close-discard")
+                      .px(13)
+                      .py(8)
+                      .rounded(5)
+                      .bg(alpha(RED, 0.16))
+                      .border(1)
+                      .border_color(alpha(RED, 0.72))
+                      .text_size(13)
+                      .font_weight(600)
+                      .text_color(RED)
+                      .cursor_pointer()
+                      .on_mouse_down("left", (_e, cx) => {
+                        cx.stop_propagation();
+                        h.discardAndClose(cx);
+                      })
+                      .child("Discard [d]")
+                  )
+                  .child(
+                    h_flex()
+                      .gap(8)
+                      .child(
+                        div()
+                          .id("mx-close-cancel")
+                          .px(13)
+                          .py(8)
+                          .rounded(5)
+                          .bg(INPUT_BG)
+                          .border(1)
+                          .border_color(BORDER)
+                          .text_size(13)
+                          .font_weight(500)
+                          .text_color(FG)
+                          .cursor_pointer()
+                          .on_mouse_down("left", (_e, cx) => {
+                            cx.stop_propagation();
+                            h.closeCloseModal(cx);
+                          })
+                          .child("Cancel [Esc]")
+                      )
+                      .child(
+                        div()
+                          .id("mx-close-apply")
+                          .px(15)
+                          .py(8)
+                          .rounded(5)
+                          .bg(alpha(GREEN, 0.26))
+                          .border(1)
+                          .border_color(GREEN)
+                          .text_size(13)
+                          .font_weight(700)
+                          .text_color(WHITE)
+                          .cursor_pointer()
+                          .on_mouse_down("left", (_e, cx) => {
+                            cx.stop_propagation();
+                            h.finishAndClose(false, cx);
+                          })
+                          .child(isBlk ? "Apply to prompt [↵]" : "Save .sh [↵]")
+                      )
                   )
               )
           )

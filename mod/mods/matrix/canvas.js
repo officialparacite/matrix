@@ -6,7 +6,7 @@
 //   - Inset rounded family accent bars INSIDE each card so all 4 curved corners stay crisp
 //   - Floating bottom-right live interactive Viewport Minimap
 import { View, div, PathBuilder } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Input } from "gpui-base";
 import {
   CANVAS_BG, CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
@@ -1056,47 +1056,94 @@ export class CanvasView extends View {
     const padY = Math.max(1.5, 3.8 * z);
     const rSm = Math.max(1.5, 5.5 * z);
     const bSm = Math.max(0.5, 1 * z);
+    const canInlineEdit = !isBypassed && z >= 0.45;
 
-    let mainPreviewText = null;
-    let mainWired = false;
+    const inlineBox = (fieldName, valText, wired, maxChars = 22, flexGrow = false) => {
+      const isEd = Boolean(
+        h.textEdit &&
+        h.textEdit.kind === "field" &&
+        h.textEdit.inline &&
+        h.textEdit.nodeId === node.id &&
+        h.textEdit.field === fieldName &&
+        h.textEdit.state
+      );
+      let el = div()
+        .id(`mx-card-fld-${node.id}-${fieldName}`)
+        .px(padX)
+        .py(isEd ? Math.max(1, 2 * z) : padY)
+        .rounded(rSm)
+        .bg(isEd ? "#050d09" : INPUT_BG)
+        .border(isEd ? Math.max(1, 1.4 * z) : bSm)
+        .border_color(isEd ? CYAN : isBypassed ? MUTE_BORDER : wired ? alpha(AMBER, 0.72) : BORDER_SUBTLE)
+        .overflow_hidden();
+      el = flexGrow ? el.flex_1().min_w(0) : el.w_full();
+      if (isEd) {
+        return el
+          .h(Math.max(18, Math.round(25 * z)))
+          .flex()
+          .items_center()
+          .cursor_text()
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .child(Input.new(h.textEdit.state).w_full().h_full().text_size(Math.max(9, ctrlFs)).text_color(WHITE));
+      }
+      if (canInlineEdit && !wired) {
+        el = el
+          .cursor_text()
+          .on_mouse_down("left", (ev, cx) => {
+            if (ev?.modifiers?.alt) return;
+            cx.stop_propagation();
+            h.beginInlineFieldEdit(node, fieldName, cx);
+          });
+      }
+      return el
+        .whitespace_nowrap()
+        .text_size(ctrlFs)
+        .text_color(isBypassed ? MUTE_GRAY : wired ? AMBER : FG)
+        .child(truncate(valText, maxChars));
+    };
+
     if (node.node_type === "set-var") {
-      const nm = ctrls.find(c => c.field === "name")?.value || "VAR";
+      const nc = ctrls.find(c => c.field === "name");
       const vc = ctrls.find(c => c.field === "value");
-      mainWired = Boolean(vc?.wired);
-      mainPreviewText = `${nm}=${mainWired ? "← wired" : String(vc?.value ?? "")}`;
+      const nm = String(nc?.value ?? "VAR");
+      const vw = Boolean(vc?.wired);
+      const vv = vw ? "← wired" : String(vc?.value ?? "").replace(/\s+/g, " ").trim() || "(value)";
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(inlineBox("name", nm, false, 10, true))
+          .child(div().flex_none().text_size(ctrlFs).font_weight(700).text_color(DIM).child("="))
+          .child(inlineBox("value", vv, vw, 14, true))
+      );
     } else if (node.node_type === "replace-text") {
-      const f = ctrls.find(c => c.field === "find")?.value ?? "";
-      const r = ctrls.find(c => c.field === "replace")?.value ?? "";
-      mainPreviewText = `${f} → ${r}`;
+      const fc = ctrls.find(c => c.field === "find");
+      const rc = ctrls.find(c => c.field === "replace");
+      const fv = fc?.wired ? "← wired" : String(fc?.value ?? "") || "(find)";
+      const rv = rc?.wired ? "← wired" : String(rc?.value ?? "") || "(repl)";
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(inlineBox("find", fv, Boolean(fc?.wired), 10, true))
+          .child(div().flex_none().text_size(ctrlFs).text_color(DIM).child("→"))
+          .child(inlineBox("replace", rv, Boolean(rc?.wired), 10, true))
+      );
     } else if (node.node_type === "if-cond") {
-      const cond = ctrls.find(c => c.field === "cond")?.value ?? "";
-      mainPreviewText = String(cond || "[ ... ]");
+      const cc = ctrls.find(c => c.field === "cond");
+      const cond = String(cc?.value ?? "") || "[ ... ]";
+      inner.child(inlineBox("cond", cond, Boolean(cc?.wired), 22, false));
     } else {
       const mainCtrl = ctrls.find(c => c.widget !== "switch" && c.widget !== "stepper");
       if (mainCtrl) {
-        mainWired = Boolean(mainCtrl.wired);
-        mainPreviewText = mainCtrl.wired
+        const mainWired = Boolean(mainCtrl.wired);
+        const txt = mainWired
           ? "← wired"
-          : String(mainCtrl.value ?? "").replace(/\s+/g, " ").trim() || "(empty)";
+          : String(mainCtrl.value ?? "").replace(/\s+/g, " ").trim() || "(click to type)";
+        inner.child(inlineBox(mainCtrl.field, txt, mainWired, 22, false));
       }
-    }
-
-    if (mainPreviewText != null) {
-      inner.child(
-        div()
-          .w_full()
-          .px(padX)
-          .py(padY)
-          .rounded(rSm)
-          .bg(INPUT_BG)
-          .border(bSm)
-          .border_color(isBypassed ? MUTE_BORDER : mainWired ? alpha(AMBER, 0.72) : BORDER_SUBTLE)
-          .whitespace_nowrap()
-          .overflow_hidden()
-          .text_size(ctrlFs)
-          .text_color(isBypassed ? MUTE_GRAY : mainWired ? AMBER : FG)
-          .child(truncate(mainPreviewText, 22))
-      );
     }
 
     // Live interactive switches & steppers stay active at ANY zoom (Bitwig rule!)

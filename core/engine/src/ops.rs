@@ -1628,8 +1628,20 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 .filter(|x| x.node_type == "set-var")
                 .filter_map(|x| x.fields.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
                 .collect();
-            let pre_cords = if n.node_type == "set-var" || n.node_type == "probe" {
+            let pre_cords = if n.node_type == "probe" {
                 Vec::new()
+            } else if n.node_type == "set-var" {
+                let self_name = n.fields.get("name").and_then(|v| v.as_str()).unwrap_or("");
+                let mut def = defined_vars.clone();
+                if !self_name.is_empty() {
+                    def.insert(self_name.to_string());
+                }
+                let val_str = n.fields.get("value").and_then(|v| v.as_str()).unwrap_or("");
+                if n.fields.get("literal").and_then(|v| v.as_bool()).unwrap_or(false) {
+                    Vec::new()
+                } else {
+                    extract_pre_cords(val_str, &def)
+                }
             } else {
                 extract_pre_cords(&node_bash, &defined_vars)
             };

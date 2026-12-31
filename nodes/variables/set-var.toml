@@ -32,7 +32,7 @@ label = "value"
 widget = "text"
 default = "app.log"
 port = true
-help = "value or $(command) to store"
+help = "text, formatted string (\"Hello $USER\"), or $(command)"
 
 [[ui.control]]
 field = "exported"
@@ -40,6 +40,13 @@ label = "export"
 widget = "switch"
 default = false
 help = "export to child processes"
+
+[[ui.control]]
+field = "literal"
+label = "literal"
+widget = "switch"
+default = false
+help = "keep $VAR unexpanded with single quotes"
 
 [exit]
 0 = { means = "assigned", failed = false }

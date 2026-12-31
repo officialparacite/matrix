@@ -947,5 +947,25 @@ echo "done"
         assert!(vpc1.nodes.iter().any(|n| n.node_type == "set-var"), "PromotePreCord must create set-var");
         let echo_after = vpc1.nodes.iter().find(|n| n.id == echo_node.id).unwrap();
         assert!(!echo_after.pre_cords.contains(&"$DEPLOY_ENV".to_string()), "promoted var should clear pre-cord stub");
+
+        // 5. Formatted / interpolated strings in `var=` (`set-var`): auto double-quote, live expansion & literal mode!
+        let (mut sess_fmt, mut reg_fmt) = make_sess("", false);
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        let host_id = sess_fmt.graph.nodes[0].id;
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::SetField { node_id: host_id, field: "name".into(), value: Value::String("HOST".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::SetField { node_id: host_id, field: "value".into(), value: Value::String("api.local".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 2, gy: 14 }, &mut probs).unwrap();
+        let url_id = sess_fmt.graph.nodes[1].id;
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::SetField { node_id: url_id, field: "name".into(), value: Value::String("URL".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::SetField { node_id: url_id, field: "value".into(), value: Value::String("https://$HOST:$PORT/v1".into()) }, &mut probs).unwrap();
+        let vfmt = build_view(&sess_fmt, &reg_fmt, Vec::new());
+        assert!(vfmt.bash.contains("URL=\"https://$HOST:$PORT/v1\""), "formatted var bash={}", vfmt.bash);
+        assert_eq!(vfmt.scopes.get(&url_id).unwrap().out_head, vec!["$URL = https://api.local:/v1"]);
+        let url_node = vfmt.nodes.iter().find(|n| n.id == url_id).unwrap();
+        assert!(url_node.pre_cords.contains(&"$PORT".to_string()) && !url_node.pre_cords.contains(&"$HOST".to_string()), "pre_cords={:?}", url_node.pre_cords);
+        // Literal switch keeps `$HOST` unexpanded with single quotes!
+        apply_in_memory(&mut sess_fmt, &mut reg_fmt, MatrixCommand::SetField { node_id: url_id, field: "literal".into(), value: Value::Bool(true) }, &mut probs).unwrap();
+        let vlit = build_view(&sess_fmt, &reg_fmt, Vec::new());
+        assert!(vlit.bash.contains("URL='https://$HOST:$PORT/v1'"), "literal var bash={}", vlit.bash);
     }
 }

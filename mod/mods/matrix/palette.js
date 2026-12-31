@@ -4,7 +4,7 @@
 //   - Smooth mouse-wheel horizontal scrolling directly over the module shelf!
 //   - Hardware-styled miniature cards with labeled ports + modal delete trigger (`×`)
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Input } from "gpui-base";
 import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
@@ -61,13 +61,11 @@ export class PaletteView extends View {
     if (scrollX !== (h.paletteScrollX || 0)) h.paletteScrollX = scrollX;
 
     // Top search + signal legend strip
-    const searchDisplay = editingSearch
-      ? h.textEdit.value.slice(0, h.textEdit.cursor) + "▌" + h.textEdit.value.slice(h.textEdit.cursor)
-      : (h.paletteQuery || "Search command or primitive (cat, grep, sed, var=, if, for…)  [/]");
+    const searchDisplay = h.paletteQuery || "Search command or primitive (cat, grep, sed, var=, if, for…)  [/]";
 
     const topStrip = h_flex()
       .w_full()
-      .h(40)
+      .h(38)
       .flex_none()
       .px(10)
       .gap(10)
@@ -81,13 +79,13 @@ export class PaletteView extends View {
           .items_center()
           .gap(6)
           .flex_1()
-          .max_w(500)
+          .max_w(520)
           .child(
             div()
               .id("mx-pal-search")
               .flex_1()
-              .h(28)
-              .px(10)
+              .h(26)
+              .px(9)
               .rounded(5)
               .bg(INPUT_BG)
               .border(1)
@@ -97,19 +95,26 @@ export class PaletteView extends View {
               .overflow_hidden()
               .cursor_text()
               .on_mouse_down("left", (_e, cx) => {
+                if (editingSearch && h.textEdit?.state) {
+                  cx.stop_propagation();
+                  return;
+                }
                 h.beginTextEdit({
                   kind: "palette_search",
                   value: h.paletteQuery || "",
+                  placeholder: "Search command or primitive…",
                   multiLine: false,
                 }, cx);
               })
               .child(
-                div()
-                  .text_size(13)
-                  .whitespace_nowrap()
-                  .overflow_hidden()
-                  .text_color(editingSearch ? WHITE : h.paletteQuery ? FG : DIM)
-                  .child(safeText(searchDisplay))
+                editingSearch && h.textEdit?.state
+                  ? Input.new(h.textEdit.state).w_full().h_full().text_size(12.5).text_color(WHITE)
+                  : div()
+                      .text_size(12.5)
+                      .whitespace_nowrap()
+                      .overflow_hidden()
+                      .text_color(h.paletteQuery ? FG : DIM)
+                      .child(safeText(searchDisplay))
               )
           )
           .when(Boolean(h.paletteQuery), el =>
@@ -150,7 +155,7 @@ export class PaletteView extends View {
           )
       );
 
-    // Clean 5-column x 2-row category selector (All + Blocks + 8 primitive categories = 10 crisp pills!)
+    // Slim full-width single-row horizontal category pill strip (gives full width below to module cards!)
     const gridItems = [
       { id: "all", label: "All", count: countAllNodes(cats), color: CYAN },
       { id: "blocks", label: "Blocks", count: termBlocks.length, color: AMBER },
@@ -165,71 +170,60 @@ export class PaletteView extends View {
       });
     }
 
-    const catPanel = v_flex()
-      .w(458)
-      .h_full()
+    const catBar = h_flex()
+      .id("mx-pal-cats")
+      .w_full()
+      .h(34)
       .flex_none()
-      .p(8)
-      .gap(8)
-      .justify_center()
-      .border_r(1)
-      .border_color(BORDER)
+      .px(10)
+      .gap(5)
+      .items_center()
+      .bg("#0a120e")
+      .border_b(1)
+      .border_color(BORDER_SUBTLE)
       .overflow_hidden();
 
-    for (let r = 0; r < Math.ceil(gridItems.length / 5); r++) {
-      const rowEl = h_flex().gap(5).w_full();
-      for (let c = 0; c < 5; c++) {
-        const item = gridItems[r * 5 + c];
-        if (!item) {
-          rowEl.child(div().flex_1().h(46));
-          continue;
-        }
-        const selected = !query && activeCat === item.id;
-        rowEl.child(
-          div()
-            .id(`mx-cat-${item.id}`)
-            .flex_1()
-            .min_w(0)
-            .h(46)
-            .px(6)
-            .rounded(6)
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap(2)
-            .overflow_hidden()
-            .bg(selected ? alpha(item.color, 0.2) : "#111b15")
-            .border(1)
-            .border_color(selected ? item.color : BORDER_SUBTLE)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.setActiveCategory(item.id, cx);
-            })
-            .child(
-              div()
-                .w_full()
-                .truncate()
-                .text_size(11.5)
-                .font_weight(selected ? 700 : 500)
-                .text_color(selected ? WHITE : FG)
-                .child(item.label)
-            )
-            .child(
-              div()
-                .text_size(10.5)
-                .text_color(selected ? item.color : DIM)
-                .child(String(item.count))
-            )
-        );
-      }
-      catPanel.child(rowEl);
+    for (let i = 0; i < gridItems.length; i++) {
+      const item = gridItems[i];
+      const selected = !query && activeCat === item.id;
+      catBar.child(
+        h_flex()
+          .id(`mx-cat-${item.id}`)
+          .flex_none()
+          .h(24)
+          .px(8)
+          .gap(5)
+          .rounded(5)
+          .items_center()
+          .bg(selected ? alpha(item.color, 0.22) : "#111b15")
+          .border(1)
+          .border_color(selected ? item.color : BORDER_SUBTLE)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.setActiveCategory(item.id, cx);
+          })
+          .child(
+            div()
+              .text_size(11.5)
+              .font_weight(selected ? 700 : 500)
+              .text_color(selected ? WHITE : FG)
+              .whitespace_nowrap()
+              .child(item.label)
+          )
+          .child(
+            div()
+              .text_size(10.5)
+              .text_color(selected ? item.color : DIM)
+              .child(String(item.count))
+          )
+      );
     }
 
-    // Horizontally wheel-scrollable shelf!
+    // Horizontally wheel-scrollable full-width shelf!
     const track = h_flex()
       .absolute()
       .left(Math.round(10 - scrollX))
-      .top(10)
+      .top(6)
       .items_center()
       .gap(CARD_GAP);
 
@@ -321,15 +315,8 @@ export class PaletteView extends View {
       .border_color(BORDER)
       .overflow_hidden()
       .child(topStrip)
-      .child(
-        h_flex()
-          .flex_1()
-          .w_full()
-          .min_h(0)
-          .overflow_hidden()
-          .child(catPanel)
-          .child(shelf)
-      );
+      .child(catBar)
+      .child(shelf);
   }
 
   renderTermBlockCard(tb) {
@@ -340,9 +327,9 @@ export class PaletteView extends View {
     return v_flex()
       .id(`mx-pal-blk-${tb.id}`)
       .w(CARD_W)
-      .h(124)
+      .h(110)
       .flex_none()
-      .rounded(10)
+      .rounded(9)
       .bg(CARD_BG)
       .border(1)
       .border_color(alpha(AMBER, 0.55))
@@ -355,15 +342,15 @@ export class PaletteView extends View {
         div()
           .w_full()
           .px(11)
-          .pt(6)
-          .pb(2)
+          .pt(5)
+          .pb(1)
           .flex_none()
           .child(div().w_full().h(3).rounded_full().bg(AMBER))
       )
       .child(
         h_flex()
           .w_full()
-          .h(28)
+          .h(25)
           .px(10)
           .gap(6)
           .items_center()
@@ -397,8 +384,8 @@ export class PaletteView extends View {
         div()
           .w_full()
           .px(10)
-          .pt(5)
-          .text_size(12)
+          .pt(3)
+          .text_size(11.5)
           .text_color(CYAN)
           .whitespace_nowrap()
           .overflow_hidden()
@@ -409,8 +396,8 @@ export class PaletteView extends View {
           .flex_1()
           .w_full()
           .mx(7)
-          .mb(7)
-          .mt(4)
+          .mb(6)
+          .mt(3)
           .px(7)
           .rounded(6)
           .bg(INPUT_BG)
@@ -449,7 +436,7 @@ export class PaletteView extends View {
       ? node.ports_out_info
       : (node.ports_out || []).map(k => ({ kind: k, label: k }));
 
-    const inCol = v_flex().gap(5).justify_center().min_w(0);
+    const inCol = v_flex().gap(3).justify_center().min_w(0);
     for (let i = 0; i < Math.min(3, ins.length); i++) {
       inCol.child(
         h_flex()
@@ -460,7 +447,7 @@ export class PaletteView extends View {
       );
     }
 
-    const outCol = v_flex().gap(5).justify_center().items_end().min_w(0);
+    const outCol = v_flex().gap(3).justify_center().items_end().min_w(0);
     for (let i = 0; i < Math.min(3, outs.length); i++) {
       outCol.child(
         h_flex()
@@ -474,9 +461,9 @@ export class PaletteView extends View {
     return v_flex()
       .id(`mx-pal-${node.node_type}`)
       .w(CARD_W)
-      .h(124)
+      .h(110)
       .flex_none()
-      .rounded(10)
+      .rounded(9)
       .bg(CARD_BG)
       .border(1)
       .border_color(alpha(famCol, 0.45))
@@ -490,15 +477,15 @@ export class PaletteView extends View {
         div()
           .w_full()
           .px(11)
-          .pt(6)
-          .pb(2)
+          .pt(5)
+          .pb(1)
           .flex_none()
           .child(div().w_full().h(3).rounded_full().bg(famCol))
       )
       .child(
         h_flex()
           .w_full()
-          .h(28)
+          .h(25)
           .px(10)
           .gap(6)
           .items_center()
@@ -562,8 +549,8 @@ export class PaletteView extends View {
         div()
           .w_full()
           .px(10)
-          .pt(5)
-          .text_size(12)
+          .pt(3)
+          .text_size(11.5)
           .text_color(MUTED)
           .whitespace_nowrap()
           .overflow_hidden()
@@ -574,8 +561,8 @@ export class PaletteView extends View {
           .flex_1()
           .w_full()
           .mx(7)
-          .mb(7)
-          .mt(4)
+          .mb(6)
+          .mt(3)
           .px(7)
           .rounded(6)
           .bg(INPUT_BG)

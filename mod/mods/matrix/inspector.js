@@ -3,7 +3,7 @@
 //   - Self-documenting port descriptions + Live Scopes
 //   - Modal confirmation trigger for deleting custom `.toml` nodes
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, ScrollHandle, Scrollbar } from "gpui-base";
+import { h_flex, v_flex, Input, Editor, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, PINK,
@@ -849,12 +849,13 @@ export class InspectorView extends View {
     const editing =
       h.textEdit &&
       h.textEdit.kind === "field" &&
+      !h.textEdit.inline &&
       h.textEdit.nodeId === node.id &&
-      h.textEdit.field === c.field;
-    const rawVal = editing ? h.textEdit.value : String(c.value ?? "");
-    const displayVal = editing
-      ? rawVal.slice(0, h.textEdit.cursor) + "▌" + rawVal.slice(h.textEdit.cursor)
-      : (rawVal || "(click to type)");
+      h.textEdit.field === c.field &&
+      Boolean(h.textEdit.state);
+    const isMulti = (node.node_type === "script" || node.node_type === "block") && c.field === "code";
+    const rawVal = String(c.value ?? "");
+    const displayVal = rawVal || "(click to type)";
 
     return v_flex()
       .w_full()
@@ -866,38 +867,65 @@ export class InspectorView extends View {
           .when(c.wired, el => el.child(div().text_size(12).text_color(AMBER).child("wired via port")))
       )
       .child(
-        div()
-          .id(`mx-ifld-${node.id}-${c.field}`)
-          .w_full()
-          .px(11)
-          .py(8)
-          .rounded(6)
-          .bg(INPUT_BG)
-          .border(1)
-          .border_color(editing ? CYAN : c.wired ? alpha(AMBER, 0.7) : BORDER)
-          .text_size(13.5)
-          .text_color(editing ? WHITE : rawVal ? FG : DIM)
-          .cursor_text()
-          .on_mouse_down("left", (_e, cx) => {
-            h.beginTextEdit({
-              kind: "field",
-              nodeId: node.id,
-              field: c.field,
-              value: String(c.value ?? ""),
-              multiLine: node.node_type === "script" && c.field === "code",
-            }, cx);
-          })
-          .child(truncate(displayVal, 180))
+        editing
+          ? isMulti
+            ? div()
+                .id(`mx-ifld-${node.id}-${c.field}`)
+                .w_full()
+                .h(180)
+                .p(4)
+                .rounded(6)
+                .bg(INPUT_BG)
+                .border(1.5)
+                .border_color(CYAN)
+                .overflow_hidden()
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .child(Editor.new(h.textEdit.state).size_full().text_size(12.5))
+            : div()
+                .id(`mx-ifld-${node.id}-${c.field}`)
+                .w_full()
+                .h(34)
+                .px(10)
+                .flex()
+                .items_center()
+                .rounded(6)
+                .bg(INPUT_BG)
+                .border(1.5)
+                .border_color(CYAN)
+                .cursor_text()
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .child(Input.new(h.textEdit.state).w_full().h_full().text_size(13.5).text_color(WHITE))
+          : div()
+              .id(`mx-ifld-${node.id}-${c.field}`)
+              .w_full()
+              .px(11)
+              .py(8)
+              .rounded(6)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(c.wired ? alpha(AMBER, 0.7) : BORDER)
+              .text_size(13.5)
+              .text_color(rawVal ? FG : DIM)
+              .cursor_text()
+              .on_mouse_down("left", (_e, cx) => {
+                h.beginTextEdit({
+                  kind: "field",
+                  nodeId: node.id,
+                  field: c.field,
+                  value: String(c.value ?? ""),
+                  placeholder: c.help || c.label,
+                  multiLine: isMulti,
+                  inline: false,
+                }, cx);
+              })
+              .child(truncate(displayVal, 180))
       );
   }
 
   renderSaveAsNodeBox(nodeIds, scriptNodeId) {
     const h = this.host;
-    const editing = h.textEdit && h.textEdit.kind === "save_name";
-    const nameVal = editing ? h.textEdit.value : (h.saveNodeNameDraft || "my-node");
-    const display = editing
-      ? nameVal.slice(0, h.textEdit.cursor) + "▌" + nameVal.slice(h.textEdit.cursor)
-      : nameVal;
+    const editing = Boolean(h.textEdit && h.textEdit.kind === "save_name" && h.textEdit.state);
+    const nameVal = h.saveNodeNameDraft || "my-node";
 
     return v_flex()
       .w_full()
@@ -913,28 +941,44 @@ export class InspectorView extends View {
         h_flex()
           .gap(7)
           .child(
-            div()
-              .id("mx-savenode-name")
-              .flex_1()
-              .px(9)
-              .py(7)
-              .rounded(5)
-              .bg(INPUT_BG)
-              .border(1)
-              .border_color(editing ? PINK : BORDER)
-              .text_size(13)
-              .text_color(WHITE)
-              .cursor_text()
-              .on_mouse_down("left", (_e, cx) => {
-                h.beginTextEdit({
-                  kind: "save_name",
-                  value: h.saveNodeNameDraft || "my-node",
-                  multiLine: false,
-                  nodeIds,
-                  scriptNodeId,
-                }, cx);
-              })
-              .child(safeText(display))
+            editing
+              ? div()
+                  .id("mx-savenode-name")
+                  .flex_1()
+                  .h(32)
+                  .px(9)
+                  .flex()
+                  .items_center()
+                  .rounded(5)
+                  .bg(INPUT_BG)
+                  .border(1.5)
+                  .border_color(PINK)
+                  .cursor_text()
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .child(Input.new(h.textEdit.state).w_full().h_full().text_size(13).text_color(WHITE))
+              : div()
+                  .id("mx-savenode-name")
+                  .flex_1()
+                  .px(9)
+                  .py(7)
+                  .rounded(5)
+                  .bg(INPUT_BG)
+                  .border(1)
+                  .border_color(BORDER)
+                  .text_size(13)
+                  .text_color(WHITE)
+                  .cursor_text()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.beginTextEdit({
+                      kind: "save_name",
+                      value: h.saveNodeNameDraft || "my-node",
+                      placeholder: "my-node",
+                      multiLine: false,
+                      nodeIds,
+                      scriptNodeId,
+                    }, cx);
+                  })
+                  .child(safeText(nameVal))
           )
           .child(
             div()
@@ -1456,22 +1500,12 @@ export class InspectorView extends View {
       return [div().w_full().flex_none().text_size(12).text_color(DIM).child("Select any node on the canvas to view or edit its .toml config.")];
     }
 
-    const editing = h.textEdit && h.textEdit.kind === "toml" && h.textEdit.nodeType === target.node_type;
-    const raw = editing ? h.textEdit.value : (target.toml_source || "");
+    const editing = Boolean(h.textEdit && h.textEdit.kind === "toml" && h.textEdit.nodeType === target.node_type && h.textEdit.state);
+    const raw = target.toml_source || "";
     const lines = raw.split("\n");
     const VISIBLE_LINES = 18;
     const maxScroll = Math.max(0, lines.length - VISIBLE_LINES);
     const curScroll = Math.max(0, Math.min(maxScroll, h.tomlScrollLine || 0));
-
-    // Find cursor (lineIdx, colIdx) when editing
-    let curLineIdx = -1;
-    let curColIdx = 0;
-    if (editing) {
-      const before = raw.slice(0, h.textEdit.cursor);
-      const parts = before.split("\n");
-      curLineIdx = parts.length - 1;
-      curColIdx = parts[parts.length - 1].length;
-    }
 
     const badgeText = target.can_delete
       ? "custom (.toml)"
@@ -1488,74 +1522,80 @@ export class InspectorView extends View {
           ? CYAN
           : PINK;
 
-    const codeBox = v_flex()
-      .id("mx-toml-editor")
-      .w_full()
-      .h(360)
-      .p(9)
-      .gap(1)
-      .rounded(7)
-      .bg(INPUT_BG)
-      .border(1.5)
-      .border_color(editing ? CYAN : BORDER)
-      .overflow_hidden()
-      .cursor_text()
-      .on_mouse_down("left", (_e, cx) => {
-        if (!editing) {
+    let codeBox;
+    if (editing) {
+      codeBox = div()
+        .id("mx-toml-editor")
+        .w_full()
+        .h(360)
+        .p(4)
+        .rounded(7)
+        .bg(INPUT_BG)
+        .border(1.5)
+        .border_color(CYAN)
+        .overflow_hidden()
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .child(Editor.new(h.textEdit.state).size_full().text_size(12.5));
+    } else {
+      codeBox = v_flex()
+        .id("mx-toml-editor")
+        .w_full()
+        .h(360)
+        .p(9)
+        .gap(1)
+        .rounded(7)
+        .bg(INPUT_BG)
+        .border(1.5)
+        .border_color(BORDER)
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down("left", (_e, cx) => {
           h.beginTextEdit({
             kind: "toml",
             nodeType: target.node_type,
             value: target.toml_source || "",
             multiLine: true,
           }, cx);
-        } else {
-          h.focusSelf(cx);
-        }
-      })
-      .on_scroll_wheel((ev, cx) => {
-        const dy = Number(ev?.delta?.y ?? 0);
-        if (dy === 0 || maxScroll <= 0) return;
-        const step = dy < 0 ? 2 : -2;
-        const next = Math.max(0, Math.min(maxScroll, curScroll + step));
-        if (next !== curScroll) {
-          cx.stop_propagation();
-          h.tomlScrollLine = next;
-          cx.notify();
-        }
-      });
+        })
+        .on_scroll_wheel((ev, cx) => {
+          const dy = Number(ev?.delta?.y ?? 0);
+          if (dy === 0 || maxScroll <= 0) return;
+          const step = dy < 0 ? 2 : -2;
+          const next = Math.max(0, Math.min(maxScroll, curScroll + step));
+          if (next !== curScroll) {
+            cx.stop_propagation();
+            h.tomlScrollLine = next;
+            cx.notify();
+          }
+        });
 
-    const endLine = Math.min(lines.length, curScroll + VISIBLE_LINES);
-    for (let li = curScroll; li < endLine; li++) {
-      let lineText = lines[li];
-      const isCurLine = editing && li === curLineIdx;
-      if (isCurLine) {
-        lineText = lineText.slice(0, curColIdx) + "▌" + lineText.slice(curColIdx);
+      const endLine = Math.min(lines.length, curScroll + VISIBLE_LINES);
+      for (let li = curScroll; li < endLine; li++) {
+        codeBox.child(
+          h_flex()
+            .w_full()
+            .h(19)
+            .gap(8)
+            .items_center()
+            .child(
+              div()
+                .w(24)
+                .flex_none()
+                .text_size(11.5)
+                .text_color(DIM)
+                .child(String(li + 1).padStart(2, " "))
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12.5)
+                .text_color(MUTED)
+                .child(safeText(lines[li] || " "))
+            )
+        );
       }
-      codeBox.child(
-        h_flex()
-          .w_full()
-          .h(19)
-          .gap(8)
-          .items_center()
-          .bg(isCurLine ? alpha(CYAN, 0.08) : "#00000000")
-          .child(
-            div()
-              .w(24)
-              .flex_none()
-              .text_size(11.5)
-              .text_color(isCurLine ? CYAN : DIM)
-              .child(String(li + 1).padStart(2, " "))
-          )
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(12.5)
-              .text_color(isCurLine ? WHITE : editing ? FG : MUTED)
-              .child(safeText(lineText || " "))
-          )
-      );
     }
 
     const pathHint = target.can_delete || target.is_factory_override

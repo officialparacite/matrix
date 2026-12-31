@@ -297,6 +297,7 @@ pub fn evaluate_live_preview(
     let mut scopes: HashMap<u32, NodeScope> = HashMap::new();
     let mut data_out: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut exit_codes: HashMap<u32, i32> = HashMap::new();
+    let mut var_env: Vec<(String, String)> = Vec::new();
     let solo_allowed: Option<HashSet<u32>> = graph.solo_node_id.map(|sid| graph.ancestors_of(sid));
     let mut gated_nodes: HashSet<u32> = HashSet::new();
 
@@ -670,7 +671,7 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case C: `set-var` displays live variable value & forwards to wired args
+            // Special Case C: `set-var` evaluates formatted/interpolated strings & forwards to wired args
             if n.node_type == "set-var" {
                 let mut wired_val = None;
                 let mut missing_arg = false;
@@ -688,10 +689,36 @@ pub fn evaluate_live_preview(
                 if missing_arg {
                     continue;
                 }
-                let vname = n.fields.get("name").and_then(|v| v.as_str()).unwrap_or("VAR");
-                let vval = wired_val.unwrap_or_else(|| {
-                    n.fields.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string()
-                });
+                let vname = n.fields.get("name").and_then(|v| v.as_str()).unwrap_or("VAR").trim();
+                let vname = if vname.is_empty() { "VAR" } else { vname };
+                let literal = n.fields.get("literal").and_then(|v| v.as_bool()).unwrap_or(false);
+                let raw_val = n.fields.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                let vval = if let Some(wv) = wired_val {
+                    wv
+                } else if !literal && raw_val.contains('$') && live_execs < max_live_execs {
+                    let rendered = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+                    if is_safe_pure_bash(&rendered) {
+                        live_execs += 1;
+                        let mut prelude = String::new();
+                        for (k, v) in &var_env {
+                            prelude.push_str(&format!("{k}={}; ", crate::quoting::quote_arg(v)));
+                        }
+                        let eval_cmd = format!("{prelude}{rendered}; printf '%s' \"${vname}\"");
+                        match run_pure_stage(&eval_cmd, cwd, &[]) {
+                            Ok((ob, _, 0, _)) => String::from_utf8_lossy(&ob).to_string(),
+                            _ => raw_val,
+                        }
+                    } else {
+                        raw_val
+                    }
+                } else {
+                    raw_val
+                };
+                if let Some(slot) = var_env.iter_mut().find(|(k, _)| k == vname) {
+                    slot.1 = vval.clone();
+                } else {
+                    var_env.push((vname.to_string(), vval.clone()));
+                }
                 let bytes = format!("{vval}\n").into_bytes();
                 scopes.insert(
                     n.id,

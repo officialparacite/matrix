@@ -97,7 +97,8 @@ export const MATRIX_BAR_KEY = "matrix.bar";
 export const MATRIX_TERM_BLOCKS_KEY = "comet.term.blocks";
 export const KB_TOOK_KEY = "ram.kb.took";
 export const KEY_CONTEXT = "MatrixCanvas";
-export const KEYS_BOUND_KEY = "matrix.keysBound.v4";
+export const KEY_CONTEXT_EDIT = "MatrixTextEdit";
+export const KEYS_BOUND_KEY = "matrix.keysBound.v5";
 
 export const ICON_MATRIX = "mods/matrix/icons/matrix.svg";
 
@@ -129,6 +130,10 @@ export const BINDINGS = [
   { keystroke: "ctrl-a", action: "matrix.select_all", context: KEY_CONTEXT },
   { keystroke: "ctrl-d", action: "matrix.duplicate", context: KEY_CONTEXT },
   { keystroke: "tab", action: "matrix.toggle_palette", context: KEY_CONTEXT },
+  // Minimal bindings while a native GPUI Input/Editor has focus (so Backspace/Ctrl+A/C/V/X/Z stay 100% native!)
+  { keystroke: "escape", action: "matrix.escape", context: KEY_CONTEXT_EDIT },
+  { keystroke: "ctrl-enter", action: "matrix.run", context: KEY_CONTEXT_EDIT },
+  { keystroke: "ctrl-s", action: "matrix.save_edit", context: KEY_CONTEXT_EDIT },
 ];
 
 export function uiZoom() {

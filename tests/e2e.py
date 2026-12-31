@@ -518,7 +518,26 @@ def test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp):
     echo_after = next(n for n in v["nodes"] if n["id"] == echo_n["id"])
     assert "$DEPLOY_ENV" not in echo_after.get("pre_cords", []), echo_after
     run_cmd(sid_c, {"op": "close_session"})
-    print("[PASS] Milestones A & B (Block Sub-Grid PINNED/LIVE/cd/Split, Solo, Universal Scope, Branch Ghosting, Pre-Cords)")
+
+    # Formatted / interpolated strings in `var=` (`set-var`): auto double-quote, live preview, Pre-Cord & literal mode
+    sid_f = f"e2e-fmtvar-{os.getpid()}"
+    v = run_cmd(sid_f, {"op": "open_session", "session_id": sid_f, "mode": "scratch", "cwd": tmp})
+    v = run_cmd(sid_f, {"op": "drop_node_on_canvas", "node_type": "set-var", "gx": 2, "gy": 2})
+    h_id = v["nodes"][0]["id"]
+    v = run_cmd(sid_f, {"op": "set_field", "node_id": h_id, "field": "name", "value": "HOST"})
+    v = run_cmd(sid_f, {"op": "set_field", "node_id": h_id, "field": "value", "value": "api.local"})
+    v = run_cmd(sid_f, {"op": "drop_node_on_canvas", "node_type": "set-var", "gx": 2, "gy": 14})
+    u_id = v["nodes"][1]["id"]
+    v = run_cmd(sid_f, {"op": "set_field", "node_id": u_id, "field": "name", "value": "URL"})
+    v = run_cmd(sid_f, {"op": "set_field", "node_id": u_id, "field": "value", "value": "https://$HOST:$PORT/v1"})
+    assert 'URL="https://$HOST:$PORT/v1"' in v["bash"], v["bash"]
+    assert v["scopes"][str(u_id)]["out_head"] == ["$URL = https://api.local:/v1"], v["scopes"]
+    u_node = next(n for n in v["nodes"] if n["id"] == u_id)
+    assert "$PORT" in u_node.get("pre_cords", []) and "$HOST" not in u_node.get("pre_cords", []), u_node
+    v = run_cmd(sid_f, {"op": "set_field", "node_id": u_id, "field": "literal", "value": True})
+    assert "URL='https://$HOST:$PORT/v1'" in v["bash"], v["bash"]
+    run_cmd(sid_f, {"op": "close_session"})
+    print("[PASS] Milestones A & B + formatted var= strings (Block Sub-Grid, Solo, Universal Scope, Pre-Cords, var= format)")
 
 
 def main():

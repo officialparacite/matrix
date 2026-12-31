@@ -5,16 +5,16 @@
 //   - Interactive viewport minimap, resizable inspector splitter, wire-only marquee,
 //     and centered modal confirmation dialog for deleting custom nodes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, EditorState } from "gpui-base";
 import {
   shared, setShared, exec, nextCommand, home, checking,
 } from "herdr";
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
-  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET, SKY,
   ICON_MATRIX, GRID_UNIT, WIRE_SNAP_RADIUS, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
   MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, KB_TOOK_KEY,
-  KEY_CONTEXT, KEYS_BOUND_KEY, BINDINGS,
+  KEY_CONTEXT, KEY_CONTEXT_EDIT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, alpha, clamp, gridSpecForZoom, snapGridUnits,
   screenToWorld, nodeScreenRect, findPortHighlightTarget, findWireInsertTarget,
   hitTestWire, marqueeHitTest, knifeTrailHitWires, previewCollisionShifts, kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
@@ -65,6 +65,8 @@ export default class MatrixView extends View {
     this.lastEmptyClickAt = 0;
     this.lastEmptyClickPt = null;
     this.deleteModal = null;
+    this.closeModal = null;
+    this.openedRev = 0;
     this.textEdit = null;
     this.saveNodeNameDraft = "my-node";
     this.paletteOpen = true;
@@ -97,11 +99,13 @@ export default class MatrixView extends View {
     this.alive = false;
     try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
     try { this.handle?.release?.(); } catch (_) {}
+    try { this.textEdit?.state?.release?.(); } catch (_) {}
     this.handle = null;
     this.graph = null;
     this.drag = null;
     this.quickAdd = null;
     this.deleteModal = null;
+    this.closeModal = null;
     this.textEdit = null;
     this.openReq = null;
     this.scopeScroll = {};
@@ -145,12 +149,12 @@ export default class MatrixView extends View {
       badge: "MATRIX",
       keys: [
         ["^r", "run here"],
-        ["escape", mode === "block" ? "done -> prompt" : "save & close"],
-        ["ctrl-enter", mode === "block" ? "send & run" : "write .sh"],
+        ["escape", "close"],
         ["m", "mute"],
         ["s", "solo"],
         ["/", "search"],
         ["ctrl+wheel", "zoom"],
+        ["^d", "dup"],
         ["^z", "undo"],
       ],
     };
@@ -188,7 +192,9 @@ export default class MatrixView extends View {
     this.drag = null;
     this.quickAdd = null;
     this.deleteModal = null;
-    this.textEdit = null;
+    this.closeModal = null;
+    this.openedRev = 0;
+    this.cancelActiveTextEdit(cx, true);
     this.guardConfirm = false;
     this.runHereConfirm = false;
     this.scrollInspectorTo(0);
@@ -210,7 +216,8 @@ export default class MatrixView extends View {
       edited_stage: Boolean(req.editedStage),
       start_collapsed: Boolean(req.startCollapsed),
     };
-    this.dispatchCmd(openCmd, cx, () => {
+    this.dispatchCmd(openCmd, cx, view => {
+      this.openedRev = Number(view?.rev || 0);
       this.fitView();
     });
   }
@@ -387,7 +394,21 @@ export default class MatrixView extends View {
           }, cx);
         }
       } else if (msg.editToml === false && this.textEdit?.kind === "toml") {
-        this.textEdit = null;
+        this.cancelActiveTextEdit(cx);
+      }
+      if (msg.inlineEdit && typeof msg.inlineEdit === "object") {
+        const node = (this.graph?.nodes || []).find(n => n.id === msg.inlineEdit.nodeId);
+        if (node) this.beginInlineFieldEdit(node, msg.inlineEdit.field, cx);
+      } else if (msg.inlineEdit === false && this.textEdit?.inline) {
+        this.cancelActiveTextEdit(cx);
+      }
+      if (msg.closeModal === true) {
+        this.closeModal = {
+          mode: this.openReq?.mode || this.graph?.mode || "block",
+          bash: (this.graph?.bash || "").trim(),
+        };
+      } else if (msg.closeModal === false) {
+        this.closeModal = null;
       }
       if (msg.deleteModal) this.deleteModal = msg.deleteModal;
       else if (msg.deleteModal === null) this.deleteModal = null;
@@ -406,9 +427,46 @@ export default class MatrixView extends View {
     }
   }
 
-  // ---- Done / Run handoff back to CATALYST ----------------------------------
+  // ---- Close / Apply / Discard handoff back to CATALYST ---------------------
+
+  isDirty() {
+    if (!this.graph) return false;
+    return Boolean((this.graph.rev || 0) > (this.openedRev || 0) || this.graph.can_undo);
+  }
+
+  requestClose(cx) {
+    if (this.textEdit) {
+      if (this.textEdit.kind === "toml") this.cancelActiveTextEdit(cx);
+      else this.commitActiveTextEdit(cx);
+    }
+    if (!this.isDirty()) {
+      this.discardAndClose(cx);
+      return;
+    }
+    this.closeModal = {
+      mode: this.openReq?.mode || this.graph?.mode || "scratch",
+      bash: (this.graph?.bash || "").trim(),
+    };
+    this.focusSelf(cx);
+    this.notifyOverlayOnly(cx);
+  }
+
+  closeCloseModal(cx) {
+    if (!this.closeModal) return;
+    this.closeModal = null;
+    this.focusSelf(cx);
+    this.notifyOverlayOnly(cx);
+  }
+
+  discardAndClose(cx) {
+    this.closeModal = null;
+    this.cancelActiveTextEdit(cx, true);
+    try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
+    try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+  }
 
   finishAndClose(runNow, cx) {
+    this.closeModal = null;
     const req = this.openReq || shared(MATRIX_OPEN_KEY);
     const bash = (this.graph?.bash || "").trim();
 
@@ -475,14 +533,14 @@ export default class MatrixView extends View {
     this.activeCat = catId;
     this.paletteQuery = "";
     this.paletteScrollX = 0;
-    if (this.textEdit?.kind === "palette_search") this.textEdit = null;
+    if (this.textEdit?.kind === "palette_search") this.cancelActiveTextEdit(cx, true);
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
   }
 
   setPaletteQuery(q, cx) {
     this.paletteQuery = String(q || "");
     this.paletteScrollX = 0;
-    if (!q && this.textEdit?.kind === "palette_search") this.textEdit = null;
+    if (!q && this.textEdit?.kind === "palette_search") this.cancelActiveTextEdit(cx, true);
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
   }
 
@@ -493,7 +551,7 @@ export default class MatrixView extends View {
 
   setInspectorTab(tab, cx) {
     this.inspectorTab = tab;
-    this.textEdit = null;
+    this.cancelActiveTextEdit(cx, true);
     this.scrollInspectorTo(0);
     try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
   }
@@ -1614,64 +1672,189 @@ export default class MatrixView extends View {
     }
   }
 
-  // ---- Local text editing (60 FPS, zero IPC per keystroke) ------------------
+  // ---- Native GPUI Input / Editor text editing (LMB drag-select, copy, paste!) ----
+
+  retireTextEdit(ed, cx = null) {
+    if (!ed || ed.done) return;
+    ed.done = true;
+    const st = ed.state;
+    ed.state = null;
+    if (!st) return;
+    if (cx?.timer?.after) {
+      cx.timer.after(0, () => {
+        try { st.release(); } catch (_) {}
+      });
+    } else {
+      try { st.release(); } catch (_) {}
+    }
+  }
+
+  beginInlineFieldEdit(node, fieldName, cx) {
+    if (!node) return;
+    const ctrl = (node.controls || []).find(c => c.field === fieldName);
+    if (!ctrl || ctrl.wired) return;
+    const isMulti = (node.node_type === "script" || node.node_type === "block") && fieldName === "code";
+    this.sel = { nodeIds: [node.id], wireIds: [] };
+    if (isMulti) {
+      this.inspectorOpen = true;
+      this.inspectorTab = "inspector";
+    }
+    this.beginTextEdit({
+      kind: "field",
+      nodeId: node.id,
+      field: fieldName,
+      value: String(ctrl.value ?? ""),
+      placeholder: ctrl.help || ctrl.label || "",
+      multiLine: isMulti,
+      inline: !isMulti,
+    }, cx);
+  }
 
   beginTextEdit(spec, cx) {
-    this.commitActiveTextEdit(cx);
+    if (this.textEdit) {
+      if (this.textEdit.kind === "toml") this.cancelActiveTextEdit(cx, true);
+      else this.commitActiveTextEdit(cx, true);
+    }
     const val = String(spec.value ?? "");
-    this.textEdit = {
+    const isMulti = Boolean(spec.multiLine);
+    let state = null;
+    try {
+      if (isMulti) {
+        state = EditorState.new({
+          language: spec.kind === "toml" ? "toml" : "bash",
+          value: val,
+          line_numbers: true,
+          folding: false,
+          soft_wrap: true,
+          syntax: {
+            keyword: CYAN,
+            string: GREEN,
+            comment: DIM,
+            function: AMBER,
+            type: VIOLET,
+            number: ORANGE,
+            constant: SKY,
+            variable: AMBER,
+          },
+        });
+      } else {
+        state = InputState.new({
+          value: val,
+          placeholder: spec.placeholder || "",
+        });
+      }
+    } catch (_) {
+      state = null;
+    }
+
+    const ed = {
       ...spec,
       value: val,
-      cursor: spec.kind === "toml" ? 0 : val.length,
+      state,
+      focused: true,
+      done: false,
     };
+    this.textEdit = ed;
     if (spec.kind === "toml") this.tomlScrollLine = 0;
-    this.focusSelf(cx);
+
+    if (state) {
+      state.on("change", (_e, c) => {
+        if (this.textEdit !== ed || ed.done) return;
+        let next = ed.value;
+        try { next = state.value(); } catch (_) {}
+        ed.value = next;
+        if (ed.kind === "palette_search") {
+          this.paletteQuery = next;
+          this.paletteScrollX = 0;
+          try { if (this.palette) c.notify(this.palette); } catch (_) {}
+        }
+      });
+      state.on("focus", () => { ed.focused = true; });
+      if (!isMulti) {
+        state.on("submit", (_e, c) => {
+          if (this.textEdit !== ed || ed.done) return;
+          if (ed.kind === "save_name") {
+            this.commitSaveAsNode(ed.nodeIds, ed.scriptNodeId, c);
+          } else {
+            this.commitActiveTextEdit(c, false);
+          }
+        });
+        state.on("blur", (_e, c) => {
+          ed.focused = false;
+          c.spawn(async c2 => {
+            await c2.sleep(90);
+            if (!this.alive || ed.done || ed.focused || this.textEdit !== ed) return;
+            this.commitActiveTextEdit(c2, true);
+          });
+        });
+      }
+      try { state.focus(); } catch (_) {}
+    } else {
+      this.focusSelf(cx);
+    }
     this.notifyAll(cx);
   }
 
-  keepTomlCursorVisible() {
+  cancelActiveTextEdit(cx, quiet = false) {
     const ed = this.textEdit;
-    if (!ed || ed.kind !== "toml") return;
-    const lineIdx = ed.value.slice(0, ed.cursor).split("\n").length - 1;
-    const visible = 18;
-    if (lineIdx < this.tomlScrollLine) this.tomlScrollLine = lineIdx;
-    else if (lineIdx >= this.tomlScrollLine + visible) this.tomlScrollLine = lineIdx - visible + 1;
+    if (!ed) return;
+    this.textEdit = null;
+    if (ed.kind === "palette_search" && !quiet) {
+      this.paletteQuery = "";
+      this.paletteScrollX = 0;
+    }
+    this.retireTextEdit(ed, cx);
+    if (!quiet) {
+      this.focusSelf(cx);
+      this.notifyAll(cx);
+    }
   }
 
-  commitActiveTextEdit(cx) {
+  commitActiveTextEdit(cx, quietFocus = false) {
     const ed = this.textEdit;
     if (!ed) return;
     // Keep partial .toml edits safe until explicit Save / ^S / ^Enter!
     if (ed.kind === "toml") return;
+    let val = ed.value;
+    try {
+      if (ed.state) val = ed.state.value();
+    } catch (_) {}
     this.textEdit = null;
+    this.retireTextEdit(ed, cx);
     if (ed.kind === "palette_search") {
-      this.paletteQuery = ed.value;
+      this.paletteQuery = val;
       this.paletteScrollX = 0;
     } else if (ed.kind === "field") {
       this.dispatchCmd({
         op: "set_field",
         node_id: ed.nodeId,
         field: ed.field,
-        value: ed.value,
+        value: val,
       }, cx);
     } else if (ed.kind === "bash") {
-      if (ed.value.trim()) {
-        this.dispatchCmd({ op: "parse_bash_line", text: ed.value, commit: true }, cx, () => {
+      if (val.trim()) {
+        this.dispatchCmd({ op: "parse_bash_line", text: val, commit: true }, cx, () => {
           this.fitView();
         });
       }
     } else if (ed.kind === "save_name") {
-      this.saveNodeNameDraft = ed.value.trim() || "my-node";
+      this.saveNodeNameDraft = val.trim() || "my-node";
     }
+    if (!quietFocus) this.focusSelf(cx);
     this.notifyAll(cx);
   }
 
   commitSaveAsNode(nodeIds, scriptNodeId, cx) {
     if (this.textEdit?.kind === "save_name") {
-      this.saveNodeNameDraft = this.textEdit.value.trim() || "my-node";
+      let val = this.textEdit.value;
+      try { if (this.textEdit.state) val = this.textEdit.state.value(); } catch (_) {}
+      this.saveNodeNameDraft = val.trim() || "my-node";
+      const prev = this.textEdit;
       this.textEdit = null;
+      this.retireTextEdit(prev, cx);
     }
     const name = this.saveNodeNameDraft || "my-node";
+    this.focusSelf(cx);
     this.dispatchCmd({
       op: "save_as_node",
       node_ids: nodeIds || [],
@@ -1683,11 +1866,15 @@ export default class MatrixView extends View {
   }
 
   commitTomlSave(nodeType, fallbackToml, cx) {
-    const toml =
-      this.textEdit?.kind === "toml" && this.textEdit.nodeType === nodeType
-        ? this.textEdit.value
-        : (fallbackToml || "");
-    this.textEdit = null;
+    let toml = fallbackToml || "";
+    if (this.textEdit?.kind === "toml" && this.textEdit.nodeType === nodeType) {
+      toml = this.textEdit.value;
+      try { if (this.textEdit.state) toml = this.textEdit.state.value(); } catch (_) {}
+      const prev = this.textEdit;
+      this.textEdit = null;
+      this.retireTextEdit(prev, cx);
+    }
+    this.focusSelf(cx);
     if (!toml.trim()) return;
     this.dispatchCmd({
       op: "save_node_config",
@@ -1703,7 +1890,7 @@ export default class MatrixView extends View {
 
   resetFactoryNode(nodeType, cx) {
     if (this.textEdit?.kind === "toml" && this.textEdit.nodeType === nodeType) {
-      this.textEdit = null;
+      this.cancelActiveTextEdit(cx, true);
     }
     this.tomlScrollLine = 0;
     this.dispatchCmd({ op: "reset_factory_node", node_type: nodeType }, cx, view => {
@@ -1713,34 +1900,23 @@ export default class MatrixView extends View {
     });
   }
 
-  pasteClipboardIntoTextEdit(cx) {
-    if (!this.textEdit) return;
-    cx.spawn(async c => {
-      try {
-        const res = await exec("wl-paste", ["--no-newline"]);
-        if (!this.alive || !this.textEdit) return;
-        const txt = String(res?.stdout || "").replace(/\r\n?/g, "\n");
-        if (!txt) return;
-        const insert = this.textEdit.multiLine ? txt : txt.replace(/\n/g, " ");
-        const ed = this.textEdit;
-        ed.value = ed.value.slice(0, ed.cursor) + insert + ed.value.slice(ed.cursor);
-        ed.cursor += insert.length;
-        if (ed.kind === "palette_search") {
-          this.paletteQuery = ed.value;
-          this.paletteScrollX = 0;
-        }
-        this.keepTomlCursorVisible();
-        this.notifyAll(c);
-      } catch (_) {}
-    });
-  }
-
   // ---- Keyboard handling ----------------------------------------------------
 
   onKeyDown(ev, cx) {
     const key = String(ev?.key || "");
     const mod = ev?.modifiers || {};
     const ctrl = Boolean(mod.control);
+
+    if (this.closeModal) {
+      if (key === "escape") {
+        this.closeCloseModal(cx);
+      } else if (key === "enter") {
+        this.finishAndClose(ctrl, cx);
+      } else if (key === "d" && !ctrl && !mod.alt) {
+        this.discardAndClose(cx);
+      }
+      return;
+    }
 
     if (this.deleteModal) {
       if (key === "escape") {
@@ -1792,143 +1968,9 @@ export default class MatrixView extends View {
     }
 
     if (this.textEdit) {
-      const ed = this.textEdit;
+      // Native GPUI Input/Editor handles all editing, selection, copy/paste, and undo natively!
       if (key === "escape") {
-        if (ed.kind === "palette_search") {
-          this.paletteQuery = "";
-          this.paletteScrollX = 0;
-        }
-        this.textEdit = null;
-        this.notifyAll(cx);
-        return;
-      }
-      if (ctrl && key === "s" && ed.kind === "toml") {
-        this.commitTomlSave(ed.nodeType, ed.value, cx);
-        return;
-      }
-      if (ctrl && key === "v") {
-        this.pasteClipboardIntoTextEdit(cx);
-        return;
-      }
-      if (key === "enter") {
-        if (ed.multiLine && !ctrl) {
-          ed.value = ed.value.slice(0, ed.cursor) + "\n" + ed.value.slice(ed.cursor);
-          ed.cursor += 1;
-          this.keepTomlCursorVisible();
-          this.notifyAll(cx);
-          return;
-        }
-        if (ed.kind === "toml") {
-          this.commitTomlSave(ed.nodeType, ed.value, cx);
-        } else if (ed.kind === "save_name") {
-          this.commitSaveAsNode(ed.nodeIds, ed.scriptNodeId, cx);
-        } else {
-          this.commitActiveTextEdit(cx);
-        }
-        return;
-      }
-      if (key === "backspace") {
-        if (ed.cursor > 0) {
-          ed.value = ed.value.slice(0, ed.cursor - 1) + ed.value.slice(ed.cursor);
-          ed.cursor -= 1;
-          if (ed.kind === "palette_search") {
-            this.paletteQuery = ed.value;
-            this.paletteScrollX = 0;
-          }
-          this.keepTomlCursorVisible();
-          this.notifyAll(cx);
-        }
-        return;
-      }
-      if (key === "delete") {
-        if (ed.cursor < ed.value.length) {
-          ed.value = ed.value.slice(0, ed.cursor) + ed.value.slice(ed.cursor + 1);
-          if (ed.kind === "palette_search") {
-            this.paletteQuery = ed.value;
-            this.paletteScrollX = 0;
-          }
-          this.keepTomlCursorVisible();
-          this.notifyAll(cx);
-        }
-        return;
-      }
-      if (key === "up" && ed.multiLine) {
-        const prevNl = ed.value.lastIndexOf("\n", ed.cursor - 1);
-        if (prevNl >= 0) {
-          const col = ed.cursor - prevNl - 1;
-          const prevLineStart = ed.value.lastIndexOf("\n", prevNl - 1) + 1;
-          const prevLineLen = prevNl - prevLineStart;
-          ed.cursor = prevLineStart + Math.min(col, prevLineLen);
-          this.keepTomlCursorVisible();
-          this.notifyAll(cx);
-        }
-        return;
-      }
-      if (key === "down" && ed.multiLine) {
-        const nextNl = ed.value.indexOf("\n", ed.cursor);
-        if (nextNl >= 0) {
-          const lineStart = ed.value.lastIndexOf("\n", ed.cursor - 1) + 1;
-          const col = ed.cursor - lineStart;
-          const nextLineStart = nextNl + 1;
-          const nextLineEnd = ed.value.indexOf("\n", nextLineStart);
-          const nextLineLen = (nextLineEnd < 0 ? ed.value.length : nextLineEnd) - nextLineStart;
-          ed.cursor = nextLineStart + Math.min(col, nextLineLen);
-          this.keepTomlCursorVisible();
-          this.notifyAll(cx);
-        }
-        return;
-      }
-      if (key === "left") {
-        ed.cursor = Math.max(0, ed.cursor - 1);
-        this.keepTomlCursorVisible();
-        this.notifyAll(cx);
-        return;
-      }
-      if (key === "right") {
-        ed.cursor = Math.min(ed.value.length, ed.cursor + 1);
-        this.keepTomlCursorVisible();
-        this.notifyAll(cx);
-        return;
-      }
-      if (key === "home" || (ctrl && key === "a")) {
-        ed.cursor = ed.multiLine ? ed.value.lastIndexOf("\n", ed.cursor - 1) + 1 : 0;
-        this.keepTomlCursorVisible();
-        this.notifyAll(cx);
-        return;
-      }
-      if (key === "end" || (ctrl && key === "e")) {
-        if (ed.multiLine) {
-          const nextNl = ed.value.indexOf("\n", ed.cursor);
-          ed.cursor = nextNl < 0 ? ed.value.length : nextNl;
-        } else {
-          ed.cursor = ed.value.length;
-        }
-        this.keepTomlCursorVisible();
-        this.notifyAll(cx);
-        return;
-      }
-      if (ctrl && key === "u") {
-        ed.value = ed.value.slice(ed.cursor);
-        ed.cursor = 0;
-        if (ed.kind === "palette_search") {
-          this.paletteQuery = ed.value;
-          this.paletteScrollX = 0;
-        }
-        this.notifyAll(cx);
-        return;
-      }
-      const ch = typeof ev?.key_char === "string" && ev.key_char.length > 0
-        ? ev.key_char
-        : (key === "space" ? " " : key.length === 1 ? key : "");
-      if (ch && !ctrl && !mod.alt && !mod.platform) {
-        ed.value = ed.value.slice(0, ed.cursor) + ch + ed.value.slice(ed.cursor);
-        ed.cursor += ch.length;
-        if (ed.kind === "palette_search") {
-          this.paletteQuery = ed.value;
-          this.paletteScrollX = 0;
-        }
-        this.keepTomlCursorVisible();
-        this.notifyAll(cx);
+        this.cancelActiveTextEdit(cx);
       }
       return;
     }
@@ -2008,10 +2050,8 @@ export default class MatrixView extends View {
     const mode = this.openReq?.mode || g?.mode || "scratch";
     const zoomPct = Math.round((this.camera.zoom || 1) * 100);
     const gridSpec = gridSpecForZoom(this.camera.zoom || 1);
-    const bashBarEditing = this.textEdit?.kind === "bash";
-    const bashBarText = bashBarEditing
-      ? this.textEdit.value.slice(0, this.textEdit.cursor) + "▌" + this.textEdit.value.slice(this.textEdit.cursor)
-      : (g?.bash || "Type or paste any bash pipeline and press Enter…");
+    const bashBarEditing = Boolean(this.textEdit?.kind === "bash" && this.textEdit.state);
+    const bashBarText = g?.bash || "Type or paste any bash pipeline and press Enter…";
 
     const vSep = () => div().w(1).h(18).flex_none().bg(BORDER_SUBTLE);
 
@@ -2217,9 +2257,9 @@ export default class MatrixView extends View {
           )
           .child(
             div()
-              .id("mx-btn-done")
+              .id("mx-btn-close")
               .flex_none()
-              .px(8)
+              .px(9)
               .py(4)
               .rounded(5)
               .bg(alpha(CYAN, 0.18))
@@ -2230,28 +2270,9 @@ export default class MatrixView extends View {
               .text_color(WHITE)
               .cursor_pointer()
               .on_mouse_down("left", (_e, cx) => {
-                this.finishAndClose(false, cx);
+                this.requestClose(cx);
               })
-              .child(mode === "block" ? "Done [Esc]" : "Close [Esc]")
-          )
-          .child(
-            div()
-              .id("mx-btn-run")
-              .flex_none()
-              .px(8)
-              .py(4)
-              .rounded(5)
-              .bg(alpha(this.guardConfirm ? ORANGE : GREEN, 0.24))
-              .border(1)
-              .border_color(this.guardConfirm ? ORANGE : GREEN)
-              .text_size(12)
-              .font_weight(600)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                this.finishAndClose(true, cx);
-              })
-              .child(mode === "block" ? (this.guardConfirm ? "Confirm [^↵]" : "Send [^↵]") : "Write .sh [^↵]")
+              .child("Close [Esc]")
           )
       );
 
@@ -2268,22 +2289,42 @@ export default class MatrixView extends View {
       .border_color(BORDER)
       .child(div().text_size(13).font_weight(700).text_color(CYAN).child("bash $"))
       .child(
-        div()
-          .id("mx-bash-input")
-          .flex_1()
-          .px(10)
-          .py(6)
-          .rounded(5)
-          .bg(INPUT_BG)
-          .border(1)
-          .border_color(bashBarEditing ? CYAN : BORDER)
-          .text_size(13.5)
-          .text_color(bashBarEditing ? WHITE : g?.bash ? FG : DIM)
-          .cursor_text()
-          .on_mouse_down("left", (_e, cx) => {
-            this.beginTextEdit({ kind: "bash", value: this.graph?.bash || "", multiLine: false }, cx);
-          })
-          .child(truncate(bashBarText, 140))
+        bashBarEditing
+          ? div()
+              .id("mx-bash-input")
+              .flex_1()
+              .h(32)
+              .px(10)
+              .flex()
+              .items_center()
+              .rounded(5)
+              .bg(INPUT_BG)
+              .border(1.5)
+              .border_color(CYAN)
+              .cursor_text()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(Input.new(this.textEdit.state).w_full().h_full().text_size(13.5).text_color(WHITE))
+          : div()
+              .id("mx-bash-input")
+              .flex_1()
+              .px(10)
+              .py(6)
+              .rounded(5)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER)
+              .text_size(13.5)
+              .text_color(g?.bash ? FG : DIM)
+              .cursor_text()
+              .on_mouse_down("left", (_e, cx) => {
+                this.beginTextEdit({
+                  kind: "bash",
+                  value: this.graph?.bash || "",
+                  placeholder: "Type or paste any bash pipeline…",
+                  multiLine: false,
+                }, cx);
+              })
+              .child(truncate(bashBarText, 140))
       )
       .child(
         div()
@@ -2376,29 +2417,35 @@ export default class MatrixView extends View {
       .border_color(BORDER_HI)
       .rounded(2)
       .overflow_hidden()
-      .key_context(KEY_CONTEXT)
+      .key_context(this.textEdit ? KEY_CONTEXT_EDIT : KEY_CONTEXT)
       .track_focus(this.handle)
       .on_modifiers_changed((ev, cx) => this.onModifiersChanged(ev, cx))
       .on_action("matrix.escape", (_e, cx) => {
-        if (this.deleteModal) {
+        if (this.closeModal) {
+          this.closeCloseModal(cx);
+        } else if (this.deleteModal) {
           this.closeDeleteModal(cx);
         } else if (this.quickAdd) {
           this.closeQuickAdd(cx);
         } else if (this.drag) {
           this.cancelDrag(cx);
         } else if (this.textEdit) {
-          if (this.textEdit.kind === "palette_search") {
-            this.paletteQuery = "";
-            this.paletteScrollX = 0;
-          }
-          this.textEdit = null;
-          this.notifyAll(cx);
+          this.cancelActiveTextEdit(cx);
         } else {
-          this.finishAndClose(false, cx);
+          this.requestClose(cx);
+        }
+      })
+      .on_action("matrix.save_edit", (_e, cx) => {
+        if (this.textEdit?.kind === "toml") {
+          this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
+        } else if (this.textEdit) {
+          this.commitActiveTextEdit(cx);
         }
       })
       .on_action("matrix.run", (_e, cx) => {
-        if (this.deleteModal) {
+        if (this.closeModal) {
+          this.finishAndClose(true, cx);
+        } else if (this.deleteModal) {
           this.confirmDeleteModal(cx);
         } else if (this.quickAdd) {
           const items = this.getQuickAddItems();
@@ -2415,45 +2462,36 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.run_here", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.quickAdd) {
+        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd) {
           this.runInMatrix(cx);
         }
       })
       .on_action("matrix.undo", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
+        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
       })
       .on_action("matrix.redo", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
+        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
       })
       .on_action("matrix.backspace", (_e, cx) => {
-        if (this.deleteModal) return;
+        if (this.deleteModal || this.closeModal || this.textEdit) return;
         if (this.quickAdd) {
-          this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
-        } else if (this.textEdit) {
           this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
         } else {
           this.deleteSelection(cx);
         }
       })
       .on_action("matrix.delete", (_e, cx) => {
-        if (this.deleteModal || this.quickAdd) return;
-        if (this.textEdit) {
-          this.onKeyDown({ key: "delete", modifiers: {} }, cx);
-        } else {
-          this.deleteSelection(cx);
-        }
+        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit) return;
+        this.deleteSelection(cx);
       })
       .on_action("matrix.duplicate", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.quickAdd) {
+        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd) {
           this.duplicateSelection(cx);
         }
       })
       .on_action("matrix.select_all", (_e, cx) => {
-        if (this.deleteModal || this.quickAdd) return;
-        if (this.textEdit) {
-          this.textEdit.cursor = 0;
-          this.notifyAll(cx);
-        } else if (this.graph) {
+        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit) return;
+        if (this.graph) {
           this.sel = {
             nodeIds: (this.graph.nodes || []).map(n => n.id),
             wireIds: (this.graph.wires || []).map(w => w.id),
@@ -2463,16 +2501,7 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.toggle_palette", (_e, cx) => {
-        if (this.deleteModal) return;
-        if (this.textEdit) {
-          if (this.textEdit.multiLine) {
-            const ed = this.textEdit;
-            ed.value = ed.value.slice(0, ed.cursor) + "  " + ed.value.slice(ed.cursor);
-            ed.cursor += 2;
-            this.notifyAll(cx);
-          }
-          return;
-        }
+        if (this.deleteModal || this.closeModal || this.textEdit) return;
         this.paletteOpen = !this.paletteOpen;
         this.notifyAll(cx);
       })
@@ -2480,7 +2509,7 @@ export default class MatrixView extends View {
       .child(header)
       .when(this.bashBarOpen, el => el.child(bashBar))
       .when(this.paletteOpen, el =>
-        el.child(div().w_full().h(194).flex_none().child(this.palette))
+        el.child(div().w_full().h(200).flex_none().child(this.palette))
       )
       .child(workspace);
   }
