@@ -713,13 +713,21 @@ export class CanvasView extends View {
           ? `⚡ Creates: ${truncate(pathV, 20)}`
           : "⚡ Side effect (Ctrl+R)";
     }
+    const liveDryRun = node.effect === "changes" && scope?.status_text && (
+      scope.status_text.startsWith("Would ") ||
+      scope.status_text.startsWith("Already ") ||
+      scope.status_text.startsWith("Target ") ||
+      scope.status_text.startsWith("Existing ")
+    );
     const statusText = isBypassed
       ? "muted · pass-through"
       : isGated
         ? `⊘ ${scope?.status_text || "gated"}`
-        : (!hasErr && !scope?.out_lines && effectSummary)
-          ? effectSummary
-          : (scope?.status_text || node.badge || truncate(node.bash, 30));
+        : liveDryRun
+          ? `⚡ ${scope.status_text}`
+          : (!hasErr && !scope?.out_lines && effectSummary)
+            ? effectSummary
+            : (scope?.status_text || node.badge || truncate(node.bash, 30));
     const statusCol = isBypassed
       ? "#5c6862"
       : isGated
@@ -1294,6 +1302,26 @@ export class CanvasView extends View {
         }
       }
       inner.child(row);
+    }
+
+    // Subtle Extra Flags badge when power-user flags are set on a CLI node
+    if (!isBypassed && node.extra_flags) {
+      inner.child(
+        div()
+          .w_full()
+          .px(Math.max(2, 6 * z))
+          .py(Math.max(0.5, 2 * z))
+          .rounded(Math.max(1.5, 4 * z))
+          .bg(alpha(CYAN, 0.14))
+          .border(bSm)
+          .border_color(alpha(CYAN, 0.45))
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .text_size(microFs)
+          .font_weight(600)
+          .text_color(CYAN)
+          .child(truncate(`⚙ ${node.extra_flags}`, 24))
+      );
     }
 
     // Inline Bitwig-style Micro-Visualizer strip (live 1-line stdout or stderr peek right on the faceplate!)

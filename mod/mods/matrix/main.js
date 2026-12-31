@@ -83,6 +83,9 @@ export default class MatrixView extends View {
     this.cmdRunning = false;
     this.statusMsg = null;
     this.guardConfirm = false;
+    this.showFlagHints = false;
+    this.flagHints = null;
+    this.flagHintCache = new Map();
 
     // 4 retained nested child views (always wrapped in sized div()s!)
     this.palette = cx.new(PaletteView, { host: this });
@@ -111,6 +114,10 @@ export default class MatrixView extends View {
     this.openReq = null;
     this.scopeScroll = {};
     this.cmdQueue = [];
+    try { this.flagHintCache?.clear?.(); } catch (_) {}
+    this.flagHintCache = null;
+    this.flagHints = null;
+    this.showFlagHints = false;
     this.palette = null;
     this.canvas = null;
     this.overlay = null;
@@ -174,6 +181,72 @@ export default class MatrixView extends View {
   notifyOverlayOnly(cx) {
     if (!this.alive || !this.overlay) return;
     try { cx.notify(this.overlay); } catch (_) {}
+  }
+
+  async loadFlagHintsAwait(nodeType, query, cx) {
+    if (!this.alive || !nodeType) return;
+    const q = String(query || "").trim();
+    const key = `${nodeType}:${q}`;
+    if (this.flagHintCache?.has(key)) {
+      this.flagHints = { nodeType, query: q, items: this.flagHintCache.get(key) };
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+      return;
+    }
+    try {
+      const res = await exec(matrixBin(), ["flags", "--node-type", String(nodeType), "--query", q], { timeout: 1500 });
+      if (!this.alive) return;
+      const items = res?.code === 0 && res.stdout?.trim() ? (safeJson(res.stdout.trim()) || []) : [];
+      const bounded = Array.isArray(items) ? items.slice(0, 24) : [];
+      if (this.flagHintCache) {
+        if (this.flagHintCache.size >= 8) {
+          const firstKey = this.flagHintCache.keys().next().value;
+          if (firstKey !== undefined) this.flagHintCache.delete(firstKey);
+        }
+        this.flagHintCache.set(key, bounded);
+      }
+      this.flagHints = { nodeType, query: q, items: bounded };
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    } catch (_) {}
+  }
+
+  toggleFlagHints(node, cx) {
+    if (!node?.supports_extra_flags) return;
+    if (this.showFlagHints && this.flagHints?.nodeType === node.node_type) {
+      this.showFlagHints = false;
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+      return;
+    }
+    this.showFlagHints = true;
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    cx.spawn(async c => {
+      await this.loadFlagHintsAwait(node.node_type, "", c);
+    });
+  }
+
+  appendExtraFlag(node, flag, cx) {
+    if (!node || !flag) return;
+    const cur = String(node.extra_flags || "").trim();
+    const parts = cur ? cur.split(/\s+/) : [];
+    if (parts.includes(flag)) return;
+    const next = cur ? `${cur} ${flag}` : flag;
+    this.setNodeField(node.id, "extra_flags", next, cx);
+  }
+
+  focusNodeById(nodeId, cx) {
+    const node = (this.graph?.nodes || []).find(n => n.id === nodeId);
+    if (!node) return;
+    this.sel = { nodeIds: [nodeId], wireIds: [] };
+    this.inspectorOpen = true;
+    this.inspectorTab = "inspector";
+    this.scrollInspectorTo(0);
+    const z = this.camera.zoom || 1;
+    const vw = this.canvasSize.w || 960;
+    const vh = this.canvasSize.h || 520;
+    const cxW = (node.gx + (node.gw || 16) / 2) * GRID_UNIT;
+    const cyW = (node.gy + (node.gh || 9) / 2) * GRID_UNIT;
+    this.camera.panX = Math.round(vw / 2 - cxW * z);
+    this.camera.panY = Math.round(vh / 2 - cyW * z);
+    this.notifyAll(cx);
   }
 
   // ---- Strict FIFO Sequential Rust Command Queue (Zero Race Conditions!) ----
@@ -372,6 +445,15 @@ export default class MatrixView extends View {
         this.liveOutScroll = 0;
       }
       if (typeof msg.liveOutScroll === "number") this.liveOutScroll = Math.max(0, Math.round(msg.liveOutScroll));
+      if (typeof msg.showFlagHints === "boolean") {
+        this.showFlagHints = msg.showFlagHints;
+        if (msg.showFlagHints) {
+          const selNode = (this.graph?.nodes || []).find(n => this.sel.nodeIds.includes(n.id));
+          if (selNode?.supports_extra_flags) {
+            await this.loadFlagHintsAwait(selNode.node_type, "", cx);
+          }
+        }
+      }
       if (msg.inspScrollTarget !== undefined) this.scrollInspectorTo(msg.inspScrollTarget);
       if (msg.runHere === true) {
         await this.dispatchCmdAwait({ op: "run_in_matrix", force: Boolean(msg.force) }, cx);

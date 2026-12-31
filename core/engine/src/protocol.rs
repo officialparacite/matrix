@@ -325,6 +325,10 @@ pub struct NodeView {
     pub wrap_cwd: bool,
     #[serde(default)]
     pub has_spool: bool,
+    #[serde(default)]
+    pub supports_extra_flags: bool,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub extra_flags: String,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]
@@ -437,6 +441,30 @@ pub struct Diagnostic {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FlagHint {
+    pub flag: String,
+    pub desc: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EffectReceipt {
+    pub node_id: u32,
+    pub node_name: String,
+    /// `"WRITE"` | `"CREATE"` | `"DELETE"` | `"NET"` | `"EXEC"`
+    pub action: String,
+    pub target: String,
+    pub summary: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub detail_lines: Vec<String>,
+    #[serde(default)]
+    pub diff_added: usize,
+    #[serde(default)]
+    pub diff_removed: usize,
+    #[serde(default)]
+    pub executed: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GuardRailSummary {
     pub mutating_nodes: Vec<String>,
     pub files: Vec<String>,
@@ -481,6 +509,8 @@ pub struct GraphView {
     pub snap_rules: SnapRules,
     pub scopes: HashMap<u32, NodeScope>,
     pub problems: Vec<Diagnostic>,
+    #[serde(default)]
+    pub effects: Vec<EffectReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub guard_rail: Option<GuardRailSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]

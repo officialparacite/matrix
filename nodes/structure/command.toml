@@ -1,10 +1,10 @@
 version = 1
 id = "command"
-name = "Command"
+name = "cmd"
 family = "shell"
 effect = "unknown"
-summary = "Any bash command without a dedicated node file."
-words = ["command", "cmd", "exec", "run", "raw"]
+summary = "Any CLI tool (git, docker, curl...)"
+words = ["command", "cmd", "cli", "exec", "run", "raw", "git", "docker", "curl", "gh", "ffmpeg", "fd"]
 
 [ports]
 in = [
@@ -19,14 +19,14 @@ out = [
 run = "{raw}"
 
 [ui]
-badge = "raw cmd"
+badge = "cli cmd"
 
 [[ui.control]]
 field = "raw"
 label = "cmd"
 widget = "text"
-default = "cat"
-help = "exact bash command text"
+default = "git status --short"
+help = "any CLI command — click Save below to reuse in Yours"
 
 [exit]
 0 = { means = "ok", failed = false }

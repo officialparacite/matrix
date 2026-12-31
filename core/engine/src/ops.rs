@@ -7,7 +7,7 @@ use crate::graph::{GraphNode, GraphState, GraphWire};
 use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, write_user_node_toml, NodeRegistry};
 use crate::preview::{evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
-use crate::quoting::{count_glob_matches, sanitize_slug};
+use crate::quoting::{count_glob_matches, sanitize_slug, split_extra_flags};
 use crate::session::{delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData};
 use crate::shfmt::{parse_bash_to_graph, script_can_split, split_script_one_level};
 use serde_json::Value;
@@ -1164,7 +1164,14 @@ pub fn apply_in_memory(
             let fam = family.unwrap_or_else(|| "yours".into());
             let (bash_body, effect_str) = if let Some(sid) = script_node_id {
                 let n = sess.graph.node(sid).ok_or("script node not found")?;
-                let code = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let code = n
+                    .fields
+                    .get("code")
+                    .or_else(|| n.fields.get("raw"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
                 let is_pure = n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
                 (code, if is_pure { "pure" } else { "unknown" })
             } else {
@@ -1754,15 +1761,32 @@ fn bridge_and_detach_node(graph: &mut GraphState, nid: u32) {
     }
 }
 
-pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnostic>) -> GraphView {
+pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diagnostic>) -> GraphView {
     let bash = sess.graph.emit_bash(reg);
-    let scopes = evaluate_live_preview(
+    let (scopes, mut effects) = evaluate_live_preview(
         &sess.graph,
         reg,
         &sess.cwd,
         sess.pinned_node_id,
         sess.spool_path.as_deref(),
     );
+    if sess.last_run.as_ref().map(|r| r.rev == sess.rev).unwrap_or(false) {
+        for ef in &mut effects {
+            ef.executed = true;
+        }
+    }
+    for n in &sess.graph.nodes {
+        if let Some(raw) = n.fields.get("extra_flags").and_then(|v| v.as_str()) {
+            if let Err(msg) = split_extra_flags(raw) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("Extra flags: {msg}"),
+                    node_id: Some(n.id),
+                    help: Some("Use balanced quotes and omit shell separators like ; | >".into()),
+                });
+            }
+        }
+    }
 
     let mut mutating_nodes = Vec::new();
     let mut touched_files = Vec::new();
@@ -2037,6 +2061,13 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
             } else {
                 extract_pre_cords(&node_bash, &defined_vars)
             };
+            let supports_extra_flags = reg.supports_extra_flags(&n.node_type);
+            let extra_flags = n
+                .fields
+                .get("extra_flags")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
             NodeView {
                 id: n.id,
                 node_type: n.node_type.clone(),
@@ -2065,6 +2096,8 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 scope_mode,
                 wrap_cwd,
                 has_spool,
+                supports_extra_flags,
+                extra_flags,
                 is_user_node: item.map(|r| r.is_user).unwrap_or(false),
                 can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
@@ -2165,6 +2198,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
         },
         scopes,
         problems,
+        effects,
         guard_rail,
         scratch: sess.scratch.clone(),
         last_run: sess.last_run.clone(),

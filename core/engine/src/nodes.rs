@@ -3,7 +3,7 @@
 //! Supports inline `[bash].run` templates and confined external `[bash].script`
 //! files (`./file.sh` inside the node's own directory). Hard-bounded to 256 nodes.
 use crate::protocol::{NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint, PortKind, PortMode};
-use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug};
+use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug, split_extra_flags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
@@ -349,6 +349,62 @@ impl NodeRegistry {
         self.get(node_type).map(|r| r.spec.bash.arithmetic).unwrap_or(false)
     }
 
+    /// True when a node wraps a CLI command and exposes the universal `Extra flags` escape hatch.
+    pub fn supports_extra_flags(&self, node_type: &str) -> bool {
+        if matches!(
+            node_type,
+            "script"
+                | "command"
+                | "block"
+                | "probe"
+                | "set-var"
+                | "math"
+                | "compare"
+                | "and-then"
+                | "or-else"
+                | "if-cond"
+                | "for-each"
+                | "while-lines"
+        ) {
+            return false;
+        }
+        self.get(node_type)
+            .map(|r| r.spec.bash.run.is_some() && !r.spec.bash.arithmetic && !r.spec.ui.frame)
+            .unwrap_or(false)
+    }
+
+    /// Primary CLI executable name for `--help` flag suggestions (strictly validated).
+    pub fn primary_binary(&self, node_type: &str) -> Option<String> {
+        let mapped = match node_type {
+            "read-file" => Some("cat"),
+            "print" => Some("echo"),
+            "save-copy" => Some("tee"),
+            "keep-lines" => Some("grep"),
+            "replace-text" => Some("sed"),
+            "sort-lines" => Some("sort"),
+            "take-lines" => Some("head"),
+            "count-lines" => Some("wc"),
+            "find-files" => Some("find"),
+            "make-dir" => Some("mkdir"),
+            _ => None,
+        };
+        if let Some(b) = mapped {
+            return Some(b.to_string());
+        }
+        let r = self.get(node_type)?;
+        let run = r.spec.bash.run.as_deref()?;
+        let first = run.split_whitespace().next()?;
+        if !first.is_empty()
+            && first
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+        {
+            Some(first.to_string())
+        } else {
+            None
+        }
+    }
+
     pub fn default_fields(&self, node_type: &str) -> HashMap<String, Value> {
         let mut map = HashMap::new();
         if let Some(reg) = self.get(node_type) {
@@ -507,7 +563,12 @@ impl NodeRegistry {
             let delim = if find.contains('/') || repl.contains('/') { '|' } else { '/' };
             let gflag = if all { "g" } else { "" };
             let expr = format!("s{delim}{find}{delim}{repl}{delim}{gflag}");
-            return format!("sed {}", quote_arg(&expr));
+            let extra = extra_flags_str(fields);
+            return if extra.is_empty() {
+                format!("sed {}", quote_arg(&expr))
+            } else {
+                format!("sed {extra} {}", quote_arg(&expr))
+            };
         }
         if node_type == "find-files" && !reg.is_factory_override {
             let dir = wired_args
@@ -525,11 +586,16 @@ impl NodeRegistry {
                     quote_arg(p)
                 });
             let files_only = fields.get("files_only").and_then(|v| v.as_bool()).unwrap_or(false);
-            return if files_only {
-                format!("find {dir} -type f -name {pat}")
-            } else {
-                format!("find {dir} -name {pat}")
-            };
+            let extra = extra_flags_str(fields);
+            let mut parts = vec![format!("find {dir}")];
+            if !extra.is_empty() {
+                parts.push(extra);
+            }
+            if files_only {
+                parts.push("-type f".to_string());
+            }
+            parts.push(format!("-name {pat}"));
+            return parts.join(" ");
         }
 
         // External confined script = "./foo.sh"
@@ -642,7 +708,14 @@ impl NodeRegistry {
             }
         }
         rendered.push_str(rest);
-        collapse_spaces(&rendered)
+        let collapsed = collapse_spaces(&rendered);
+        if self.supports_extra_flags(node_type) {
+            let extra = extra_flags_str(fields);
+            if !extra.is_empty() {
+                return inject_extra_flags_after_cmd(&collapsed, &extra);
+            }
+        }
+        collapsed
     }
 
     pub fn to_palette_views(&self) -> Vec<PaletteCategory> {
@@ -651,7 +724,7 @@ impl NodeRegistry {
             .map(|&(cid, label)| {
                 let nodes = self
                     .all()
-                    .filter(|r| r.spec.family == cid && r.spec.id != "command" && r.spec.id != "block")
+                    .filter(|r| r.spec.family == cid && r.spec.id != "block")
                     .map(|r| {
                         let mini_widget = if r.spec.ui.frame {
                             "frame"
@@ -764,6 +837,30 @@ impl NodeRegistry {
                 }
             })
             .collect()
+    }
+}
+
+fn extra_flags_str(fields: &HashMap<String, Value>) -> String {
+    let raw = fields
+        .get("extra_flags")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    if raw.is_empty() {
+        return String::new();
+    }
+    match split_extra_flags(raw) {
+        Ok(toks) => toks.join(" "),
+        Err(_) => String::new(),
+    }
+}
+
+fn inject_extra_flags_after_cmd(cmd: &str, extra: &str) -> String {
+    let trimmed = cmd.trim();
+    if let Some(sp) = trimmed.find(char::is_whitespace) {
+        format!("{} {extra}{}", &trimmed[..sp], &trimmed[sp..])
+    } else {
+        format!("{trimmed} {extra}")
     }
 }
 

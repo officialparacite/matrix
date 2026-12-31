@@ -145,6 +145,177 @@ pub fn sanitize_slug(s: &str, fallback: &str) -> String {
     }
 }
 
+/// Quote-safe POSIX/Bash splitter for per-node `extra_flags` (e.g. `-n --format="%H %s" -C 3`).
+/// Handles single quotes, double quotes, and backslash escapes; rejects control chars,
+/// unclosed quotes, and unquoted shell operators (`; | & > < ` $()`).
+pub fn split_extra_flags(raw: &str) -> Result<Vec<String>, String> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Ok(Vec::new());
+    }
+    if has_control_chars(s) {
+        return Err("control characters are not allowed in extra flags".into());
+    }
+    let chars: Vec<char> = s.chars().collect();
+    let len = chars.len();
+    let mut i = 0;
+    let mut tokens: Vec<String> = Vec::new();
+    while i < len {
+        while i < len && chars[i].is_whitespace() {
+            i += 1;
+        }
+        if i >= len {
+            break;
+        }
+        let mut tok = String::new();
+        let mut had_token = false;
+        while i < len && !chars[i].is_whitespace() {
+            let ch = chars[i];
+            match ch {
+                '\'' => {
+                    had_token = true;
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if chars[i] == '\'' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        }
+                        tok.push(chars[i]);
+                        i += 1;
+                    }
+                    if !closed {
+                        return Err("unclosed single quote in extra flags".into());
+                    }
+                }
+                '"' => {
+                    had_token = true;
+                    i += 1;
+                    let mut closed = false;
+                    while i < len {
+                        if chars[i] == '\\' && i + 1 < len && matches!(chars[i + 1], '"' | '\\' | '$' | '`') {
+                            tok.push(chars[i + 1]);
+                            i += 2;
+                        } else if chars[i] == '"' {
+                            i += 1;
+                            closed = true;
+                            break;
+                        } else {
+                            tok.push(chars[i]);
+                            i += 1;
+                        }
+                    }
+                    if !closed {
+                        return Err("unclosed double quote in extra flags".into());
+                    }
+                }
+                '\\' => {
+                    had_token = true;
+                    if i + 1 < len {
+                        tok.push(chars[i + 1]);
+                        i += 2;
+                    } else {
+                        return Err("trailing backslash in extra flags".into());
+                    }
+                }
+                ';' | '|' | '&' | '>' | '<' | '`' => {
+                    return Err(format!("shell operator '{ch}' is not allowed in extra flags"));
+                }
+                '$' if i + 1 < len && chars[i + 1] == '(' => {
+                    return Err("command substitution '$(' is not allowed in extra flags".into());
+                }
+                _ => {
+                    had_token = true;
+                    tok.push(ch);
+                    i += 1;
+                }
+            }
+        }
+        if had_token {
+            // Render `--flag=value with spaces` cleanly as `--flag='value with spaces'`
+            let formatted = if let Some(eq) = tok.find('=') {
+                let (k, v) = (&tok[..eq], &tok[eq + 1..]);
+                if k.starts_with('-') && k.bytes().all(is_bare_safe) {
+                    format!("{k}={}", quote_arg(v))
+                } else {
+                    quote_arg(&tok)
+                }
+            } else {
+                quote_arg(&tok)
+            };
+            tokens.push(formatted);
+        }
+        if tokens.len() >= 32 {
+            break;
+        }
+    }
+    Ok(tokens)
+}
+
+/// Safe read-only glob expansion lister (bounded, never runs shell) for dry-run previews.
+pub fn list_glob_matches(pattern: &str, cwd: &str, max_items: usize) -> Vec<String> {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat.contains("$(") || pat.contains('`') || has_control_chars(pat) {
+        return Vec::new();
+    }
+    let expanded = if let Some(rest) = pat.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            format!("{home}/{rest}")
+        } else {
+            pat.to_string()
+        }
+    } else {
+        pat.to_string()
+    };
+    let path = if Path::new(&expanded).is_absolute() {
+        std::path::PathBuf::from(&expanded)
+    } else {
+        Path::new(cwd).join(&expanded)
+    };
+    if !expanded.contains('*') && !expanded.contains('?') {
+        return if path.exists() {
+            vec![pat.to_string()]
+        } else {
+            Vec::new()
+        };
+    }
+    let Some(parent) = path.parent() else {
+        return Vec::new();
+    };
+    let Some(file_pat) = path.file_name().and_then(|s| s.to_str()) else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let dir_prefix = Path::new(pat)
+        .parent()
+        .and_then(|p| p.to_str())
+        .unwrap_or("");
+    let mut matched = Vec::new();
+    for entry in entries.flatten().take(4096) {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with('.') && !file_pat.starts_with('.') {
+                continue;
+            }
+            if wildcard_match(file_pat, name) {
+                let display = if dir_prefix.is_empty() {
+                    name.to_string()
+                } else {
+                    format!("{dir_prefix}/{name}")
+                };
+                matched.push(display);
+                if matched.len() >= max_items {
+                    break;
+                }
+            }
+        }
+    }
+    matched.sort();
+    matched
+}
+
 /// Simple safe glob expansion counter (never runs shell / `$(...)`) for Read/For-each badges.
 /// Handles common `dir/*.ext`, `*.ext`, or single existing file paths.
 pub fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {
@@ -255,5 +426,32 @@ mod tests {
         assert!(has_control_chars("foo\x1bbar"));
         assert!(has_control_chars("foo\u{2028}bar"));
         assert!(!has_control_chars("my logs/*.log"));
+    }
+
+    #[test]
+    fn split_extra_flags_preserves_quoted_spaces_and_blocks_operators() {
+        assert_eq!(
+            split_extra_flags("-n -C 3 --color=never").unwrap(),
+            vec!["-n", "-C", "3", "--color=never"]
+        );
+        assert_eq!(
+            split_extra_flags("--format=\"%H %s\" -e 'foo bar'").unwrap(),
+            vec!["--format='%H %s'", "-e", "'foo bar'"]
+        );
+        assert!(split_extra_flags("--bad 'unclosed").is_err());
+        assert!(split_extra_flags("-n; rm -rf /").is_err());
+        assert!(split_extra_flags("-n | cat").is_err());
+        assert!(split_extra_flags("$(whoami)").is_err());
+        // Verify real bash receives exact 2 argv items for `--format='%H %s'` and `'foo bar'`!
+        let joined = split_extra_flags("--format=\"%H %s\" 'foo bar'").unwrap().join(" ");
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!("printf '[%s]\\n' {joined}"))
+            .output()
+            .unwrap();
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            "[--format=%H %s]\n[foo bar]\n"
+        );
     }
 }

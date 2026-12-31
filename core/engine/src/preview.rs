@@ -11,7 +11,8 @@
 //!   - Enforces a 2 s timeout with full process-group (`SIGKILL`) cleanup.
 use crate::graph::GraphState;
 use crate::nodes::NodeRegistry;
-use crate::protocol::{NodeEffect, NodeScope, PortMode, RunResult, WireRole};
+use crate::protocol::{EffectReceipt, FlagHint, NodeEffect, NodeScope, PortMode, RunResult, WireRole};
+use crate::quoting::{is_valid_ident, list_glob_matches};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -26,6 +27,426 @@ pub const MAX_SCOPE_HEAD_LINES: usize = 250;
 pub const MAX_STDERR_HEAD_LINES: usize = 80;
 pub const PREVIEW_TIMEOUT_MS: u64 = 2000;
 pub const RUN_IN_MATRIX_TIMEOUT_MS: u64 = 10_000;
+pub const MAX_DRY_RUN_DIFF_BYTES: u64 = 512 * 1024;
+pub const MAX_HELP_BYTES: u64 = 64 * 1024;
+
+/// On-demand bounded `<bin> --help` flag hint parser for the `Extra flags` escape hatch.
+pub fn suggest_cli_flags(bin: &str, query: &str) -> Vec<FlagHint> {
+    let b = bin.trim();
+    if b.is_empty()
+        || b.len() > 64
+        || !b
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Vec::new();
+    }
+    let mut child = match unsafe {
+        Command::new(b)
+            .arg("--help")
+            .env("LC_ALL", "C")
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            })
+            .spawn()
+    } {
+        Ok(c) => c,
+        Err(_) => return Vec::new(),
+    };
+    let pid = child.id() as i32;
+    let out_h = child.stdout.take().map(|mut o| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut o).take(MAX_HELP_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_h = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut e).take(MAX_HELP_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let deadline = Instant::now() + Duration::from_millis(400);
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => break,
+        }
+    }
+    let mut raw = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    if raw.is_empty() {
+        raw = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    } else if let Some(h) = err_h {
+        let _ = h.join();
+    }
+    let text = String::from_utf8_lossy(&raw);
+    let q = query.trim().to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut hints = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.starts_with('-') || t.starts_with("---") {
+            continue;
+        }
+        // Split flag column from description (2+ spaces or tab)
+        let split_at = t.find("  ").or_else(|| t.find('\t'));
+        let (flag_part, desc_part) = match split_at {
+            Some(idx) => (t[..idx].trim(), t[idx..].trim()),
+            None => continue,
+        };
+        if flag_part.len() > 40 || desc_part.is_empty() {
+            continue;
+        }
+        // Pick the cleanest short/long token for clicking (e.g. `-n, --line-number` -> `-n`)
+        let primary_flag = flag_part
+            .split(',')
+            .next()
+            .unwrap_or(flag_part)
+            .split_whitespace()
+            .next()
+            .unwrap_or(flag_part)
+            .trim()
+            .to_string();
+        if !primary_flag.starts_with('-') || !seen.insert(primary_flag.clone()) {
+            continue;
+        }
+        if !q.is_empty()
+            && !flag_part.to_ascii_lowercase().contains(&q)
+            && !desc_part.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let desc = if desc_part.len() > 72 {
+            format!("{}…", &desc_part[..desc_part.floor_char_boundary(71)])
+        } else {
+            desc_part.to_string()
+        };
+        hints.push(FlagHint {
+            flag: primary_flag,
+            desc: if flag_part.contains(',') {
+                format!("{flag_part} — {desc}")
+            } else {
+                desc
+            },
+        });
+        if hints.len() >= 24 {
+            break;
+        }
+    }
+    hints
+}
+
+enum ExistingFileState {
+    Missing,
+    RegularText(Vec<String>),
+    SpecialFile(&'static str),
+    TooLarge(u64),
+    Binary(u64),
+}
+
+/// Symlink & special-file guarded text reader for dry-run file diffs:
+/// NEVER opens FIFOs, sockets, device nodes, directories, or >512 KB / binary files!
+fn read_existing_regular_text_file(path: &Path) -> ExistingFileState {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExistingFileState::Missing,
+        Err(_) => return ExistingFileState::SpecialFile("unreadable path"),
+        Ok(_) => {}
+    }
+    let meta = match std::fs::metadata(path) {
+        Ok(m) => m,
+        Err(_) => return ExistingFileState::SpecialFile("broken symlink"),
+    };
+    let ft = meta.file_type();
+    if !ft.is_file() {
+        return ExistingFileState::SpecialFile(if ft.is_dir() {
+            "directory"
+        } else {
+            "special file (FIFO/device)"
+        });
+    }
+    let len = meta.len();
+    if len > MAX_DRY_RUN_DIFF_BYTES {
+        return ExistingFileState::TooLarge(len);
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return ExistingFileState::SpecialFile("unreadable file");
+    };
+    let mut buf = Vec::with_capacity(len.min(64 * 1024) as usize);
+    if (&mut f).take(MAX_DRY_RUN_DIFF_BYTES + 1).read_to_end(&mut buf).is_err() {
+        return ExistingFileState::SpecialFile("read error");
+    }
+    if buf.len() as u64 > MAX_DRY_RUN_DIFF_BYTES {
+        return ExistingFileState::TooLarge(buf.len() as u64);
+    }
+    if buf.contains(&0) {
+        return ExistingFileState::Binary(len);
+    }
+    let text = String::from_utf8_lossy(&buf);
+    let lines: Vec<String> = text.lines().take(200).map(|s| s.to_string()).collect();
+    ExistingFileState::RegularText(lines)
+}
+
+fn expand_preview_vars(raw: &str, var_env: &[(String, String)]) -> String {
+    if !raw.contains('$') || var_env.is_empty() {
+        return raw.to_string();
+    }
+    let mut out = raw.to_string();
+    for (k, v) in var_env {
+        if is_valid_ident(k) {
+            out = out.replace(&format!("${{{k}}}"), v);
+            // Replace `$KEY` only at identifier boundary
+            let needle = format!("${k}");
+            let mut next = String::with_capacity(out.len());
+            let mut rest = out.as_str();
+            while let Some(pos) = rest.find(&needle) {
+                next.push_str(&rest[..pos]);
+                let after = &rest[pos + needle.len()..];
+                let boundary_ok = after
+                    .chars()
+                    .next()
+                    .map(|c| !(c.is_ascii_alphanumeric() || c == '_'))
+                    .unwrap_or(true);
+                if boundary_ok {
+                    next.push_str(v);
+                } else {
+                    next.push_str(&needle);
+                }
+                rest = after;
+            }
+            next.push_str(rest);
+            out = next;
+        }
+    }
+    out
+}
+
+fn resolve_preview_path(target: &str, cwd: &str) -> std::path::PathBuf {
+    let t = target.trim();
+    let expanded = if let Some(rest) = t.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            format!("{home}/{rest}")
+        } else {
+            t.to_string()
+        }
+    } else {
+        t.to_string()
+    };
+    if Path::new(&expanded).is_absolute() {
+        std::path::PathBuf::from(expanded)
+    } else {
+        Path::new(cwd).join(expanded)
+    }
+}
+
+fn evaluate_effect_receipts(
+    graph: &GraphState,
+    reg: &NodeRegistry,
+    cwd: &str,
+    data_out: &HashMap<u32, Vec<u8>>,
+    var_env: &[(String, String)],
+    gated_nodes: &HashSet<u32>,
+    scopes: &mut HashMap<u32, NodeScope>,
+) -> Vec<EffectReceipt> {
+    let mut ordered: Vec<&crate::graph::GraphNode> = graph.nodes.iter().collect();
+    ordered.sort_by_key(|n| (n.gy, n.gx, n.id));
+    let mut receipts = Vec::new();
+
+    for n in ordered {
+        if n.bypassed || gated_nodes.contains(&n.id) || n.node_type == "probe" {
+            continue;
+        }
+        let spec = reg.get(&n.node_type).map(|r| &r.spec);
+        let effect = spec.map(|s| s.effect).unwrap_or(NodeEffect::Unknown);
+        let node_name = spec.map(|s| s.name.clone()).unwrap_or_else(|| n.node_type.clone());
+
+        if n.node_type == "save-copy" {
+            let raw_file = n.fields.get("file").and_then(|v| v.as_str()).unwrap_or("out.txt");
+            let target = expand_preview_vars(raw_file, var_env);
+            let append = n.fields.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+            let in_bytes = graph
+                .wires
+                .iter()
+                .find(|w| w.to_node == n.id && w.role == WireRole::Pipe)
+                .and_then(|w| data_out.get(&w.from_node))
+                .cloned()
+                .unwrap_or_default();
+            let in_lines_cnt = count_lines(&in_bytes);
+            let in_lines = head_lines(&in_bytes, 200);
+            let abs = resolve_preview_path(&target, cwd);
+            let (summary, detail_lines, diff_added, diff_removed) = match read_existing_regular_text_file(&abs) {
+                ExistingFileState::Missing => {
+                    let details: Vec<String> = in_lines.iter().take(60).map(|l| format!("+ {l}")).collect();
+                    (
+                        format!("Would create {target} ({in_lines_cnt} ln · {})", format_bytes(in_bytes.len())),
+                        details,
+                        in_lines_cnt,
+                        0,
+                    )
+                }
+                ExistingFileState::RegularText(old_lines) => {
+                    let next_lines = if append {
+                        let mut combined = old_lines.clone();
+                        combined.extend(in_lines.iter().cloned());
+                        combined
+                    } else {
+                        in_lines.clone()
+                    };
+                    let (add, rem, diff) = compute_line_diff(&old_lines, &next_lines);
+                    let verb = if append { "append to" } else { "overwrite" };
+                    (
+                        format!("Would {verb} {target} (+{add} -{rem} · {})", format_bytes(in_bytes.len())),
+                        diff.into_iter().take(80).collect(),
+                        add,
+                        rem,
+                    )
+                }
+                ExistingFileState::SpecialFile(kind) => (
+                    format!("Target {target} is {kind} — diff skipped"),
+                    Vec::new(),
+                    0,
+                    0,
+                ),
+                ExistingFileState::TooLarge(sz) => (
+                    format!("Existing {target} ({}) > 512 KB — diff skipped", format_bytes(sz as usize)),
+                    Vec::new(),
+                    0,
+                    0,
+                ),
+                ExistingFileState::Binary(sz) => (
+                    format!("Existing {target} is binary ({}) — diff skipped", format_bytes(sz as usize)),
+                    Vec::new(),
+                    0,
+                    0,
+                ),
+            };
+            if let Some(sc) = scopes.get_mut(&n.id) {
+                sc.status_text = summary.clone();
+            }
+            receipts.push(EffectReceipt {
+                node_id: n.id,
+                node_name,
+                action: "WRITE".into(),
+                target,
+                summary,
+                detail_lines,
+                diff_added,
+                diff_removed,
+                executed: false,
+            });
+            continue;
+        }
+
+        if n.node_type == "make-dir" {
+            let raw_path = n.fields.get("path").and_then(|v| v.as_str()).unwrap_or("out");
+            let target = expand_preview_vars(raw_path, var_env);
+            let abs = resolve_preview_path(&target, cwd);
+            let exists = abs.exists();
+            let summary = if exists {
+                format!("Already exists: {target}")
+            } else {
+                format!("Would create dir: {target}")
+            };
+            if let Some(sc) = scopes.get_mut(&n.id) {
+                sc.status_text = summary.clone();
+            }
+            receipts.push(EffectReceipt {
+                node_id: n.id,
+                node_name,
+                action: "CREATE".into(),
+                target,
+                summary,
+                detail_lines: Vec::new(),
+                diff_added: 0,
+                diff_removed: 0,
+                executed: false,
+            });
+            continue;
+        }
+
+        // Any other mutating node (`effect == Changes`) or unsafe `command`/`script`
+        let cmd = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+        let is_mut = matches!(effect, NodeEffect::Changes)
+            || (matches!(n.node_type.as_str(), "command" | "script") && !is_safe_pure_bash(&cmd));
+        if !is_mut {
+            continue;
+        }
+        let expanded_cmd = expand_preview_vars(&cmd, var_env);
+        let low = expanded_cmd.trim().to_ascii_lowercase();
+        let (action, summary, detail_lines) = if low.starts_with("rm ") {
+            let mut matched = Vec::new();
+            for tok in expanded_cmd.split_whitespace().skip(1) {
+                if tok.starts_with('-') {
+                    continue;
+                }
+                let clean = tok.trim_matches(|c| c == '\'' || c == '"');
+                for m in list_glob_matches(clean, cwd, 32) {
+                    if matched.len() < 32 && !matched.contains(&m) {
+                        matched.push(m);
+                    }
+                }
+            }
+            let sum = if matched.is_empty() {
+                "Would run rm (0 existing local matches)".to_string()
+            } else {
+                format!("Would delete {} path(s)", matched.len())
+            };
+            let mut details = vec![format!("$ {expanded_cmd}")];
+            for m in matched {
+                details.push(format!("- {m}"));
+            }
+            ("DELETE".to_string(), sum, details)
+        } else if low.starts_with("curl ") || low.starts_with("wget ") || low.contains(" curl ") {
+            (
+                "NET".to_string(),
+                "Would send network request".to_string(),
+                vec![format!("$ {expanded_cmd}")],
+            )
+        } else if low.starts_with("mv ") || low.starts_with("cp ") || has_shell_redirection(&expanded_cmd) {
+            (
+                "WRITE".to_string(),
+                "Would modify files on disk".to_string(),
+                vec![format!("$ {expanded_cmd}")],
+            )
+        } else {
+            (
+                "EXEC".to_string(),
+                "Would execute side-effect command".to_string(),
+                vec![format!("$ {expanded_cmd}")],
+            )
+        };
+        if let Some(sc) = scopes.get_mut(&n.id) {
+            sc.status_text = summary.clone();
+        }
+        receipts.push(EffectReceipt {
+            node_id: n.id,
+            node_name,
+            action,
+            target: expanded_cmd.lines().next().unwrap_or("").to_string(),
+            summary,
+            detail_lines,
+            diff_added: 0,
+            diff_removed: 0,
+            executed: false,
+        });
+    }
+    receipts
+}
 
 /// Returns true if `cmd` contains a shell output redirection (`>` / `>>`) OUTSIDE
 /// quotes and OUTSIDE Bash `(( ... ))` / `$(( ... ))` arithmetic comparisons (`>`, `>=`).
@@ -338,15 +759,15 @@ fn compute_line_diff(old: &[String], new: &[String]) -> (usize, usize, Vec<Strin
     (added, removed, out)
 }
 
-/// Evaluate live telemetry scopes across both pinned terminal-block pipelines AND
-/// safe scratch/read graphs (`echo`, `cat`, `find`, `var=`, `if`, `for`, `probe`, `&&`, `||`).
+/// Evaluate live telemetry scopes + virtual dry-run EffectReceipts across both pinned
+/// terminal-block pipelines AND safe scratch/read graphs.
 pub fn evaluate_live_preview(
     graph: &GraphState,
     reg: &NodeRegistry,
     cwd: &str,
     pinned_node_id: Option<u32>,
     spool_path: Option<&str>,
-) -> HashMap<u32, NodeScope> {
+) -> (HashMap<u32, NodeScope>, Vec<EffectReceipt>) {
     let mut scopes: HashMap<u32, NodeScope> = HashMap::new();
     let mut data_out: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut exit_codes: HashMap<u32, i32> = HashMap::new();
@@ -1170,7 +1591,16 @@ pub fn evaluate_live_preview(
             );
         }
     }
-    scopes
+    let effects = evaluate_effect_receipts(
+        graph,
+        reg,
+        cwd,
+        &data_out,
+        &var_env,
+        &gated_nodes,
+        &mut scopes,
+    );
+    (scopes, effects)
 }
 
 fn format_bytes(b: usize) -> String {

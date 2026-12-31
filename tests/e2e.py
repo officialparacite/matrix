@@ -38,12 +38,12 @@ def test_doctor_and_nodes():
         "keep-lines", "replace-text", "sort-lines", "take-lines", "count-lines",
         "set-var", "math", "if-cond", "compare", "and-then", "or-else",
         "for-each", "while-lines", "find-files", "make-dir",
-        "script", "top-errors",
+        "script", "command", "top-errors",
     ):
         assert need in all_ids, f"missing starter node {need} in {all_ids}"
     cat_ids = [c["id"] for c in cats]
     assert cat_ids == ["io", "text", "variables", "conditions", "loops", "files", "shell", "yours"], f"unexpected categories: {cat_ids}"
-    print("[PASS] doctor & 8 programmatic categories / 21 primitive blocks (incl. Scope, math, compare)")
+    print("[PASS] doctor & 8 programmatic categories / 22 primitive blocks (incl. Scope, math, compare, cmd)")
 
 
 def test_law1_and_law2_real_bash(tmp):
@@ -671,6 +671,51 @@ def test_port_modes_var_hoisting_math_and_compare(tmp):
     print("[PASS] PortMode (arg/int), set-var hoisting, math & compare nodes + real bash execution")
 
 
+def test_checkpoint1_extra_flags_help_cmd_and_dry_run_effects(tmp):
+    # 1. On-demand `--help` flag suggestions CLI
+    hints = json.loads(subprocess.check_output([MATRIX_BIN, "flags", "--node-type", "keep-lines", "--query", "line-number"], text=True))
+    assert any(h["flag"] == "-n" for h in hints), hints
+
+    # 2. Seed existing file + tmp files for live dry-run receipts
+    out_log = os.path.join(tmp, "out.log")
+    with open(out_log, "w") as f:
+        f.write("old_err\nkeep_err\n")
+    with open(os.path.join(tmp, "junk1.tmp"), "w") as f:
+        f.write("x")
+
+    sid = f"e2e-cp1-{os.getpid()}"
+    v = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "print", "gx": 2, "gy": 2})
+    run_cmd(sid, {"op": "set_field", "node_id": 1, "field": "text", "value": "new_err\nkeep_err"})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "keep-lines", "gx": 22, "gy": 2})
+    run_cmd(sid, {"op": "set_field", "node_id": 2, "field": "text", "value": "err"})
+    run_cmd(sid, {"op": "set_field", "node_id": 2, "field": "extra_flags", "value": "-n --color=never"})
+    run_cmd(sid, {"op": "connect", "from_node": 1, "from_port": "out", "to_node": 2, "to_port": "in"})
+    v = run_cmd(sid, {"op": "get_view"})
+    assert "grep -n --color=never -i err" in v["bash"], v["bash"]
+    real_out = subprocess.check_output(["bash", "-c", v["bash"]], cwd=tmp, text=True)
+    assert "1:new_err" in real_out and "2:keep_err" in real_out, repr(real_out)
+
+    # Clear -n so tee diffs clean lines against out.log!
+    run_cmd(sid, {"op": "set_field", "node_id": 2, "field": "extra_flags", "value": ""})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "save-copy", "gx": 44, "gy": 2})
+    run_cmd(sid, {"op": "set_field", "node_id": 3, "field": "file", "value": "out.log"})
+    run_cmd(sid, {"op": "connect", "from_node": 2, "from_port": "out", "to_node": 3, "to_port": "in"})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "make-dir", "gx": 2, "gy": 16})
+    run_cmd(sid, {"op": "set_field", "node_id": 4, "field": "path", "value": "dist/out"})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "command", "gx": 22, "gy": 16})
+    v = run_cmd(sid, {"op": "set_field", "node_id": 5, "field": "raw", "value": "rm *.tmp"})
+
+    eff_by_act = {e["action"]: e for e in v["effects"]}
+    assert "WRITE" in eff_by_act and eff_by_act["WRITE"]["diff_added"] == 1 and eff_by_act["WRITE"]["diff_removed"] == 1, v["effects"]
+    assert "CREATE" in eff_by_act and "dist/out" in eff_by_act["CREATE"]["summary"], v["effects"]
+    assert "DELETE" in eff_by_act and "1 path(s)" in eff_by_act["DELETE"]["summary"], v["effects"]
+    assert os.path.exists(os.path.join(tmp, "junk1.tmp")), "dry-run must NOT delete files"
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Checkpoint 1 (Extra flags + --help CLI, cmd node, dry-run Effects ledger & file diffs)")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -684,6 +729,7 @@ def main():
         test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp)
         test_dock_module_flush_splice_and_shift_suppress(tmp)
         test_port_modes_var_hoisting_math_and_compare(tmp)
+        test_checkpoint1_extra_flags_help_cmd_and_dry_run_effects(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

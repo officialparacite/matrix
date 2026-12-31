@@ -5,9 +5,11 @@
 //!   matrix-core open FILE [--collapsed]           Inspect any .sh file as GraphView JSON
 //!   matrix-core parse-line TEXT                   Preview bash line as GraphView JSON
 //!   matrix-core nodes [--cwd DIR]                 List palette categories & nodes as JSON
+//!   matrix-core flags --node-type T [--query Q]   Suggest CLI flags from `<cmd> --help`
 //!   matrix-core doctor                            Check shfmt v3, bash, runtime dirs
 use matrix_engine::nodes::NodeRegistry;
 use matrix_engine::ops::{build_view, dispatch_command};
+use matrix_engine::preview::suggest_cli_flags;
 use matrix_engine::protocol::{MatrixCommand, SessionMode};
 use matrix_engine::session::SessionData;
 use matrix_engine::shfmt::{parse_bash_to_graph, shfmt_version};
@@ -24,6 +26,7 @@ fn main() {
         "open" => run_open(&args[1..]),
         "parse-line" => run_parse_line(&args[1..]),
         "nodes" => run_nodes(&args[1..]),
+        "flags" => run_flags(&args[1..]),
         "doctor" => run_doctor(),
         other => Err(format!("unknown subcommand '{other}'")),
     };
@@ -121,6 +124,20 @@ fn run_nodes(args: &[String]) -> Result<String, String> {
     let cwd = flag_val(args, "--cwd");
     let reg = NodeRegistry::load(cwd.as_deref());
     serde_json::to_string(&reg.to_palette_views()).map_err(|e| e.to_string())
+}
+
+fn run_flags(args: &[String]) -> Result<String, String> {
+    let query = flag_val(args, "--query").unwrap_or_default();
+    let bin = if let Some(b) = flag_val(args, "--cmd") {
+        b
+    } else if let Some(nt) = flag_val(args, "--node-type") {
+        let reg = NodeRegistry::load(None);
+        reg.primary_binary(&nt).unwrap_or_default()
+    } else {
+        return Err("usage: matrix-core flags (--node-type TYPE | --cmd BIN) [--query Q]".into());
+    };
+    let hints = suggest_cli_flags(&bin, &query);
+    serde_json::to_string(&hints).map_err(|e| e.to_string())
 }
 
 fn run_doctor() -> Result<String, String> {

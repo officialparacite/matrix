@@ -1185,4 +1185,110 @@ echo "done"
         assert_eq!(v4.scopes.get(&c4).unwrap().exit_code, Some(1));
         assert_eq!(v4.scopes.get(&big_id).unwrap().lifecycle, "gated");
     }
+
+    #[test]
+    fn checkpoint1_extra_flags_cmd_save_and_dry_run_effects_with_guards() {
+        let tmp = format!("/tmp/matrix-cp1-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let existing_out = format!("{tmp}/out.log");
+        std::fs::write(&existing_out, "old_line\nkeep_line\n").unwrap();
+        let junk_a = format!("{tmp}/a.tmp");
+        let junk_b = format!("{tmp}/b.tmp");
+        std::fs::write(&junk_a, "1").unwrap();
+        std::fs::write(&junk_b, "2").unwrap();
+        let sub_dir = format!("{tmp}/a_dir");
+        std::fs::create_dir_all(&sub_dir).unwrap();
+
+        let (mut sess, mut reg) = make_sess("", false);
+        sess.cwd = tmp.clone();
+        let mut probs = Vec::new();
+
+        // 1. Universal `cmd` node appears in `Shell` palette category
+        let v0 = build_view(&sess, &reg, Vec::new());
+        let shell_cat = v0.palette.iter().find(|c| c.id == "shell").unwrap();
+        assert!(shell_cat.nodes.iter().any(|n| n.node_type == "command"), "cmd missing from Shell palette");
+
+        // 2. Extra flags (quote-safe + diagnostic on shell operator) & `--help` hints
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "print".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        let p_id = sess.graph.nodes[0].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: p_id, field: "text".into(), value: Value::String("new_line\nkeep_line".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "keep-lines".into(), gx: 22, gy: 2 }, &mut probs).unwrap();
+        let g_id = sess.graph.nodes[1].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: g_id, field: "text".into(), value: Value::String("line".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: g_id, field: "extra_flags".into(), value: Value::String("-n -C 1".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Connect { from_node: p_id, from_port: "out".into(), to_node: g_id, to_port: "in".into() }, &mut probs).unwrap();
+
+        let vg = build_view(&sess, &reg, Vec::new());
+        assert!(vg.bash.contains("grep -n -C 1 -i line"), "bash={}", vg.bash);
+        let gn = vg.nodes.iter().find(|n| n.id == g_id).unwrap();
+        assert!(gn.supports_extra_flags && gn.extra_flags == "-n -C 1");
+
+        // Bad shell operator in extra_flags raises diagnostic and is NOT emitted!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: g_id, field: "extra_flags".into(), value: Value::String("-n; rm -rf /".into()) }, &mut probs).unwrap();
+        let vbad = build_view(&sess, &reg, Vec::new());
+        assert!(!vbad.bash.contains("rm -rf"), "unsafe extra_flags leaked into bash: {}", vbad.bash);
+        assert!(vbad.problems.iter().any(|p| p.message.contains("Extra flags")), "problems={:?}", vbad.problems);
+        // Clear extra_flags back so tee receives clean `new_line\nkeep_line`
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: g_id, field: "extra_flags".into(), value: Value::String(String::new()) }, &mut probs).unwrap();
+
+        // 3. Dry-run Effects receipt with unified pre-run file diff on `tee` (`save-copy`)!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "save-copy".into(), gx: 44, gy: 2 }, &mut probs).unwrap();
+        let t_id = sess.graph.nodes[2].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: t_id, field: "file".into(), value: Value::String("out.log".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Connect { from_node: g_id, from_port: "out".into(), to_node: t_id, to_port: "in".into() }, &mut probs).unwrap();
+
+        // 4. `mkdir` + `rm *.tmp` (`cmd`) dry-run receipts!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "make-dir".into(), gx: 2, gy: 16 }, &mut probs).unwrap();
+        let md_id = sess.graph.nodes[3].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: md_id, field: "path".into(), value: Value::String("dist/out".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "command".into(), gx: 22, gy: 16 }, &mut probs).unwrap();
+        let rm_id = sess.graph.nodes[4].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: rm_id, field: "raw".into(), value: Value::String("rm *.tmp".into()) }, &mut probs).unwrap();
+
+        let ve = build_view(&sess, &reg, Vec::new());
+        let w_ef = ve.effects.iter().find(|e| e.node_id == t_id).expect("tee WRITE receipt");
+        assert_eq!(w_ef.action, "WRITE");
+        assert!(!w_ef.executed);
+        assert_eq!((w_ef.diff_added, w_ef.diff_removed), (1, 1), "diff={:?}", w_ef.detail_lines);
+        assert!(w_ef.detail_lines.iter().any(|l| l == "- old_line"));
+        assert!(w_ef.detail_lines.iter().any(|l| l == "+ new_line"));
+
+        let c_ef = ve.effects.iter().find(|e| e.node_id == md_id).expect("mkdir CREATE receipt");
+        assert_eq!(c_ef.action, "CREATE");
+        assert!(c_ef.summary.contains("Would create dir: dist/out"), "summary={}", c_ef.summary);
+
+        let d_ef = ve.effects.iter().find(|e| e.node_id == rm_id).expect("rm DELETE receipt");
+        assert_eq!(d_ef.action, "DELETE");
+        assert!(d_ef.summary.contains("Would delete 2 path(s)"), "summary={}", d_ef.summary);
+        assert!(std::path::Path::new(&junk_a).exists(), "dry-run must NEVER delete files!");
+
+        // 5. Special-file / directory guard on tee diff (skips safely, never crashes or hangs!)
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetField { node_id: t_id, field: "file".into(), value: Value::String("a_dir".into()) }, &mut probs).unwrap();
+        let vdir = build_view(&sess, &reg, Vec::new());
+        let dir_ef = vdir.effects.iter().find(|e| e.node_id == t_id).unwrap();
+        assert!(dir_ef.summary.contains("diff skipped"), "summary={}", dir_ef.summary);
+
+        // 6. `--help` flag suggestions return real GNU grep flags (`-n`)
+        let hints = crate::preview::suggest_cli_flags("grep", "line-number");
+        assert!(hints.iter().any(|h| h.flag == "-n"), "hints={:?}", hints);
+
+        // 7. Save `cmd` node directly to Yours (project-local) works!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SaveAsNode {
+                node_ids: Vec::new(),
+                script_node_id: Some(rm_id),
+                name: "Clean Temps".into(),
+                family: Some("yours".into()),
+                project_only: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(std::path::Path::new(&format!("{tmp}/.matrix/nodes/clean-temps.toml")).is_file());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

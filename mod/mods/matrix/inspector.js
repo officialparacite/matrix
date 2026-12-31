@@ -6,7 +6,7 @@ import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Input, Editor, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
-  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, PINK,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, VIOLET, PINK,
   EFFECT_META, sigColor, familyColor, alpha, clamp, formatBytes, safeText, truncate,
 } from "./theme.js";
 
@@ -544,6 +544,141 @@ export class InspectorView extends View {
       items.push(box);
     }
 
+    // Universal Extra Flags escape hatch + on-demand `<cmd> --help` clickable flag chips
+    if (node.supports_extra_flags) {
+      const edFlags = Boolean(
+        h.textEdit &&
+        h.textEdit.kind === "field" &&
+        !h.textEdit.inline &&
+        h.textEdit.nodeId === node.id &&
+        h.textEdit.field === "extra_flags" &&
+        h.textEdit.state
+      );
+      const flagsVal = String(node.extra_flags || "");
+      const showHints = Boolean(h.showFlagHints && (!h.flagHints || h.flagHints.nodeType === node.node_type));
+      const hints = h.flagHints?.nodeType === node.node_type ? (h.flagHints.items || []) : [];
+      const flagsBox = v_flex()
+        .w_full()
+        .flex_none()
+        .p(10)
+        .rounded(8)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(flagsVal ? alpha(CYAN, 0.5) : BORDER_SUBTLE)
+        .gap(6)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .child(div().text_size(12.5).font_weight(600).text_color(CYAN).child("Extra flags"))
+            .child(
+              div()
+                .id(`mx-flag-help-${node.id}`)
+                .px(7)
+                .py(2)
+                .rounded(4)
+                .bg(showHints ? alpha(CYAN, 0.22) : INPUT_BG)
+                .border(1)
+                .border_color(showHints ? CYAN : BORDER)
+                .text_size(11)
+                .font_weight(600)
+                .text_color(showHints ? WHITE : MUTED)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.toggleFlagHints(node, cx);
+                })
+                .child(showHints ? "--help ▲" : "--help ▾")
+            )
+        )
+        .child(
+          edFlags
+            ? div()
+                .id(`mx-ifld-${node.id}-extra_flags`)
+                .w_full()
+                .h(32)
+                .px(9)
+                .flex()
+                .items_center()
+                .rounded(5)
+                .bg(INPUT_BG)
+                .border(1.5)
+                .border_color(CYAN)
+                .cursor_text()
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .child(Input.new(h.textEdit.state).w_full().h_full().text_size(13).text_color(WHITE))
+            : div()
+                .id(`mx-ifld-${node.id}-extra_flags`)
+                .w_full()
+                .px(9)
+                .py(6)
+                .rounded(5)
+                .bg(INPUT_BG)
+                .border(1)
+                .border_color(BORDER)
+                .text_size(12.5)
+                .text_color(flagsVal ? WHITE : DIM)
+                .cursor_text()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.beginTextEdit({
+                    kind: "field",
+                    nodeId: node.id,
+                    field: "extra_flags",
+                    value: flagsVal,
+                    placeholder: "e.g. -n -C 3 --color=never",
+                    multiLine: false,
+                    inline: false,
+                  }, cx);
+                })
+                .child(flagsVal ? safeText(flagsVal) : "e.g. -n -C 3 --color=never")
+        );
+
+      if (showHints) {
+        if (hints.length === 0) {
+          flagsBox.child(
+            div().text_size(11.5).text_color(DIM).child("Loading --help flags…")
+          );
+        } else {
+          const chipWrap = v_flex().w_full().gap(4);
+          const chipRow = h_flex().w_full().gap(5).flex_wrap();
+          for (let i = 0; i < Math.min(10, hints.length); i++) {
+            const fh = hints[i];
+            chipRow.child(
+              div()
+                .id(`mx-fhint-${node.id}-${i}`)
+                .px(7)
+                .py(3)
+                .rounded(4)
+                .bg(INPUT_BG)
+                .border(1)
+                .border_color(alpha(CYAN, 0.45))
+                .text_size(11.5)
+                .font_weight(600)
+                .text_color(CYAN)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.appendExtraFlag(node, fh.flag, cx);
+                })
+                .child(safeText(fh.flag))
+            );
+          }
+          chipWrap.child(chipRow);
+          for (let i = 0; i < Math.min(5, hints.length); i++) {
+            const fh = hints[i];
+            chipWrap.child(
+              div()
+                .w_full()
+                .truncate()
+                .text_size(11)
+                .text_color(DIM)
+                .child(safeText(`${fh.flag}: ${fh.desc}`))
+            );
+          }
+          flagsBox.child(chipWrap);
+        }
+      }
+      items.push(flagsBox);
+    }
+
     const actions = h_flex().gap(7).w_full().flex_none();
     const isSoloed = Boolean(node.soloed);
     actions.child(
@@ -664,8 +799,14 @@ export class InspectorView extends View {
       );
     }
 
-    if (node.node_type === "script") {
+    if (node.node_type === "script" || node.node_type === "command" || node.node_type === "block") {
       items.push(this.renderSaveAsNodeBox([], node.id));
+    }
+
+    // Per-node Dry-Run / Executed Effect Receipt + Pre-Run Unified Diff!
+    const nodeEffect = (h.graph?.effects || []).find(ef => ef.node_id === node.id);
+    if (nodeEffect) {
+      items.push(this.renderEffectReceiptCard(nodeEffect, false));
     }
 
     // Port guide
@@ -1186,6 +1327,120 @@ export class InspectorView extends View {
     return box;
   }
 
+  renderEffectReceiptCard(ef, clickable = true, index = null) {
+    const h = this.host;
+    const actCol = ef.executed
+      ? GREEN
+      : ef.action === "DELETE"
+        ? RED
+        : ef.action === "NET"
+          ? VIOLET
+          : ORANGE;
+    const head = h_flex()
+      .w_full()
+      .justify_between()
+      .items_center()
+      .gap(6)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .items_center()
+          .gap(6)
+          .child(
+            div()
+              .flex_none()
+              .px(5)
+              .py(1)
+              .rounded(4)
+              .bg(alpha(actCol, 0.22))
+              .border(1)
+              .border_color(alpha(actCol, 0.7))
+              .text_size(10)
+              .font_weight(700)
+              .text_color(actCol)
+              .child(safeText(ef.action || "EXEC"))
+          )
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(12.5)
+              .font_weight(700)
+              .text_color(WHITE)
+              .child(safeText(`${index != null ? `${index}. ` : ""}${ef.node_name}`))
+          )
+      )
+      .child(
+        div()
+          .flex_none()
+          .text_size(10.5)
+          .font_weight(600)
+          .text_color(ef.executed ? GREEN : AMBER)
+          .child(ef.executed ? "executed ✓" : "dry-run")
+      );
+
+    const card = v_flex()
+      .id(`mx-eff-${ef.node_id}-${index ?? "node"}`)
+      .w_full()
+      .flex_none()
+      .p(9)
+      .rounded(7)
+      .bg(INPUT_BG)
+      .border(1)
+      .border_color(alpha(actCol, 0.5))
+      .gap(5)
+      .when(clickable, el =>
+        el.cursor_pointer().on_mouse_down("left", (_e, cx) => {
+          h.focusNodeById(ef.node_id, cx);
+        })
+      )
+      .child(head)
+      .child(
+        div()
+          .w_full()
+          .text_size(12)
+          .text_color(FG)
+          .child(safeText(ef.summary || ef.target || ""))
+      );
+
+    const lines = ef.detail_lines || [];
+    if (lines.length > 0) {
+      const dbox = v_flex()
+        .w_full()
+        .p(7)
+        .rounded(5)
+        .bg("#060c09")
+        .border(1)
+        .border_color(BORDER_SUBTLE)
+        .gap(2);
+      const showN = Math.min(10, lines.length);
+      for (let i = 0; i < showN; i++) {
+        const ln = lines[i];
+        const lCol = ln.startsWith("+ ") ? GREEN : ln.startsWith("- ") ? RED : ln.startsWith("$ ") ? CYAN : MUTED;
+        dbox.child(
+          div()
+            .w_full()
+            .truncate()
+            .text_size(11.5)
+            .text_color(lCol)
+            .child(safeText(ln))
+        );
+      }
+      if (lines.length > showN) {
+        dbox.child(
+          div()
+            .text_size(10.5)
+            .text_color(DIM)
+            .child(`… +${lines.length - showN} more lines`)
+        );
+      }
+      card.child(dbox);
+    }
+    return card;
+  }
+
   renderGraphOverview() {
     const h = this.host;
     const g = h.graph;
@@ -1216,8 +1471,10 @@ export class InspectorView extends View {
     }
     const monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
     const useRun = Boolean(lastRun && (!soloNode || (lastRun.rev || 0) >= (g?.rev || 0)));
+    const effects = g?.effects || [];
     const outTab = h.liveOutTab || "output";
     const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
+    const showTabs = useRun || effects.length > 0;
     const activeErr = useRun
       ? lastRun.exit_code !== 0 || (lastRun.stderr_lines || []).length > 0
       : Boolean(monScope?.stderr_head?.length) || (monScope?.exit_code != null && monScope.exit_code !== 0);
@@ -1343,7 +1600,7 @@ export class InspectorView extends View {
       );
     }
 
-    if (useRun) {
+    if (showTabs) {
       liveCard.child(
         h_flex()
           .justify_between()
@@ -1373,7 +1630,7 @@ export class InspectorView extends View {
                   })
                   .child("Output")
               )
-              .when(hasDiff, el =>
+              .when(useRun && hasDiff, el =>
                 el.child(
                   div()
                     .id("mx-out-tab-diff")
@@ -1395,17 +1652,47 @@ export class InspectorView extends View {
                     .child(`Diff +${lastRun.diff_added} -${lastRun.diff_removed}`)
                 )
               )
+              .when(effects.length > 0, el =>
+                el.child(
+                  div()
+                    .id("mx-out-tab-effects")
+                    .px(8)
+                    .py(3)
+                    .rounded(4)
+                    .bg(outTab === "effects" ? alpha(ORANGE, 0.26) : INPUT_BG)
+                    .border(1)
+                    .border_color(outTab === "effects" ? ORANGE : alpha(ORANGE, 0.5))
+                    .text_size(11.5)
+                    .font_weight(700)
+                    .text_color(outTab === "effects" ? WHITE : ORANGE)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.liveOutTab = "effects";
+                      h.liveOutScroll = 0;
+                      cx.notify();
+                    })
+                    .child(`Effects ${effects.length}`)
+                )
+              )
           )
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(activeErr ? RED : GREEN)
-              .child(`exit ${exitCode} · ${durMs}ms · ${formatBytes(totalBytes)}`)
+          .when(useRun, el =>
+            el.child(
+              div()
+                .text_size(11.5)
+                .text_color(activeErr ? RED : GREEN)
+                .child(`exit ${exitCode} · ${durMs}ms · ${formatBytes(totalBytes)}`)
+            )
           )
       );
     }
 
-    if (useRun && outTab === "diff" && hasDiff) {
+    if (outTab === "effects" && effects.length > 0) {
+      const ledger = v_flex().w_full().gap(8);
+      for (let i = 0; i < effects.length; i++) {
+        ledger.child(this.renderEffectReceiptCard(effects[i], true, i + 1));
+      }
+      liveCard.child(ledger);
+    } else if (useRun && outTab === "diff" && hasDiff) {
       liveCard.child(
         this.renderScopeBlock(
           `vs previous run (+${lastRun.diff_added} -${lastRun.diff_removed})`,
