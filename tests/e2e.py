@@ -1,0 +1,406 @@
+#!/usr/bin/env python3
+"""End-to-end backend regression test suite for Matrix (`matrix-core` + real bash 5.3)."""
+import json
+import os
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+
+MATRIX_BIN = os.path.expanduser("~/.local/bin/matrix-core")
+
+
+def run_cmd(session, payload):
+    res = subprocess.run(
+        [MATRIX_BIN, "cmd", "--session", session, "--json", json.dumps(payload)],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    if res.returncode != 0:
+        raise AssertionError(f"matrix-core cmd failed ({res.returncode}): {res.stdout} {res.stderr}")
+    data = json.loads(res.stdout)
+    if "error" in data:
+        raise AssertionError(f"matrix-core returned error: {data}")
+    return data
+
+
+def test_doctor_and_nodes():
+    doc = json.loads(subprocess.check_output([MATRIX_BIN, "doctor"], text=True))
+    assert doc["ok"] is True, doc
+    assert doc["nodes_loaded"] >= 8, doc
+    assert doc["shfmt"].startswith("v3."), doc
+    cats = json.loads(subprocess.check_output([MATRIX_BIN, "nodes"], text=True))
+    all_ids = {n["node_type"] for c in cats for n in c["nodes"]}
+    for need in (
+        "read-file", "print", "save-copy",
+        "keep-lines", "replace-text", "sort-lines", "take-lines", "count-lines",
+        "set-var", "if-cond", "and-then", "or-else",
+        "for-each", "while-lines", "find-files", "make-dir",
+        "script", "top-errors",
+    ):
+        assert need in all_ids, f"missing starter node {need} in {all_ids}"
+    cat_ids = [c["id"] for c in cats]
+    assert cat_ids == ["io", "text", "variables", "conditions", "loops", "files", "shell", "yours"], f"unexpected categories: {cat_ids}"
+    print("[PASS] doctor & 8 programmatic categories / 18 primitive blocks")
+
+
+def test_law1_and_law2_real_bash(tmp):
+    sid = f"e2e-laws-{os.getpid()}"
+    log_path = os.path.join(tmp, "app.log")
+    with open(log_path, "w") as f:
+        f.write("10:00 ERROR db_timeout\n10:01 INFO ok\n10:02 error db_timeout\n10:03 Error net_drop\n")
+
+    # 1. Law 1: Code -> Graph -> Code verbatim on multi-stage pipeline
+    src = f"cat {log_path} | grep -i error | wc -l"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "block",
+        "cwd": tmp,
+        "cmd": src,
+        "spool_path": None,
+        "edited_stage": False,
+        "start_collapsed": False,
+    })
+    assert v["bash"] == src, f"Law 1 verbatim failed: {v['bash']!r}"
+    assert [n["node_type"] for n in v["nodes"]] == ["read-file", "keep-lines", "count-lines"]
+    keep_id = v["nodes"][1]["id"]
+    v = run_cmd(sid, {"op": "set_field", "node_id": keep_id, "field": "text", "value": "net_drop"})
+    assert "net_drop" in v["bash"] and v["bash"].startswith(f"cat {log_path} |"), v["bash"]
+    v = run_cmd(sid, {"op": "undo"})
+    assert v["bash"] == src
+    run_cmd(sid, {"op": "close_session"})
+
+    # 2. Pinned terminal block output -> live pure downstream preview + fan-out + Law 2
+    sid2 = f"e2e-pin-{os.getpid()}"
+    v = run_cmd(sid2, {
+        "op": "open_session",
+        "session_id": sid2,
+        "mode": "block",
+        "cwd": tmp,
+        "cmd": f"cat {log_path}",
+        "spool_path": log_path,
+        "edited_stage": False,
+        "start_collapsed": False,
+    })
+    read_id = v["nodes"][0]["id"]
+    assert v["nodes"][0].get("pin_label"), f"expected pinned label on block source: {v['nodes'][0]}"
+
+    # Drop Keep lines onto Read's out port -> live preview filters pinned 4 lines to 3!
+    v = run_cmd(sid2, {
+        "op": "drop_node_on_port",
+        "node_type": "keep-lines",
+        "target_node": read_id,
+        "target_port": "out",
+        "target_side": "out",
+    })
+    keep_id = [n["id"] for n in v["nodes"] if n["node_type"] == "keep-lines"][0]
+    v = run_cmd(sid2, {"op": "set_field", "node_id": keep_id, "field": "text", "value": "error"})
+    v = run_cmd(sid2, {"op": "set_field", "node_id": keep_id, "field": "ignore_case", "value": True})
+
+    # Drop Count lines onto Keep lines' out port -> live hero_value == "3"!
+    v = run_cmd(sid2, {
+        "op": "drop_node_on_port",
+        "node_type": "count-lines",
+        "target_node": keep_id,
+        "target_port": "out",
+        "target_side": "out",
+    })
+    cnt_node = [n for n in v["nodes"] if n["node_type"] == "count-lines"][0]
+    assert cnt_node["hero_value"] == "3", f"expected live Count lines = 3, got {cnt_node}"
+
+    # Edit upstream Keep lines pattern -> live Count lines immediately updates to 1!
+    v = run_cmd(sid2, {"op": "set_field", "node_id": keep_id, "field": "text", "value": "net_drop"})
+    cnt_node = [n for n in v["nodes"] if n["node_type"] == "count-lines"][0]
+    assert cnt_node["hero_value"] == "1", f"expected live Count lines = 1, got {cnt_node}"
+
+    # Undo restores live Count lines = 3!
+    v = run_cmd(sid2, {"op": "undo"})
+    cnt_node = [n for n in v["nodes"] if n["node_type"] == "count-lines"][0]
+    assert cnt_node["hero_value"] == "3", f"expected undo Count lines = 3, got {cnt_node}"
+
+    # Fan-out + custom user node `top-errors` (Law 2 + real bash execution)
+    v = run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "top-errors", "gx": 9, "gy": 4})
+    top_id = [n["id"] for n in v["nodes"] if n["node_type"] == "top-errors"][0]
+    v = run_cmd(sid2, {"op": "connect", "from_node": keep_id, "from_port": "out", "to_node": top_id, "to_port": "in"})
+    emitted = v["bash"]
+    assert "mktemp" in emitted and "trap 'rm -f" in emitted, emitted
+    assert any(w["split_fanout"] for w in v["wires"]), "expected split_fanout wire flag"
+
+    # Execute emitted bash in real bash
+    out = subprocess.check_output(["bash", "-c", emitted], cwd=tmp, text=True)
+    assert "3" in out and "db_timeout" in out, f"unexpected fanout bash output: {out!r}"
+
+    # Law 2 re-parse via parse-line: zero raw mktemp/trap nodes leak back!
+    reparsed = json.loads(subprocess.check_output([MATRIX_BIN, "parse-line", emitted], text=True))
+    rtypes = [n["node_type"] for n in reparsed["nodes"]]
+    assert "read-file" in rtypes and "keep-lines" in rtypes and "count-lines" in rtypes and "top-errors" in rtypes, rtypes
+    assert "command" not in rtypes, f"mktemp/trap leaked as raw command: {rtypes}"
+
+    run_cmd(sid2, {"op": "close_session"})
+    print("[PASS] Law 1, Law 2, fan-out real bash, pinned spool live preview, undo")
+
+
+def test_bitwig_gestures_and_mutating_guard(tmp):
+    sid = f"e2e-bitwig-{os.getpid()}"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "scratch",
+        "cwd": tmp,
+        "cmd": None,
+    })
+    assert len(v["nodes"]) == 0
+
+    # Drop Read -> Drop Keep lines onto Read's out port -> Drop Count lines onto Keep lines' out port
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 1, "gy": 1})
+    read_id = v["nodes"][0]["id"]
+    v = run_cmd(sid, {
+        "op": "drop_node_on_port",
+        "node_type": "keep-lines",
+        "target_node": read_id,
+        "target_port": "out",
+        "target_side": "out",
+    })
+    keep_id = [n["id"] for n in v["nodes"] if n["node_type"] == "keep-lines"][0]
+    assert len(v["wires"]) == 1
+
+    v = run_cmd(sid, {
+        "op": "drop_node_on_port",
+        "node_type": "count-lines",
+        "target_node": keep_id,
+        "target_port": "out",
+        "target_side": "out",
+    })
+    cnt_id = [n["id"] for n in v["nodes"] if n["node_type"] == "count-lines"][0]
+    assert len(v["wires"]) == 2
+
+    # Drop Save copy (effect = changes) -> Ctrl-unplug Count lines' wire onto Save copy!
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "save-copy", "gx": 9, "gy": 4})
+    save_id = [n["id"] for n in v["nodes"] if n["node_type"] == "save-copy"][0]
+    out_file = os.path.join(tmp, "should-not-exist.log")
+    v = run_cmd(sid, {"op": "set_field", "node_id": save_id, "field": "file", "value": out_file})
+    w_keep_cnt = [w["id"] for w in v["wires"] if w["to_node"] == cnt_id][0]
+    v = run_cmd(sid, {"op": "move_wire", "wire_id": w_keep_cnt, "to_node": save_id, "to_port": "in"})
+    assert any(w["to_node"] == save_id for w in v["wires"])
+    # Guard rail detects mutating node & preview MUST NOT create the file!
+    assert v.get("guard_rail") and "tee" in v["guard_rail"]["mutating_nodes"], v.get("guard_rail")
+    v = run_cmd(sid, {"op": "run_preview"})
+    assert not os.path.exists(out_file), "Save copy executed during live preview!"
+
+    # Wire-only delete leaves all nodes intact
+    w_to_save = [w["id"] for w in v["wires"] if w["to_node"] == save_id][0]
+    n_before = len(v["nodes"])
+    v = run_cmd(sid, {"op": "delete_selection", "node_ids": [], "wire_ids": [w_to_save]})
+    assert len(v["nodes"]) == n_before and not any(w["id"] == w_to_save for w in v["wires"])
+
+    # Re-wire Keep -> Count, then delete single middle node Keep -> auto-bridges Read -> Count!
+    v = run_cmd(sid, {"op": "connect", "from_node": keep_id, "from_port": "out", "to_node": cnt_id, "to_port": "in"})
+    v = run_cmd(sid, {"op": "delete_selection", "node_ids": [keep_id], "wire_ids": []})
+    assert any(w["from_node"] == read_id and w["to_node"] == cnt_id for w in v["wires"]), v["wires"]
+
+    # Write executable 0755 scratch .sh
+    v = run_cmd(sid, {"op": "write_scratch", "name": "e2e-demo"})
+    sc = v.get("scratch")
+    assert sc and os.path.isfile(sc["path"]), sc
+    mode = stat.S_IMODE(os.stat(sc["path"]).st_mode)
+    assert mode == 0o755, f"expected 0755 scratch script, got {oct(mode)}"
+    os.remove(sc["path"])
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Bitwig gestures (port-drop, Ctrl-unplug, wire-only delete, auto-bridge, mutating guard, 0755 scratch .sh)")
+
+
+def test_script_node_and_for_each_and_save_node(tmp):
+    sid = f"e2e-script-{os.getpid()}"
+    multi = "cat a.log | grep -i warn | wc -l\nfor f in *.log; do [ -e \"$f\" ] || continue; echo \"$f\"; done"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "file",
+        "cwd": tmp,
+        "cmd": multi,
+        "start_collapsed": True,
+    })
+    assert len(v["nodes"]) == 1 and v["nodes"][0]["node_type"] == "script"
+    assert v["nodes"][0]["can_split"] is True
+
+    # Level 1 split: file -> 2 statement Script nodes
+    v = run_cmd(sid, {"op": "split_script", "node_id": v["nodes"][0]["id"]})
+    assert len(v["nodes"]) == 2 and all(n["node_type"] == "script" for n in v["nodes"])
+
+    # Level 2 split on statement 2: explodes into For each!
+    v = run_cmd(sid, {"op": "split_script", "node_id": v["nodes"][1]["id"]})
+    assert any(n["node_type"] == "for-each" for n in v["nodes"]), [n["node_type"] for n in v["nodes"]]
+
+    # Level 2 split on statement 1: explodes into Read -> Keep lines -> Count lines!
+    st1 = [n for n in v["nodes"] if n["node_type"] == "script"][0]
+    v = run_cmd(sid, {"op": "split_script", "node_id": st1["id"]})
+    ntypes = [n["node_type"] for n in v["nodes"]]
+    assert "read-file" in ntypes and "keep-lines" in ntypes and "count-lines" in ntypes and "for-each" in ntypes, ntypes
+
+    # Verify For each empty-glob guard works in empty dir with real bash!
+    fe = [n for n in v["nodes"] if n["node_type"] == "for-each"][0]
+    empty_dir = os.path.join(tmp, "empty")
+    os.makedirs(empty_dir, exist_ok=True)
+    out = subprocess.check_output(["bash", "-c", fe["bash"]], cwd=empty_dir, text=True)
+    assert out == "", f"empty-glob guard failed, got {out!r}"
+
+    # Collapse back to Script
+    pipe_ids = [n["id"] for n in v["nodes"] if n["node_type"] in ("read-file", "keep-lines", "count-lines")]
+    v = run_cmd(sid, {"op": "collapse_to_script", "node_ids": pipe_ids})
+    assert any(n["node_type"] == "script" for n in v["nodes"])
+
+    # Save as project-local node (so we don't pollute ~/.config/matrix/nodes!)
+    sc_node = [n for n in v["nodes"] if n["node_type"] == "script"][0]
+    v = run_cmd(sid, {
+        "op": "save_as_node",
+        "node_ids": [],
+        "script_node_id": sc_node["id"],
+        "name": "Warn Counter",
+        "family": "yours",
+        "project_only": True,
+    })
+    assert os.path.isfile(os.path.join(tmp, ".matrix", "nodes", "warn-counter.toml"))
+    yours = [c for c in v["palette"] if c["id"] == "yours"][0]["nodes"]
+    assert any(n["node_type"] == "warn-counter" for n in yours), yours
+
+    # Invalid TOML / invalid bash syntax rejected cleanly without crashing
+    v = run_cmd(sid, {
+        "op": "save_node_config",
+        "node_type": "warn-counter",
+        "toml": 'version = 1\nid = "warn-counter"\nname = "Bad"\nfamily = "yours"\neffect = "pure"\n[bash]\nrun = "if then fi ((("\n',
+        "project_only": True,
+    })
+    assert len(v["problems"]) > 0, "expected bash syntax diagnostic on bad TOML"
+
+    # Delete custom user node cleanly via DeleteUserNode command
+    v = run_cmd(sid, {"op": "delete_user_node", "node_type": "warn-counter"})
+    assert not os.path.exists(os.path.join(tmp, ".matrix", "nodes", "warn-counter.toml"))
+    yours_after = [c for c in v["palette"] if c["id"] == "yours"][0]["nodes"]
+    assert not any(n["node_type"] == "warn-counter" for n in yours_after), yours_after
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Script 2-level split, For each empty-glob guard, Collapse, SaveAsNode, DeleteUserNode, TOML validation")
+
+
+def test_logic_nodes_and_negative_coords(tmp):
+    sid = f"e2e-logic-{os.getpid()}"
+    log_path = os.path.join(tmp, "a.log")
+    with open(log_path, "w") as f:
+        f.write("hello logic\n")
+    src = f"echo ok && cat {log_path} || echo fallback"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "block",
+        "cwd": tmp,
+        "cmd": src,
+        "spool_path": None,
+        "edited_stage": False,
+        "start_collapsed": False,
+    })
+    ntypes = [n["node_type"] for n in v["nodes"]]
+    assert "and-then" in ntypes and "or-else" in ntypes, f"expected Logic nodes in {ntypes}"
+    cat_node = next(n for n in v["nodes"] if n["node_type"] == "read-file")
+    cat_in_ids = [p["id"] for p in cat_node["ports_in"]]
+    assert "when" not in cat_in_ids and "trigger" not in cat_in_ids, f"cat must NOT have hidden when port: {cat_in_ids}"
+    assert v["bash"] == src, f"Logic Law 1 failed: {v['bash']!r}"
+
+    # Verify 4-quadrant infinite canvas preserves negative coordinates (never clamped to 0!)
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "keep-lines", "gx": -14, "gy": -8})
+    kp = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    assert kp["gx"] == -14 and kp["gy"] == -8, f"negative coords were clamped: ({kp['gx']}, {kp['gy']})"
+    v = run_cmd(sid, {"op": "move_node", "node_id": kp["id"], "gx": -24, "gy": -12})
+    kp = next(n for n in v["nodes"] if n["id"] == kp["id"])
+    assert kp["gx"] == -24 and kp["gy"] == -12, f"negative move clamped: ({kp['gx']}, {kp['gy']})"
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] dedicated Logic nodes (&&, ||), cat port parity, and 4-quadrant negative coordinates")
+
+
+def test_huge_script_and_factory_reset(tmp):
+    sid = f"e2e-huge-{os.getpid()}"
+    huge = (
+        "#!/usr/bin/env bash\n"
+        "set -euo pipefail\n"
+        'APP_DIR="/var/log/app"\n'
+        'export MODE="prod"\n'
+        "cat <<'EOF' > /tmp/mx_e2e_hdoc.txt\n"
+        "alpha\n"
+        "beta\n"
+        "EOF\n"
+        "mkdir -p /tmp/mx_e2e_out\n"
+        "find . -type f -name '*.log' | grep -i error | sed 's/ERROR/ERR/g' | sort -u | head -n 10 | wc -l\n"
+        "if [ -f app.log ]; then echo found; else echo missing; fi\n"
+        "for f in *.log; do [ -e \"$f\" ] || continue; echo \"$f\"; done\n"
+        "cat a.log | while IFS= read -r line; do echo \"$line\"; done\n"
+        "echo ok && echo next || true\n"
+    )
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "file",
+        "cwd": tmp,
+        "cmd": huge,
+        "start_collapsed": False,
+    })
+    assert v["bash"] == huge, "Law 1 failed on huge script"
+    ntypes = [n["node_type"] for n in v["nodes"]]
+    for need in ("set-var", "make-dir", "find-files", "keep-lines", "replace-text", "sort-lines", "take-lines", "count-lines", "if-cond", "for-each", "while-lines", "and-then", "or-else"):
+        assert need in ntypes, f"missing {need} in huge script nodes: {ntypes}"
+    # Verify `|| true` did NOT create a phantom `and-then` node
+    assert ntypes.count("and-then") == 1, f"true in `|| true` falsely became and-then: {ntypes}"
+    # Strict port parity between every canvas node and its palette definition!
+    pal = {pn["node_type"]: pn for c in v["palette"] for pn in c["nodes"]}
+    for cn in v["nodes"]:
+        if cn["node_type"] in pal:
+            pn = pal[cn["node_type"]]
+            assert [(p["kind"], p["label"]) for p in cn["ports_in"]] == [(p["kind"], p["label"]) for p in pn["ports_in_info"]], cn["node_type"]
+            assert [(p["kind"], p["label"]) for p in cn["ports_out"] if p["id"] != "stderr"] == [(p["kind"], p["label"]) for p in pn["ports_out_info"]], cn["node_type"]
+    # Zero overlapping nodes
+    for i, a in enumerate(v["nodes"]):
+        for b in v["nodes"][i + 1:]:
+            ox = a["gx"] < b["gx"] + b["gw"] and a["gx"] + a["gw"] > b["gx"]
+            oy = a["gy"] < b["gy"] + b["gh"] and a["gy"] + a["gh"] > b["gy"]
+            assert not (ox and oy), f"overlap: {a['node_type']}@{a['gx']},{a['gy']} vs {b['node_type']}@{b['gx']},{b['gy']}"
+
+    # Factory node override + Factory Reset!
+    grep_node = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    orig_toml = grep_node["toml_source"]
+    assert grep_node["has_factory_default"] is True and grep_node["is_factory_override"] is False
+    v = run_cmd(sid, {
+        "op": "save_node_config",
+        "node_type": "keep-lines",
+        "toml": orig_toml.replace("Filter matching lines", "Overridden grep"),
+        "project_only": True,
+    })
+    g2 = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    assert g2["is_factory_override"] is True and g2["summary"] == "Overridden grep" and g2["can_delete"] is False
+
+    v = run_cmd(sid, {"op": "reset_factory_node", "node_type": "keep-lines"})
+    g3 = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    assert g3["is_factory_override"] is False and g3["summary"] == "Filter matching lines" and g3["toml_source"] == orig_toml
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] huge script import (heredocs, || true, port parity, zero overlap) & factory override + reset")
+
+
+def main():
+    tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
+    try:
+        test_doctor_and_nodes()
+        test_law1_and_law2_real_bash(tmp)
+        test_bitwig_gestures_and_mutating_guard(tmp)
+        test_script_node_and_for_each_and_save_node(tmp)
+        test_logic_nodes_and_negative_coords(tmp)
+        test_huge_script_and_factory_reset(tmp)
+        print("ALL MATRIX E2E TESTS PASSED!")
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,582 @@
+//! `matrix-engine`: pure, UI-agnostic Rust engine for Matrix.
+pub mod graph;
+pub mod nodes;
+pub mod ops;
+pub mod preview;
+pub mod protocol;
+pub mod quoting;
+pub mod session;
+pub mod shfmt;
+
+#[cfg(test)]
+mod tests {
+    use crate::nodes::NodeRegistry;
+    use crate::ops::{apply_in_memory, build_view};
+    use crate::protocol::*;
+    use crate::session::SessionData;
+    use crate::shfmt::{parse_bash_to_graph, shfmt_version};
+    use serde_json::Value;
+    use std::process::Command;
+
+    fn make_sess(cmd: &str, collapsed: bool) -> (SessionData, NodeRegistry) {
+        let reg = NodeRegistry::load(None);
+        let graph = parse_bash_to_graph(cmd, &reg, collapsed).expect("parse");
+        let sess = SessionData {
+            session_id: "test".into(),
+            mode: SessionMode::Block,
+            title: "test".into(),
+            cwd: "/tmp".into(),
+            file: None,
+            spool_path: None,
+            edited_stage: false,
+            pinned_node_id: None,
+            rev: 1,
+            graph,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            scratch: None,
+        };
+        (sess, reg)
+    }
+
+    #[test]
+    fn shfmt_v3_installed() {
+        let v = shfmt_version().expect("shfmt v3");
+        assert!(v.starts_with("v3."), "unexpected shfmt version: {v}");
+    }
+
+    #[test]
+    fn law1_code_to_graph_to_code_byte_for_byte_and_local_span_edit() {
+        let scripts = [
+            "cat 'my logs'/*.log | grep -i 'error' | wc -l",
+            "# keep header comment\ncat a.log | grep -i 'warn' | wc -l\n",
+            "for f in 'my logs'/*.log; do [ -e \"$f\" ] || continue; echo \"$f\"; done",
+            "grep -P 'foo\\d+' app.log",
+        ];
+        let reg = NodeRegistry::load(None);
+        for s in scripts {
+            let g = parse_bash_to_graph(s, &reg, false).expect("parse");
+            assert_eq!(g.emit_bash(&reg), s, "Law 1 violated for: {s}");
+        }
+
+        // Local field edit patches ONLY the touched span, keeping leading comment byte-for-byte!
+        let src = "# keep my comment\ncat a.log | grep -i 'warn' | wc -l\n";
+        let (mut sess, mut reg) = make_sess(src, false);
+        let keep_id = sess.graph.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let mut probs = Vec::new();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField {
+                node_id: keep_id,
+                field: "text".into(),
+                value: Value::String("error".into()),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert_eq!(
+            sess.graph.emit_bash(&reg),
+            "# keep my comment\ncat a.log | grep -i error | wc -l\n"
+        );
+    }
+
+    #[test]
+    fn law2_graph_to_code_to_graph_pipes_fanout_and_custom_node() {
+        // 1. Build Read -> Keep lines -> (Count lines AND Top errors) fan-out via Bitwig port-drop!
+        let (mut sess, mut reg) = make_sess("cat a.log | grep -i 'error'", false);
+        let keep_id = sess.graph.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let mut probs = Vec::new();
+
+        // Drop Count lines onto Keep lines out port
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnPort {
+                node_type: "count-lines".into(),
+                target_node: keep_id,
+                target_port: "out".into(),
+                target_side: PortSide::Out,
+                gx: None,
+                gy: None,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(probs.is_empty());
+
+        // Drop custom user node `top-errors` onto canvas & connect second wire from Keep lines -> Top errors!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "top-errors".into(),
+                gx: 9,
+                gy: 4,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let top_id = sess.graph.nodes.iter().find(|n| n.node_type == "top-errors").unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::Connect {
+                from_node: keep_id,
+                from_port: "out".into(),
+                to_node: top_id,
+                to_port: "in".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(probs.is_empty());
+
+        let emitted = sess.graph.emit_bash(&reg);
+        assert!(emitted.contains("mktemp"), "expected deterministic subshell fan-out: {emitted}");
+        assert!(emitted.contains("trap 'rm -f"), "expected EXIT cleanup trap: {emitted}");
+
+        // Law 2: Re-parse emitted bash and verify ZERO raw mktemp/trap nodes leak back!
+        let reparsed = parse_bash_to_graph(&emitted, &reg, false).expect("reparse fanout");
+        let types: Vec<&str> = reparsed.nodes.iter().map(|n| n.node_type.as_str()).collect();
+        assert!(types.contains(&"read-file"), "types: {types:?}");
+        assert!(types.contains(&"keep-lines"), "types: {types:?}");
+        assert!(types.contains(&"count-lines"), "types: {types:?}");
+        assert!(types.contains(&"top-errors"), "custom user node did not round-trip: {types:?}");
+        assert!(!types.contains(&"command"), "raw mktemp/trap leaked into graph: {types:?}");
+
+        // Execute emitted fan-out bash in real bash on a temp log file and verify deterministic output!
+        let tmp = format!("/tmp/matrix-fanout-test-{}.log", std::process::id());
+        std::fs::write(&tmp, "12:00 ERROR db\n12:01 ok\n12:02 error db\n12:03 Error net\n").unwrap();
+        let runnable = emitted.replace("cat a.log", &format!("cat {tmp}"));
+        let out = Command::new("bash").arg("-c").arg(&runnable).output().unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert!(out.status.success(), "fanout bash failed: {}", String::from_utf8_lossy(&out.stderr));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("3"), "expected wc -l = 3 in {stdout:?}");
+        assert!(stdout.contains("2 db") || stdout.contains("db"), "expected ranked errors in {stdout:?}");
+    }
+
+    #[test]
+    fn bitwig_gestures_ctrl_unplug_wire_delete_marquee_and_autobridge() {
+        let (mut sess, mut reg) = make_sess("cat a.log | grep -i 'error' | wc -l", false);
+        let mut probs = Vec::new();
+        let read_id = sess.graph.nodes[0].id;
+        let keep_id = sess.graph.nodes[1].id;
+        let cnt_id = sess.graph.nodes[2].id;
+
+        // Add Save copy node on canvas
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "save-copy".into(),
+                gx: 10,
+                gy: 4,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let tee_id = sess.graph.nodes.last().unwrap().id;
+
+        // Ctrl+Drag unplug wire (keep -> count) and replug into (keep -> save-copy)
+        let w_kc = sess.graph.wires.iter().find(|w| w.from_node == keep_id && w.to_node == cnt_id).unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::MoveWire {
+                wire_id: w_kc,
+                to_node: tee_id,
+                to_port: "in".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(sess.graph.wires.iter().any(|w| w.from_node == keep_id && w.to_node == tee_id));
+        assert!(!sess.graph.wires.iter().any(|w| w.from_node == keep_id && w.to_node == cnt_id));
+
+        // Select ONLY the wire (keep -> tee) and delete -> wire gone, BOTH nodes stay intact!
+        let w_kt = sess.graph.wires.iter().find(|w| w.from_node == keep_id && w.to_node == tee_id).unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DeleteSelection {
+                node_ids: vec![],
+                wire_ids: vec![w_kt],
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(sess.graph.node(tee_id).is_some());
+        assert!(!sess.graph.wires.iter().any(|w| w.id == w_kt));
+
+        // Undo brings wire back, then reconnect keep -> count and delete middle node `keep` -> auto-bridges read -> count!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
+        assert!(sess.graph.wires.iter().any(|w| w.from_node == keep_id && w.to_node == cnt_id));
+
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DeleteSelection {
+                node_ids: vec![keep_id],
+                wire_ids: vec![],
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(sess.graph.node(keep_id).is_none());
+        assert!(
+            sess.graph.wires.iter().any(|w| w.from_node == read_id && w.to_node == cnt_id),
+            "single middle-node delete should auto-bridge Read -> Count"
+        );
+    }
+
+    #[test]
+    fn script_node_progressive_split_collapse_and_pure_preview_safety() {
+        // Multi-statement script starts collapsed as 1 Script node
+        let src = "cat a.log | grep -i 'error' | wc -l\necho done";
+        let (mut sess, mut reg) = make_sess(src, true);
+        assert_eq!(sess.graph.nodes.len(), 1);
+        assert_eq!(sess.graph.nodes[0].node_type, "script");
+
+        // Level 1 split: file -> 2 statement Script nodes
+        let mut probs = Vec::new();
+        let s0 = sess.graph.nodes[0].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: s0 }, &mut probs).unwrap();
+        assert_eq!(sess.graph.nodes.len(), 2);
+        assert!(sess.graph.nodes.iter().all(|n| n.node_type == "script"));
+
+        // Level 2 split on row 1: pipeline -> Read -> Keep lines -> Count lines
+        let row1 = sess.graph.nodes[0].id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: row1 }, &mut probs).unwrap();
+        assert!(sess.graph.nodes.iter().any(|n| n.node_type == "keep-lines"));
+        assert!(sess.graph.nodes.iter().any(|n| n.node_type == "count-lines"));
+
+        // Pure preview safety: attach Save copy (`changes`) to pinned Read spool -> Keep & Count preview live,
+        // while Save copy NEVER writes to disk during preview!
+        let tmp_spool = format!("/tmp/matrix-spool-{}.log", std::process::id());
+        let tmp_forbidden = format!("/tmp/matrix-must-not-exist-{}.txt", std::process::id());
+        let _ = std::fs::remove_file(&tmp_forbidden);
+        std::fs::write(&tmp_spool, "ERROR one\nok\nerror two\n").unwrap();
+
+        let (mut psess, mut preg) = make_sess("cat dummy.log | grep -i 'error' | wc -l", false);
+        let read_id = psess.graph.nodes[0].id;
+        let cnt_id = psess.graph.nodes[2].id;
+        psess.spool_path = Some(tmp_spool.clone());
+        psess.pinned_node_id = Some(read_id);
+        apply_in_memory(
+            &mut psess,
+            &mut preg,
+            MatrixCommand::DropNodeOnPort {
+                node_type: "save-copy".into(),
+                target_node: cnt_id,
+                target_port: "out".into(),
+                target_side: PortSide::Out,
+                gx: None,
+                gy: None,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let tee_id = psess.graph.nodes.last().unwrap().id;
+        apply_in_memory(
+            &mut psess,
+            &mut preg,
+            MatrixCommand::SetField {
+                node_id: tee_id,
+                field: "file".into(),
+                value: Value::String(tmp_forbidden.clone()),
+            },
+            &mut probs,
+        )
+        .unwrap();
+
+        let view = build_view(&psess, &preg, Vec::new());
+        let _ = std::fs::remove_file(&tmp_spool);
+        assert!(!std::path::Path::new(&tmp_forbidden).exists(), "MUTATING NODE RAN DURING PREVIEW!");
+        assert_eq!(view.scopes.get(&cnt_id).and_then(|s| s.out_head.first()).map(|s| s.trim()), Some("2"));
+        assert!(view.guard_rail.is_some());
+    }
+
+    #[test]
+    fn for_each_roundtrip_strips_trailing_semicolons_and_guards_empty_glob() {
+        let reg = NodeRegistry::load(None);
+        let src = r#"for f in *.log; do [ -e "$f" ] || continue; echo "$f"; done"#;
+        let g = parse_bash_to_graph(src, &reg, false).expect("parse for-each");
+        assert_eq!(g.nodes.len(), 1);
+        assert_eq!(g.nodes[0].node_type, "for-each");
+        let rendered = reg.render_bash("for-each", &g.nodes[0].fields, &std::collections::HashMap::new());
+        assert_eq!(rendered, src);
+        assert!(!rendered.contains(";;"), "double semicolon bug: {rendered}");
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(&rendered)
+            .current_dir("/tmp")
+            .output()
+            .expect("bash");
+        assert!(out.status.success(), "for-each bash failed: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    #[test]
+    fn delete_user_node_removes_project_toml_and_blocks_factory() {
+        let tmp = format!("/tmp/matrix-del-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let raw = r#"
+version = 1
+id = "temp-custom"
+name = "temp-custom"
+family = "yours"
+effect = "pure"
+[bash]
+run = "cat"
+"#;
+        let (_spec, path) = crate::nodes::write_user_node_toml(raw, Some(&tmp), true).unwrap();
+        assert!(path.is_file());
+        // Cannot delete built-in factory node
+        assert!(crate::nodes::delete_user_node("keep-lines", Some(&tmp)).is_err());
+        // Deletes custom node cleanly
+        crate::nodes::delete_user_node("temp-custom", Some(&tmp)).unwrap();
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn logic_and_then_and_or_else_roundtrip_without_when_port_on_cat() {
+        let reg = NodeRegistry::load(None);
+        let src = "echo ok && cat a.log";
+        let g = parse_bash_to_graph(src, &reg, false).expect("parse &&");
+        assert!(g.nodes.iter().any(|n| n.node_type == "and-then"), "expected Logic && node");
+        let cat_node = g.nodes.iter().find(|n| n.node_type == "read-file").expect("cat node");
+        assert!(
+            !g.wires.iter().any(|w| w.to_node == cat_node.id && w.to_port == "trigger"),
+            "cat must not sprout a hidden when/trigger port!"
+        );
+        let mut g2 = g.clone();
+        g2.dirty_topology = true;
+        assert_eq!(g2.emit_bash(&reg), "echo ok && cat a.log");
+
+        // Negative infinite-canvas coordinates preserved cleanly
+        let (mut sess, mut reg2) = make_sess("", false);
+        let mut probs = Vec::new();
+        apply_in_memory(
+            &mut sess,
+            &mut reg2,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "keep-lines".into(),
+                gx: -14,
+                gy: -8,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert_eq!(sess.graph.nodes[0].gx, -14);
+        assert_eq!(sess.graph.nodes[0].gy, -8);
+    }
+
+    #[test]
+    fn huge_script_import_zero_overlaps_port_parity_and_law1() {
+        let huge = r#"#!/usr/bin/env bash
+# Production log triage & build pipeline
+set -euo pipefail
+
+APP_DIR="/var/log/app"
+OUT_PATH="/tmp/$USER/triage"
+export LOG_LEVEL="warn"
+ITEMS=(alpha beta gamma)
+
+cat <<'EOF' > /tmp/heredoc.txt
+line one
+line two
+EOF
+
+mkdir -p /tmp/triage-out
+echo "starting triage"
+
+find . -type f -name '*.log' | grep -i error | sed 's/ERROR/ERR/g' | sort -u | head -n 20 | wc -l
+
+if [ -f app.log ]; then echo found; else echo missing; fi
+
+for f in *.log; do [ -e "$f" ] || continue; echo "$f"; done
+
+cat a.log | while IFS= read -r line; do echo "$line"; done
+
+echo step1 && echo step2 || echo recovered
+echo fallback_check || true
+
+! grep -q fatal app.log
+echo bg_job &
+cat app.log > /tmp/out.log 2>&1
+
+deploy_helper() {
+  local target="$1"
+  case "$target" in
+    prod) echo "deploying prod" ;;
+    *) echo "deploying $target" ;;
+  esac
+}
+
+echo "done"
+"#;
+        let (sess, reg) = make_sess(huge, false);
+        // 1. Law 1: untouched huge script emits byte-for-byte identically!
+        assert_eq!(sess.graph.emit_bash(&reg), huge, "Law 1 failed on huge script");
+
+        let view = build_view(&sess, &reg, Vec::new());
+        let types: Vec<&str> = view.nodes.iter().map(|n| n.node_type.as_str()).collect();
+        for expected in [
+            "set-var",
+            "make-dir",
+            "print",
+            "find-files",
+            "keep-lines",
+            "replace-text",
+            "sort-lines",
+            "take-lines",
+            "count-lines",
+            "if-cond",
+            "for-each",
+            "while-lines",
+            "and-then",
+            "or-else",
+        ] {
+            assert!(
+                types.contains(&expected),
+                "expected primitive '{expected}' to be recognized in huge script, got: {types:?}"
+            );
+        }
+
+        // 2. STRICT PORT PARITY: every canvas node MUST have identical ports to its palette card!
+        let mut pal_by_id = std::collections::HashMap::new();
+        for cat in &view.palette {
+            for pn in &cat.nodes {
+                pal_by_id.insert(pn.node_type.as_str(), pn);
+            }
+        }
+        for cn in &view.nodes {
+            if let Some(pn) = pal_by_id.get(cn.node_type.as_str()) {
+                let c_in: Vec<(PortKind, &str)> = cn.ports_in.iter().map(|p| (p.kind, p.label.as_str())).collect();
+                let p_in: Vec<(PortKind, &str)> = pn.ports_in_info.iter().map(|p| (p.kind, p.label.as_str())).collect();
+                assert_eq!(
+                    c_in, p_in,
+                    "canvas node '{}' ports_in mismatch vs palette!",
+                    cn.node_type
+                );
+                let c_out: Vec<(PortKind, &str)> = cn
+                    .ports_out
+                    .iter()
+                    .filter(|p| p.id != "stderr")
+                    .map(|p| (p.kind, p.label.as_str()))
+                    .collect();
+                let p_out: Vec<(PortKind, &str)> = pn.ports_out_info.iter().map(|p| (p.kind, p.label.as_str())).collect();
+                assert_eq!(
+                    c_out, p_out,
+                    "canvas node '{}' ports_out mismatch vs palette!",
+                    cn.node_type
+                );
+            }
+        }
+
+        // 3. ZERO OVERLAPPING BOUNDING BOXES across the entire huge script!
+        for i in 0..view.nodes.len() {
+            for j in (i + 1)..view.nodes.len() {
+                let a = &view.nodes[i];
+                let b = &view.nodes[j];
+                let overlap_x = a.gx < b.gx + b.gw && a.gx + a.gw > b.gx;
+                let overlap_y = a.gy < b.gy + b.gh && a.gy + a.gh > b.gy;
+                assert!(
+                    !(overlap_x && overlap_y),
+                    "overlapping nodes #{i} ({} @ {},{} {}x{}) and #{j} ({} @ {},{} {}x{})",
+                    a.node_type, a.gx, a.gy, a.gw, a.gh,
+                    b.node_type, b.gx, b.gy, b.gw, b.gh
+                );
+            }
+        }
+
+        // 4. Re-emitted bash (dirty_topology = true) stays 100% syntactically valid and preserves !, &, arrays, redirects!
+        let mut g_dirty = sess.graph.clone();
+        g_dirty.dirty_topology = true;
+        let reemitted = g_dirty.emit_bash(&reg);
+        crate::shfmt::check_bash_syntax(&reemitted)
+            .unwrap_or_else(|e| panic!("re-emitted huge script failed shfmt: {e}\n{reemitted}"));
+        assert!(reemitted.contains("! grep -q fatal app.log"), "lost negation `!`: {reemitted}");
+        assert!(reemitted.contains("ITEMS=(alpha beta gamma)"), "lost array assignment: {reemitted}");
+        assert!(reemitted.contains("export LOG_LEVEL="), "lost export variable: {reemitted}");
+        assert!(reemitted.contains("OUT_PATH=\"/tmp/$USER/triage\""), "corrupted double-quoted $VAR: {reemitted}");
+        assert!(reemitted.contains("line one\nline two\nEOF"), "truncated heredoc body: {reemitted}");
+        assert!(reemitted.contains("echo fallback_check || true"), "mangled || true: {reemitted}");
+        assert!(reemitted.contains("> /tmp/out.log 2>&1"), "lost redirection: {reemitted}");
+        // Verify `true` in `|| true` was NOT misclassified as a phantom `and-then` node!
+        assert_eq!(
+            view.nodes.iter().filter(|n| n.node_type == "and-then").count(),
+            1,
+            "true in `|| true` was falsely classified as and-then!"
+        );
+
+        // 5. Real-world huge script stress test: CATALYST's own `install.sh`!
+        let install_sh = "/home/paracite/Projects/catalyst/install.sh";
+        if let Ok(real_src) = std::fs::read_to_string(install_sh) {
+            let g_real = parse_bash_to_graph(&real_src, &reg, false).expect("parse real install.sh");
+            assert!(g_real.nodes.len() >= 15, "expected real install.sh to import many nodes");
+            assert_eq!(g_real.emit_bash(&reg), real_src, "Law 1 failed on real install.sh");
+            let mut g_real_dirty = g_real.clone();
+            g_real_dirty.dirty_topology = true;
+            let reemitted_real = g_real_dirty.emit_bash(&reg);
+            crate::shfmt::check_bash_syntax(&reemitted_real)
+                .unwrap_or_else(|e| panic!("re-emitted install.sh failed shfmt: {e}"));
+        }
+    }
+
+    #[test]
+    fn factory_override_and_factory_reset_roundtrip() {
+        let tmp = format!("/tmp/matrix-freset-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let (mut sess, mut reg) = make_sess("cat a.log | grep -i error", false);
+        sess.cwd = tmp.clone();
+        let orig_toml = reg.get("keep-lines").unwrap().toml_source.clone();
+        let modified_toml = orig_toml.replace("Filter matching lines", "Custom overridden grep summary");
+
+        let mut probs = Vec::new();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SaveNodeConfig {
+                node_type: "keep-lines".into(),
+                toml: modified_toml.clone(),
+                project_only: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(probs.is_empty(), "save override problems: {probs:?}");
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let kn1 = v1.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        assert!(kn1.has_factory_default);
+        assert!(kn1.is_factory_override);
+        assert!(!kn1.can_delete);
+        assert_eq!(kn1.summary, "Custom overridden grep summary");
+
+        // Factory Reset restores exact pristine default!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::ResetFactoryNode {
+                node_type: "keep-lines".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(probs.is_empty(), "reset problems: {probs:?}");
+        let v2 = build_view(&sess, &reg, Vec::new());
+        let kn2 = v2.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        assert!(kn2.has_factory_default);
+        assert!(!kn2.is_factory_override);
+        assert_eq!(kn2.summary, "Filter matching lines");
+        assert_eq!(kn2.toml_source, orig_toml);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+}

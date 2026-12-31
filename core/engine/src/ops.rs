@@ -1,0 +1,1229 @@
+//! Semantic Bitwig-Grid patching commands and `GraphView` projection.
+//!
+//! Every patching gesture (port-to-port drop, splice, `Ctrl`-unplug reroute,
+//! wire-only vs marquee deletion, middle-node auto-bridge, progressive Script
+//! split/collapse, Save-as-node, Undo/Redo) executes deterministically here in Rust.
+use crate::graph::{GraphNode, GraphState, GraphWire};
+use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, write_user_node_toml, NodeRegistry};
+use crate::preview::evaluate_live_preview;
+use crate::protocol::*;
+use crate::quoting::{count_glob_matches, sanitize_slug};
+use crate::session::{delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData};
+use crate::shfmt::{parse_bash_to_graph, script_can_split, split_script_one_level};
+use serde_json::Value;
+use std::collections::{HashMap, HashSet};
+
+pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphView, String> {
+    let _lock = lock_session(session_id)?;
+    match cmd {
+        MatrixCommand::OpenSession {
+            session_id: sid,
+            mode,
+            cwd,
+            cmd,
+            file,
+            spool_path,
+            edited_stage,
+            start_collapsed,
+        } => {
+            let reg = NodeRegistry::load(Some(&cwd));
+            let (title, raw_bash) = if let Some(ref f) = file {
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| format!("failed to read {f}: {e}"))?;
+                let name = std::path::Path::new(f)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("script.sh")
+                    .to_string();
+                (name, text)
+            } else {
+                let t = match mode {
+                    SessionMode::Block => "block".to_string(),
+                    SessionMode::Scratch => "scratch.sh".to_string(),
+                    SessionMode::File => "script.sh".to_string(),
+                };
+                (t, cmd.unwrap_or_default())
+            };
+
+            let mut problems = Vec::new();
+            let graph = if raw_bash.trim().is_empty() {
+                GraphState::new()
+            } else {
+                match parse_bash_to_graph(&raw_bash, &reg, start_collapsed) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        problems.push(Diagnostic {
+                            severity: "error".into(),
+                            message: e,
+                            node_id: None,
+                            help: Some("Opened verbatim inside a Script node".into()),
+                        });
+                        let mut g = GraphState::new();
+                        g.original_source = Some(raw_bash.clone());
+                        let mut fields = reg.default_fields("script");
+                        fields.insert("code".into(), Value::String(raw_bash.clone()));
+                        let nid = g.alloc_node_id();
+                        g.nodes.push(GraphNode {
+                            id: nid,
+                            node_type: "script".into(),
+                            gx: 1,
+                            gy: 1,
+                            fields,
+                            span: Some((0, raw_bash.len())),
+                        });
+                        g
+                    }
+                }
+            };
+
+            let pinned_node_id = if spool_path.is_some() {
+                // Pin onto the first (leftmost) root node, or tail of the pre-loaded block command!
+                graph.nodes.last().map(|n| n.id)
+            } else {
+                None
+            };
+
+            let mut sess = SessionData {
+                session_id: sid.clone(),
+                mode,
+                title,
+                cwd,
+                file,
+                spool_path,
+                edited_stage,
+                pinned_node_id,
+                rev: 1,
+                graph,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                scratch: None,
+            };
+            let bash = sess.graph.emit_bash(&reg);
+            if !bash.trim().is_empty() {
+                sess.scratch = write_scratch_script(&sess.title, &bash).ok();
+            }
+            save_session(&sess)?;
+            Ok(build_view(&sess, &reg, problems))
+        }
+        MatrixCommand::CloseSession => {
+            if let Ok(sess) = load_session(session_id) {
+                let reg = NodeRegistry::load(Some(&sess.cwd));
+                let view = build_view(&sess, &reg, Vec::new());
+                delete_session(session_id);
+                Ok(view)
+            } else {
+                Err(format!("session '{session_id}' not found"))
+            }
+        }
+        other => {
+            let mut sess = load_session(session_id)?;
+            let mut reg = NodeRegistry::load(Some(&sess.cwd));
+            let mut problems = Vec::new();
+            apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
+            sess.rev += 1;
+            let bash = sess.graph.emit_bash(&reg);
+            if !bash.trim().is_empty() {
+                sess.scratch = write_scratch_script(&sess.title, &bash).ok();
+            }
+            save_session(&sess)?;
+            Ok(build_view(&sess, &reg, problems))
+        }
+    }
+}
+
+pub fn apply_in_memory(
+    sess: &mut SessionData,
+    reg: &mut NodeRegistry,
+    cmd: MatrixCommand,
+    problems: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    match cmd {
+        MatrixCommand::GetView | MatrixCommand::RunPreview => {}
+
+        MatrixCommand::DropNodeOnCanvas { node_type, gx, gy } => {
+            if reg.get(&node_type).is_none() {
+                return Err(format!("unknown node type '{node_type}'"));
+            }
+            sess.push_undo();
+            let nid = sess.graph.alloc_node_id();
+            sess.graph.nodes.push(GraphNode {
+                id: nid,
+                node_type: node_type.clone(),
+                gx: gx.clamp(-10000, 10000),
+                gy: gy.clamp(-10000, 10000),
+                fields: reg.default_fields(&node_type),
+                span: None,
+            });
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::DropNodeOnPort {
+            node_type,
+            target_node,
+            target_port,
+            target_side,
+            gx: drop_gx,
+            gy: drop_gy,
+        } => {
+            if reg.get(&node_type).is_none() {
+                return Err(format!("unknown node type '{node_type}'"));
+            }
+            let target = sess
+                .graph
+                .node(target_node)
+                .cloned()
+                .ok_or_else(|| format!("target node {target_node} not found"))?;
+            sess.push_undo();
+
+            // Honor explicit grid-snapped drop coordinates anywhere in 4-quadrant infinite canvas!
+            let (gx, gy) = match (drop_gx, drop_gy) {
+                (Some(x), Some(y)) => (x.clamp(-10000, 10000), y.clamp(-10000, 10000)),
+                _ => {
+                    let (ax, ay) = match target_side {
+                        PortSide::Out => (target.gx + 20, target.gy),
+                        PortSide::In => (target.gx - 20, target.gy),
+                    };
+                    if target_side == PortSide::Out {
+                        for n in &mut sess.graph.nodes {
+                            if (n.gy - ay).abs() <= 4 && n.gx >= ax {
+                                n.gx += 20;
+                            }
+                        }
+                    }
+                    (ax.clamp(-10000, 10000), ay.clamp(-10000, 10000))
+                }
+            };
+
+            let new_id = sess.graph.alloc_node_id();
+            sess.graph.nodes.push(GraphNode {
+                id: new_id,
+                node_type: node_type.clone(),
+                gx,
+                gy,
+                fields: reg.default_fields(&node_type),
+                span: None,
+            });
+
+            let new_in = default_in_port(&node_type, reg);
+            let new_out = default_out_port(&node_type, reg);
+
+            match target_side {
+                PortSide::Out => {
+                    // Bitwig gesture: dropping onto a connected out port splices ALL outgoing
+                    // stream cables through the new module if it has both in & out!
+                    if let (Some(ni), Some(no)) = (new_in.clone(), new_out.clone()) {
+                        let existing: Vec<usize> = sess
+                            .graph
+                            .wires
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, w)| w.from_node == target_node && w.from_port == target_port)
+                            .map(|(i, _)| i)
+                            .collect();
+                        for idx in existing {
+                            sess.graph.wires[idx].from_node = new_id;
+                            sess.graph.wires[idx].from_port = no.clone();
+                        }
+                        add_wire_checked(&mut sess.graph, target_node, &target_port, new_id, &ni, reg, problems);
+                    } else if let Some(ni) = new_in {
+                        add_wire_checked(&mut sess.graph, target_node, &target_port, new_id, &ni, reg, problems);
+                    }
+                }
+                PortSide::In => {
+                    // Bitwig gesture: dropping onto a connected in port splices that incoming cable through!
+                    if let (Some(ni), Some(no)) = (new_in, new_out.clone()) {
+                        let existing: Vec<usize> = sess
+                            .graph
+                            .wires
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, w)| w.to_node == target_node && w.to_port == target_port)
+                            .map(|(i, _)| i)
+                            .collect();
+                        for idx in existing {
+                            sess.graph.wires[idx].to_node = new_id;
+                            sess.graph.wires[idx].to_port = ni.clone();
+                        }
+                        add_wire_checked(&mut sess.graph, new_id, &no, target_node, &target_port, reg, problems);
+                    } else if let Some(no) = new_out {
+                        add_wire_checked(&mut sess.graph, new_id, &no, target_node, &target_port, reg, problems);
+                    }
+                }
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::MoveNode { node_id, gx, gy } => {
+            let cx = gx.clamp(-10000, 10000);
+            let cy = gy.clamp(-10000, 10000);
+            if let Some(n) = sess.graph.node_mut(node_id) {
+                if n.gx != cx || n.gy != cy {
+                    sess.push_undo();
+                    if let Some(n2) = sess.graph.node_mut(node_id) {
+                        n2.gx = cx;
+                        n2.gy = cy;
+                    }
+                }
+            }
+        }
+
+        MatrixCommand::MoveNodeOntoPort {
+            node_id,
+            target_node,
+            target_port,
+            target_side,
+            gx: drop_gx,
+            gy: drop_gy,
+        } => {
+            if node_id == target_node {
+                return Ok(());
+            }
+            let ntype = sess
+                .graph
+                .node(node_id)
+                .map(|n| n.node_type.clone())
+                .ok_or("node not found")?;
+            let target = sess.graph.node(target_node).cloned().ok_or("target not found")?;
+            sess.push_undo();
+            // Detach old wires & heal old bridge first
+            bridge_and_detach_node(&mut sess.graph, node_id);
+            if let Some(n) = sess.graph.node_mut(node_id) {
+                match (drop_gx, drop_gy) {
+                    (Some(x), Some(y)) => {
+                        n.gx = x.clamp(-10000, 10000);
+                        n.gy = y.clamp(-10000, 10000);
+                    }
+                    _ => {
+                        n.gx = match target_side {
+                            PortSide::Out => (target.gx + 20).clamp(-10000, 10000),
+                            PortSide::In => (target.gx - 20).clamp(-10000, 10000),
+                        };
+                        n.gy = target.gy;
+                    }
+                }
+            }
+            let ni = default_in_port(&ntype, reg);
+            let no = default_out_port(&ntype, reg);
+            match target_side {
+                PortSide::Out => {
+                    if let (Some(ni), Some(no)) = (ni, no) {
+                        for w in &mut sess.graph.wires {
+                            if w.from_node == target_node && w.from_port == target_port {
+                                w.from_node = node_id;
+                                w.from_port = no.clone();
+                            }
+                        }
+                        add_wire_checked(&mut sess.graph, target_node, &target_port, node_id, &ni, reg, problems);
+                    }
+                }
+                PortSide::In => {
+                    if let (Some(ni), Some(no)) = (ni, no) {
+                        for w in &mut sess.graph.wires {
+                            if w.to_node == target_node && w.to_port == target_port {
+                                w.to_node = node_id;
+                                w.to_port = ni.clone();
+                            }
+                        }
+                        add_wire_checked(&mut sess.graph, node_id, &no, target_node, &target_port, reg, problems);
+                    }
+                }
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::Connect {
+            from_node,
+            from_port,
+            to_node,
+            to_port,
+        } => {
+            if sess.graph.would_cycle(from_node, to_node) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: "Cannot close an instant cycle — use a Flow (For each / Repeat) node for feedback".into(),
+                    node_id: Some(to_node),
+                    help: Some("Drop a For each node to loop round-by-round".into()),
+                });
+                return Ok(());
+            }
+            sess.push_undo();
+            // Bitwig rule: an input port takes 1 wire (replace any existing wire on `to_node:to_port`)
+            sess.graph
+                .wires
+                .retain(|w| !(w.to_node == to_node && w.to_port == to_port));
+            add_wire_checked(&mut sess.graph, from_node, &from_port, to_node, &to_port, reg, problems);
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::MoveWire {
+            wire_id,
+            to_node,
+            to_port,
+        } => {
+            let Some(orig) = sess.graph.wires.iter().find(|w| w.id == wire_id).cloned() else {
+                return Err(format!("wire {wire_id} not found"));
+            };
+            // Check cycle against graph WITHOUT the wire being moved
+            let mut probe = sess.graph.clone();
+            probe.wires.retain(|w| w.id != wire_id);
+            if probe.would_cycle(orig.from_node, to_node) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: "Replugging here would create a cycle".into(),
+                    node_id: Some(to_node),
+                    help: None,
+                });
+                return Ok(());
+            }
+            sess.push_undo();
+            sess.graph.wires.retain(|w| w.id != wire_id && !(w.to_node == to_node && w.to_port == to_port));
+            add_wire_checked(&mut sess.graph, orig.from_node, &orig.from_port, to_node, &to_port, reg, problems);
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::DisconnectWire { wire_id } => {
+            if sess.graph.wires.iter().any(|w| w.id == wire_id) {
+                sess.push_undo();
+                sess.graph.wires.retain(|w| w.id != wire_id);
+                sess.graph.dirty_topology = true;
+            }
+        }
+
+        MatrixCommand::DeleteSelection { node_ids, wire_ids } => {
+            if node_ids.is_empty() && wire_ids.is_empty() {
+                return Ok(());
+            }
+            sess.push_undo();
+
+            // 1. Wire-only delete: removes ONLY the selected wires, leaves all nodes intact!
+            if node_ids.is_empty() {
+                let wset: HashSet<u32> = wire_ids.into_iter().collect();
+                sess.graph.wires.retain(|w| !wset.contains(&w.id));
+                sess.graph.dirty_topology = true;
+                return Ok(());
+            }
+
+            // 2. Single middle-node delete: auto-bridge incoming -> outgoing stream cord (Bitwig ref_15!)
+            if node_ids.len() == 1 && wire_ids.is_empty() {
+                let nid = node_ids[0];
+                bridge_and_detach_node(&mut sess.graph, nid);
+                sess.graph.nodes.retain(|n| n.id != nid);
+                if sess.pinned_node_id == Some(nid) {
+                    sess.pinned_node_id = None;
+                }
+                sess.graph.dirty_topology = true;
+                return Ok(());
+            }
+
+            // 3. Multi-selection / marquee (nodes + wires): remove selected nodes AND all touched/selected wires!
+            let nset: HashSet<u32> = node_ids.into_iter().collect();
+            let wset: HashSet<u32> = wire_ids.into_iter().collect();
+            sess.graph.nodes.retain(|n| !nset.contains(&n.id));
+            sess.graph
+                .wires
+                .retain(|w| !wset.contains(&w.id) && !nset.contains(&w.from_node) && !nset.contains(&w.to_node));
+            if let Some(pid) = sess.pinned_node_id {
+                if nset.contains(&pid) {
+                    sess.pinned_node_id = None;
+                }
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::SetField { node_id, field, value } => {
+            if sess.graph.node(node_id).is_none() {
+                return Err(format!("node {node_id} not found"));
+            }
+            sess.push_undo();
+            if let Some(n) = sess.graph.node_mut(node_id) {
+                n.fields.insert(field, value);
+                if !sess.graph.dirty_nodes.contains(&node_id) {
+                    sess.graph.dirty_nodes.push(node_id);
+                }
+            }
+        }
+
+        MatrixCommand::SplitScript { node_id } => {
+            let Some(n) = sess.graph.node(node_id).cloned() else {
+                return Err(format!("node {node_id} not found"));
+            };
+            let code = if n.node_type == "script" {
+                n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").to_string()
+            } else if n.node_type == "command" {
+                n.fields.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string()
+            } else {
+                return Err("only Script / Command nodes can be split".into());
+            };
+            let sub = split_script_one_level(&code, reg, n.gx, n.gy)?;
+            if sub.nodes.is_empty() {
+                return Err("nothing to split".into());
+            }
+            sess.push_undo();
+            let incoming: Vec<GraphWire> = sess.graph.wires.iter().filter(|w| w.to_node == node_id).cloned().collect();
+            let outgoing: Vec<GraphWire> = sess.graph.wires.iter().filter(|w| w.from_node == node_id).cloned().collect();
+            sess.graph.nodes.retain(|x| x.id != node_id);
+            sess.graph.wires.retain(|w| w.from_node != node_id && w.to_node != node_id);
+
+            let mut id_map = HashMap::new();
+            let mut first_new = None;
+            let mut last_new = None;
+            for sn in sub.nodes {
+                let old = sn.id;
+                let nid = sess.graph.alloc_node_id();
+                if first_new.is_none() {
+                    first_new = Some(nid);
+                }
+                last_new = Some(nid);
+                id_map.insert(old, nid);
+                sess.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: sn.node_type,
+                    gx: sn.gx,
+                    gy: sn.gy,
+                    fields: sn.fields,
+                    span: None,
+                });
+            }
+            for sw in sub.wires {
+                if let (Some(&f), Some(&t)) = (id_map.get(&sw.from_node), id_map.get(&sw.to_node)) {
+                    let wid = sess.graph.alloc_wire_id();
+                    sess.graph.wires.push(GraphWire {
+                        id: wid,
+                        from_node: f,
+                        from_port: sw.from_port,
+                        to_node: t,
+                        to_port: sw.to_port,
+                        kind: sw.kind,
+                        role: sw.role,
+                    });
+                }
+            }
+            // Re-attach external incoming/outgoing cables to the split boundary
+            if let Some(first_id) = first_new {
+                for iw in incoming {
+                    let wid = sess.graph.alloc_wire_id();
+                    sess.graph.wires.push(GraphWire {
+                        id: wid,
+                        to_node: first_id,
+                        ..iw
+                    });
+                }
+            }
+            if let Some(last_id) = last_new {
+                for ow in outgoing {
+                    let wid = sess.graph.alloc_wire_id();
+                    sess.graph.wires.push(GraphWire {
+                        id: wid,
+                        from_node: last_id,
+                        ..ow
+                    });
+                }
+                if sess.pinned_node_id == Some(node_id) {
+                    sess.pinned_node_id = Some(last_id);
+                }
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::CollapseToScript { node_ids } => {
+            if node_ids.is_empty() {
+                return Ok(());
+            }
+            let nset: HashSet<u32> = node_ids.iter().copied().collect();
+            // Build temporary subgraph of selected nodes to emit their combined bash cleanly
+            let mut sub = GraphState::new();
+            let mut min_x = i32::MAX;
+            let mut min_y = i32::MAX;
+            for n in &sess.graph.nodes {
+                if nset.contains(&n.id) {
+                    min_x = min_x.min(n.gx);
+                    min_y = min_y.min(n.gy);
+                    sub.nodes.push(n.clone());
+                }
+            }
+            if sub.nodes.is_empty() {
+                return Ok(());
+            }
+            for w in &sess.graph.wires {
+                if nset.contains(&w.from_node) && nset.contains(&w.to_node) {
+                    sub.wires.push(w.clone());
+                }
+            }
+            sub.dirty_topology = true;
+            let combined_bash = sub.emit_bash(reg);
+
+            sess.push_undo();
+            let ext_in: Vec<GraphWire> = sess
+                .graph
+                .wires
+                .iter()
+                .filter(|w| !nset.contains(&w.from_node) && nset.contains(&w.to_node))
+                .cloned()
+                .collect();
+            let ext_out: Vec<GraphWire> = sess
+                .graph
+                .wires
+                .iter()
+                .filter(|w| nset.contains(&w.from_node) && !nset.contains(&w.to_node))
+                .cloned()
+                .collect();
+
+            sess.graph.nodes.retain(|n| !nset.contains(&n.id));
+            sess.graph
+                .wires
+                .retain(|w| !nset.contains(&w.from_node) && !nset.contains(&w.to_node));
+
+            let sid = sess.graph.alloc_node_id();
+            let mut fields = reg.default_fields("script");
+            fields.insert("code".into(), Value::String(combined_bash));
+            sess.graph.nodes.push(GraphNode {
+                id: sid,
+                node_type: "script".into(),
+                gx: min_x.clamp(-10000, 10000),
+                gy: min_y.clamp(-10000, 10000),
+                fields,
+                span: None,
+            });
+            for iw in ext_in {
+                let wid = sess.graph.alloc_wire_id();
+                sess.graph.wires.push(GraphWire {
+                    id: wid,
+                    to_node: sid,
+                    to_port: "in".into(),
+                    ..iw
+                });
+            }
+            for ow in ext_out {
+                let wid = sess.graph.alloc_wire_id();
+                sess.graph.wires.push(GraphWire {
+                    id: wid,
+                    from_node: sid,
+                    from_port: "out".into(),
+                    ..ow
+                });
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::ParseBashLine { text, commit } => {
+            let trimmed = text.trim();
+            if trimmed.is_empty() {
+                return Ok(());
+            }
+            // Handle leading `|` (append pipeline to the rightmost tail node!)
+            let (append_pipe, snippet) = if let Some(rest) = trimmed.strip_prefix('|') {
+                (true, rest.trim())
+            } else {
+                (false, trimmed)
+            };
+            let parsed = match parse_bash_to_graph(snippet, reg, false) {
+                Ok(g) => g,
+                Err(e) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: e,
+                        node_id: None,
+                        help: Some("Fix bash syntax or finish typing the command".into()),
+                    });
+                    return Ok(());
+                }
+            };
+            if !commit || parsed.nodes.is_empty() {
+                return Ok(());
+            }
+            sess.push_undo();
+            // Find rightmost node to append after
+            let tail = sess
+                .graph
+                .nodes
+                .iter()
+                .max_by_key(|n| (n.gx, n.id))
+                .cloned();
+            let (base_x, base_y) = if append_pipe {
+                tail.as_ref().map(|t| (t.gx + 20, t.gy)).unwrap_or((2, 2))
+            } else {
+                let max_y = sess.graph.nodes.iter().map(|n| n.gy).max().map(|y| y + 12).unwrap_or(2);
+                (2, max_y)
+            };
+
+            let mut id_map = HashMap::new();
+            let mut first_new = None;
+            for pn in parsed.nodes {
+                let old = pn.id;
+                let nid = sess.graph.alloc_node_id();
+                if first_new.is_none() {
+                    first_new = Some(nid);
+                }
+                id_map.insert(old, nid);
+                sess.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: pn.node_type,
+                    gx: pn.gx - 2 + base_x,
+                    gy: pn.gy - 2 + base_y,
+                    fields: pn.fields,
+                    span: None,
+                });
+            }
+            for pw in parsed.wires {
+                if let (Some(&f), Some(&t)) = (id_map.get(&pw.from_node), id_map.get(&pw.to_node)) {
+                    let wid = sess.graph.alloc_wire_id();
+                    sess.graph.wires.push(GraphWire {
+                        id: wid,
+                        from_node: f,
+                        from_port: pw.from_port,
+                        to_node: t,
+                        to_port: pw.to_port,
+                        kind: pw.kind,
+                        role: pw.role,
+                    });
+                }
+            }
+            if append_pipe {
+                if let (Some(t), Some(first_id)) = (tail, first_new) {
+                    add_wire_checked(&mut sess.graph, t.id, "out", first_id, "in", reg, problems);
+                }
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::SaveAsNode {
+            node_ids,
+            script_node_id,
+            name,
+            family,
+            project_only,
+        } => {
+            let slug = sanitize_slug(&name, "custom-node");
+            let fam = family.unwrap_or_else(|| "yours".into());
+            let (bash_body, effect_str) = if let Some(sid) = script_node_id {
+                let n = sess.graph.node(sid).ok_or("script node not found")?;
+                let code = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
+                let is_pure = n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
+                (code, if is_pure { "pure" } else { "unknown" })
+            } else {
+                let nset: HashSet<u32> = node_ids.iter().copied().collect();
+                let mut sub = GraphState::new();
+                let mut all_pure = true;
+                for n in &sess.graph.nodes {
+                    if nset.contains(&n.id) {
+                        if reg.get(&n.node_type).map(|r| r.spec.effect) != Some(NodeEffect::Pure) {
+                            all_pure = false;
+                        }
+                        sub.nodes.push(n.clone());
+                    }
+                }
+                for w in &sess.graph.wires {
+                    if nset.contains(&w.from_node) && nset.contains(&w.to_node) {
+                        sub.wires.push(w.clone());
+                    }
+                }
+                sub.dirty_topology = true;
+                (sub.emit_bash(reg), if all_pure && !sub.nodes.is_empty() { "pure" } else { "unknown" })
+            };
+            if bash_body.trim().is_empty() {
+                return Err("cannot save empty bash as a node".into());
+            }
+            let escaped = bash_body.replace('\\', "\\\\").replace('"', "\\\"");
+            let raw_toml = format!(
+                "version = 1\nid = \"{slug}\"\nname = \"{}\"\nfamily = \"{fam}\"\neffect = \"{effect_str}\"\nsummary = \"Custom bash node.\"\n\n[ports]\nin = [{{ id = \"in\", kind = \"stream\", help = \"stdin\" }}]\nout = [{{ id = \"out\", kind = \"stream\", help = \"stdout\" }}, {{ id = \"status\", kind = \"status\", help = \"exit status\" }}]\n\n[bash]\nrun = \"{escaped}\"\n",
+                name.replace('"', "")
+            );
+            write_user_node_toml(&raw_toml, Some(&sess.cwd), project_only)?;
+            *reg = NodeRegistry::load(Some(&sess.cwd));
+        }
+
+        MatrixCommand::SaveNodeConfig {
+            node_type: _,
+            toml: raw_toml,
+            project_only,
+        } => {
+            match write_user_node_toml(&raw_toml, Some(&sess.cwd), project_only) {
+                Ok((_spec, _path)) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some("Fix the TOML or bash syntax and save again".into()),
+                    });
+                }
+            }
+        }
+
+        MatrixCommand::DuplicateFactoryNode { node_type } => {
+            let item = reg
+                .get(&node_type)
+                .ok_or_else(|| format!("node '{node_type}' not found"))?;
+            let new_id = format!("{}-custom", sanitize_slug(&item.spec.id, "node"));
+            let new_name = format!("{} (custom)", item.spec.name);
+            let mut dup_toml = item
+                .toml_source
+                .replace(&format!("id = \"{}\"", item.spec.id), &format!("id = \"{new_id}\""))
+                .replace(&format!("name = \"{}\"", item.spec.name), &format!("name = \"{new_name}\""))
+                .replace(&format!("family = \"{}\"", item.spec.family), "family = \"yours\"");
+            if !dup_toml.contains("family = \"yours\"") {
+                dup_toml.push_str("\nfamily = \"yours\"\n");
+            }
+            write_user_node_toml(&dup_toml, Some(&sess.cwd), false)?;
+            *reg = NodeRegistry::load(Some(&sess.cwd));
+        }
+
+        MatrixCommand::ResetFactoryNode { node_type } => {
+            match reset_factory_node(&node_type, Some(&sess.cwd)) {
+                Ok(()) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some("Only built-in factory nodes support Factory Reset".into()),
+                    });
+                }
+            }
+        }
+
+        MatrixCommand::DeleteUserNode { node_type } => {
+            match delete_user_node(&node_type, Some(&sess.cwd)) {
+                Ok(()) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some("Only custom user/project .toml nodes on disk can be deleted".into()),
+                    });
+                }
+            }
+        }
+
+        MatrixCommand::Undo => {
+            if let Some(prev) = sess.undo.pop() {
+                sess.redo.push(sess.graph.clone());
+                sess.graph = prev;
+            }
+        }
+
+        MatrixCommand::Redo => {
+            if let Some(next) = sess.redo.pop() {
+                sess.undo.push(sess.graph.clone());
+                sess.graph = next;
+            }
+        }
+
+        MatrixCommand::WriteScratch { name } => {
+            let bash = sess.graph.emit_bash(reg);
+            let hint = name.as_deref().unwrap_or(&sess.title);
+            sess.scratch = Some(write_scratch_script(hint, &bash)?);
+        }
+
+        MatrixCommand::OpenSession { .. } | MatrixCommand::CloseSession => {}
+    }
+    Ok(())
+}
+
+fn default_in_port(node_type: &str, reg: &NodeRegistry) -> Option<String> {
+    let r = reg.get(node_type)?;
+    r.spec
+        .ports
+        .inputs
+        .first()
+        .map(|p| p.id.clone())
+        .or_else(|| r.spec.ui.controls.iter().find(|c| c.port).map(|c| format!("arg:{}", c.field)))
+}
+
+fn default_out_port(node_type: &str, reg: &NodeRegistry) -> Option<String> {
+    let r = reg.get(node_type)?;
+    r.spec.ports.outputs.first().map(|p| p.id.clone())
+}
+
+fn add_wire_checked(
+    graph: &mut GraphState,
+    from_node: u32,
+    from_port: &str,
+    to_node: u32,
+    to_port: &str,
+    reg: &NodeRegistry,
+    problems: &mut Vec<Diagnostic>,
+) {
+    if graph.would_cycle(from_node, to_node) {
+        problems.push(Diagnostic {
+            severity: "error".into(),
+            message: "Cycle refused".into(),
+            node_id: Some(to_node),
+            help: None,
+        });
+        return;
+    }
+    let (kind, role) = infer_wire_role(graph, from_node, from_port, to_node, to_port, reg);
+    let wid = graph.alloc_wire_id();
+    graph.wires.push(GraphWire {
+        id: wid,
+        from_node,
+        from_port: from_port.to_string(),
+        to_node,
+        to_port: to_port.to_string(),
+        kind,
+        role,
+    });
+}
+
+fn infer_wire_role(
+    graph: &GraphState,
+    _from_node: u32,
+    from_port: &str,
+    to_node: u32,
+    to_port: &str,
+    reg: &NodeRegistry,
+) -> (PortKind, WireRole) {
+    if from_port == "stderr" {
+        return (PortKind::Stderr, WireRole::Stderr);
+    }
+    if let Some(tn) = graph.node(to_node) {
+        if tn.node_type == "and-then" {
+            return (PortKind::Status, WireRole::TriggerOk);
+        }
+        if tn.node_type == "or-else" {
+            return (PortKind::Status, WireRole::TriggerFail);
+        }
+    }
+    if from_port == "status" || to_port == "trigger" {
+        return (PortKind::Status, WireRole::TriggerOk);
+    }
+    if to_port.starts_with("arg:") {
+        return (PortKind::Value, WireRole::Capture);
+    }
+    if let Some(tn) = graph.node(to_node) {
+        if let Some(r) = reg.get(&tn.node_type) {
+            if let Some(p) = r.spec.ports.inputs.iter().find(|p| p.id == to_port) {
+                if p.kind == PortKind::List {
+                    return (PortKind::List, WireRole::List);
+                }
+            }
+        }
+    }
+    (PortKind::Stream, WireRole::Pipe)
+}
+
+fn bridge_and_detach_node(graph: &mut GraphState, nid: u32) {
+    let in_stream = graph
+        .wires
+        .iter()
+        .find(|w| w.to_node == nid && w.role == WireRole::Pipe)
+        .cloned();
+    let out_streams: Vec<GraphWire> = graph
+        .wires
+        .iter()
+        .filter(|w| w.from_node == nid && w.role == WireRole::Pipe)
+        .cloned()
+        .collect();
+    graph.wires.retain(|w| w.from_node != nid && w.to_node != nid);
+    if let Some(iw) = in_stream {
+        for ow in out_streams {
+            if !graph.would_cycle(iw.from_node, ow.to_node) {
+                let wid = graph.alloc_wire_id();
+                graph.wires.push(GraphWire {
+                    id: wid,
+                    from_node: iw.from_node,
+                    from_port: iw.from_port.clone(),
+                    to_node: ow.to_node,
+                    to_port: ow.to_port,
+                    kind: PortKind::Stream,
+                    role: WireRole::Pipe,
+                });
+            }
+        }
+    }
+}
+
+pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnostic>) -> GraphView {
+    let bash = sess.graph.emit_bash(reg);
+    let scopes = evaluate_live_preview(
+        &sess.graph,
+        reg,
+        &sess.cwd,
+        sess.pinned_node_id,
+        sess.spool_path.as_deref(),
+    );
+
+    let mut mutating_nodes = Vec::new();
+    let mut touched_files = Vec::new();
+
+    let nodes: Vec<NodeView> = sess
+        .graph
+        .nodes
+        .iter()
+        .map(|n| {
+            let item = reg.get(&n.node_type);
+            let spec = item.map(|r| &r.spec);
+            let effect = spec.map(|s| s.effect).unwrap_or(NodeEffect::Unknown);
+            let name = spec.map(|s| s.name.clone()).unwrap_or_else(|| n.node_type.clone());
+            let summary = spec.map(|s| s.summary.clone()).unwrap_or_default();
+            let family = spec.map(|s| s.family.clone()).unwrap_or_else(|| "shell".into());
+            let is_frame = spec.map(|s| s.ui.frame).unwrap_or(false);
+
+            if matches!(effect, NodeEffect::Changes) {
+                mutating_nodes.push(name.clone());
+                if let Some(f) = n.fields.get("file").and_then(|v| v.as_str()) {
+                    if !f.is_empty() {
+                        touched_files.push(f.to_string());
+                    }
+                }
+            }
+
+            let mut ports_in = Vec::new();
+            if let Some(sp) = spec {
+                for p in &sp.ports.inputs {
+                    let conn = sess.graph.wires.iter().any(|w| w.to_node == n.id && w.to_port == p.id);
+                    ports_in.push(PortView {
+                        id: p.id.clone(),
+                        side: PortSide::In,
+                        kind: p.kind,
+                        label: port_display_label(&p.id),
+                        help: p.help.clone(),
+                        connected: conn,
+                        visible_default: true,
+                        field: None,
+                    });
+                }
+                for c in &sp.ui.controls {
+                    if c.port {
+                        let pid = format!("arg:{}", c.field);
+                        let conn = sess.graph.wires.iter().any(|w| w.to_node == n.id && w.to_port == pid);
+                        ports_in.push(PortView {
+                            id: pid,
+                            side: PortSide::In,
+                            kind: PortKind::Value,
+                            label: c.label.clone(),
+                            help: c.help.clone(),
+                            connected: conn,
+                            visible_default: true,
+                            field: Some(c.field.clone()),
+                        });
+                    }
+                }
+            }
+
+            let mut ports_out = Vec::new();
+            if let Some(sp) = spec {
+                for p in &sp.ports.outputs {
+                    let conn = sess.graph.wires.iter().any(|w| w.from_node == n.id && w.from_port == p.id);
+                    ports_out.push(PortView {
+                        id: p.id.clone(),
+                        side: PortSide::Out,
+                        kind: p.kind,
+                        label: port_display_label(&p.id),
+                        help: p.help.clone(),
+                        connected: conn,
+                        visible_default: true,
+                        field: None,
+                    });
+                }
+            }
+            if sess.graph.wires.iter().any(|w| w.from_node == n.id && w.from_port == "stderr") {
+                ports_out.push(PortView {
+                    id: "stderr".into(),
+                    side: PortSide::Out,
+                    kind: PortKind::Stderr,
+                    label: "stderr".into(),
+                    help: "standard error stream (2>)".into(),
+                    connected: true,
+                    visible_default: true,
+                    field: None,
+                });
+            }
+
+            let controls: Vec<ControlView> = spec
+                .map(|sp| {
+                    sp.ui
+                        .controls
+                        .iter()
+                        .map(|c| {
+                            let pid = format!("arg:{}", c.field);
+                            let wired = sess.graph.wires.iter().any(|w| w.to_node == n.id && w.to_port == pid);
+                            let val = n.fields.get(&c.field).cloned().unwrap_or(Value::Null);
+                            ControlView {
+                                field: c.field.clone(),
+                                label: c.label.clone(),
+                                widget: c.widget.clone(),
+                                value: val,
+                                min: c.min,
+                                max: c.max,
+                                has_port: c.port,
+                                wired,
+                                help: c.help.clone(),
+                            }
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+
+            let scope = scopes.get(&n.id);
+            let can_split = if n.node_type == "script" {
+                let code = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("");
+                script_can_split(code, reg)
+            } else if n.node_type == "command" {
+                let raw = n.fields.get("raw").and_then(|v| v.as_str()).unwrap_or("");
+                script_can_split(raw, reg)
+            } else {
+                false
+            };
+
+            let badge = compute_badge(n, spec, scope, &sess.cwd, can_split);
+            let hero_value = if spec.and_then(|s| s.ui.display.as_deref()) == Some("big_num") {
+                scope
+                    .and_then(|sc| sc.out_head.first())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .or_else(|| Some("—".to_string()))
+            } else {
+                None
+            };
+
+            let pin_label = if sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some() {
+                let ln = scope.map(|s| s.out_lines).unwrap_or(0);
+                Some(if sess.edited_stage {
+                    format!("edited stage · {ln} lines")
+                } else {
+                    format!("pinned · {ln} lines")
+                })
+            } else {
+                None
+            };
+
+            let (gw, gh) = if is_frame || n.node_type == "script" {
+                (18, 10)
+            } else {
+                (16, 9)
+            };
+
+            let node_bash = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+            NodeView {
+                id: n.id,
+                node_type: n.node_type.clone(),
+                name,
+                summary,
+                family,
+                effect,
+                gx: n.gx,
+                gy: n.gy,
+                gw,
+                gh,
+                bash: node_bash,
+                ports_in,
+                ports_out,
+                controls,
+                badge,
+                hero_value,
+                pin_label,
+                is_frame,
+                can_split,
+                is_user_node: item.map(|r| r.is_user).unwrap_or(false),
+                can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),
+                has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
+                is_factory_override: item.map(|r| r.is_factory_override).unwrap_or(false),
+                toml_source: item.map(|r| r.toml_source.clone()).unwrap_or_default(),
+            }
+        })
+        .collect();
+
+    let wires: Vec<WireView> = sess
+        .graph
+        .wires
+        .iter()
+        .map(|w| {
+            let split_fanout = w.role == WireRole::Pipe && sess.graph.out_stream_degree(w.from_node, &w.from_port) >= 2;
+            let badge = scopes
+                .get(&w.from_node)
+                .filter(|sc| sc.out_lines > 0 && w.role == WireRole::Pipe)
+                .map(|sc| format!("{}", sc.out_lines));
+            WireView {
+                id: w.id,
+                from_node: w.from_node,
+                from_port: w.from_port.clone(),
+                to_node: w.to_node,
+                to_port: w.to_port.clone(),
+                kind: w.kind,
+                role: w.role,
+                split_fanout,
+                badge,
+            }
+        })
+        .collect();
+
+    let guard_rail = if !mutating_nodes.is_empty() {
+        Some(GuardRailSummary {
+            mutating_nodes,
+            files: touched_files,
+        })
+    } else {
+        None
+    };
+
+    GraphView {
+        rev: sess.rev,
+        session_id: sess.session_id.clone(),
+        mode: sess.mode,
+        title: sess.title.clone(),
+        cwd: sess.cwd.clone(),
+        bash,
+        palette: reg.to_palette_views(),
+        nodes,
+        wires,
+        snap_rules: SnapRules {
+            forbidden_pairs: sess.graph.forbidden_pairs(),
+        },
+        scopes,
+        problems,
+        guard_rail,
+        scratch: sess.scratch.clone(),
+        can_undo: !sess.undo.is_empty(),
+        can_redo: !sess.redo.is_empty(),
+    }
+}
+
+fn compute_badge(
+    n: &GraphNode,
+    spec: Option<&crate::nodes::NodeFileSpec>,
+    scope: Option<&NodeScope>,
+    cwd: &str,
+    can_split: bool,
+) -> Option<String> {
+    if n.node_type == "script" {
+        let is_pure = n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
+        return Some(match (can_split, is_pure) {
+            (true, true) => "splittable · pure".into(),
+            (true, false) => "splittable · raw bash".into(),
+            (false, true) => "raw bash · pure".into(),
+            (false, false) => "raw bash".into(),
+        });
+    }
+    let tpl = spec?.ui.badge.as_deref()?;
+    if tpl == "{glob_count}" {
+        let pat = n
+            .fields
+            .get("paths")
+            .or_else(|| n.fields.get("pattern"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        return count_glob_matches(pat, cwd).map(|c| {
+            if c == 1 {
+                "1 file".into()
+            } else {
+                format!("{c} files")
+            }
+        });
+    }
+    if tpl.contains("{lines}") {
+        let sc = scope?;
+        let mut s = tpl.replace("{lines}", &sc.out_lines.to_string());
+        s = s.replace("{in_lines}", &sc.in_lines.to_string());
+        return Some(s);
+    }
+    Some(tpl.to_string())
+}

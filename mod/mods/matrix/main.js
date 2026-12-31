@@ -1,0 +1,1805 @@
+// Root Matrix view — Option 2: UI-agnostic semantic Rust engine (`matrix-core`)
+// + 4-view zero-leak local 60 FPS GPUI painter.
+//   - Strict FIFO command queue (zero concurrent session-write races!)
+//   - Exact Bitwig Grid scroll/zoom/pan model + OS grab/grabbing hand cursor
+//   - Interactive viewport minimap, resizable inspector splitter, wire-only marquee,
+//     and centered modal confirmation dialog for deleting custom nodes.
+import { View, div, svg } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import {
+  shared, setShared, exec, nextCommand, home, checking,
+} from "herdr";
+import {
+  BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED,
+  ICON_MATRIX, GRID_UNIT, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
+  MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, KB_TOOK_KEY,
+  KEY_CONTEXT, KEYS_BOUND_KEY, BINDINGS,
+  uiZoom, matrixBin, alpha, clamp, gridSpecForZoom, snapGridUnits,
+  screenToWorld, nodeScreenRect, findPortHighlightTarget,
+  hitTestWire, marqueeHitTest, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
+} from "./theme.js";
+import { PaletteView } from "./palette.js";
+import { CanvasView } from "./canvas.js";
+import { OverlayView } from "./overlay.js";
+import { InspectorView } from "./inspector.js";
+
+const MAX_CMD_QUEUE = 16;
+
+export default class MatrixView extends View {
+  init(_p, cx) {
+    this.alive = true;
+    this.handle = cx.focus_handle();
+
+    if (!globalThis[KEYS_BOUND_KEY]) {
+      try {
+        cx.bind_keys(BINDINGS);
+        globalThis[KEYS_BOUND_KEY] = true;
+      } catch (_) {}
+    }
+
+    // Fixed scalar state — zero growing maps/arrays, zero polling loops
+    this.graph = null;
+    this.sessionId = "scratch";
+    this.openReq = null;
+    this.lastOpenAt = 0;
+    this.camera = { panX: 48, panY: 42, zoom: 1.0 };
+    this.canvasSize = { w: 960, h: 520 };
+    this.stageWinOrigin = { x: 0, y: 0 };
+    this.inspectorWidth = 340;
+    this.splitterHover = false;
+    this.sel = { nodeIds: [], wireIds: [] };
+    this.drag = null;
+    this.panReady = false;
+    this.showGrid = true;
+    this.tomlScrollLine = 0;
+    this.deleteModal = null;
+    this.textEdit = null;
+    this.saveNodeNameDraft = "my-node";
+    this.paletteOpen = true;
+    this.paletteQuery = "";
+    this.paletteScrollX = 0;
+    this.inspectorOpen = true;
+    this.inspectorTab = "inspector";
+    this.bashBarOpen = false;
+    this.activeCat = "all";
+    this.lastClickNodeId = null;
+    this.lastClickAt = 0;
+    this.cmdQueue = [];
+    this.cmdRunning = false;
+    this.statusMsg = null;
+    this.guardConfirm = false;
+
+    // 4 retained nested child views (always wrapped in sized div()s!)
+    this.palette = cx.new(PaletteView, { host: this });
+    this.canvas = cx.new(CanvasView, { host: this });
+    this.overlay = cx.new(OverlayView, { host: this });
+    this.inspector = cx.new(InspectorView, { host: this });
+
+    if (!checking()) {
+      this.startCommandLoop(cx);
+      this.syncFromOpenShared(cx);
+    }
+  }
+
+  close() {
+    this.alive = false;
+    try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+    try { this.handle?.release?.(); } catch (_) {}
+    this.handle = null;
+    this.graph = null;
+    this.drag = null;
+    this.deleteModal = null;
+    this.textEdit = null;
+    this.openReq = null;
+    this.cmdQueue = [];
+    this.palette = null;
+    this.canvas = null;
+    this.overlay = null;
+    this.inspector = null;
+  }
+
+  startCommandLoop(cx) {
+    cx.spawn(async c => {
+      while (this.alive) {
+        let cmd;
+        try {
+          cmd = await nextCommand();
+        } catch (_) {
+          break;
+        }
+        if (!this.alive || !cmd) break;
+        if (cmd === "focus") {
+          this.syncFromOpenShared(c);
+          this.focusSelf(c);
+        } else if (typeof cmd === "string" && cmd.startsWith("ipc:")) {
+          await this.handleIpc(cmd.slice(4), c);
+        }
+      }
+    });
+  }
+
+  focusSelf(cx) {
+    try { this.handle?.focus?.(); } catch (_) {}
+    try { setShared(KB_TOOK_KEY, Date.now()); } catch (_) {}
+    this.publishHintBar();
+    cx?.notify?.();
+  }
+
+  publishHintBar() {
+    const mode = this.openReq?.mode || "scratch";
+    const bar = {
+      badge: "MATRIX",
+      keys: [
+        ["escape", mode === "block" ? "done -> prompt" : "save & close"],
+        ["ctrl-enter", mode === "block" ? "run" : "write .sh"],
+        ["/", "search"],
+        ["ctrl+wheel", "zoom"],
+        ["alt+drag", "pan"],
+        ["delete", "delete"],
+        ["ctrl-z", "undo"],
+      ],
+    };
+    try { setShared(MATRIX_BAR_KEY, bar); } catch (_) {}
+  }
+
+  notifyAll(cx) {
+    if (!this.alive) return;
+    try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    try { if (this.overlay) cx.notify(this.overlay); } catch (_) {}
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    try { cx.notify(); } catch (_) {}
+  }
+
+  notifyOverlayOnly(cx) {
+    if (!this.alive || !this.overlay) return;
+    try { cx.notify(this.overlay); } catch (_) {}
+  }
+
+  // ---- Strict FIFO Sequential Rust Command Queue (Zero Race Conditions!) ----
+
+  syncFromOpenShared(cx) {
+    const req = shared(MATRIX_OPEN_KEY);
+    if (!req || typeof req !== "object") return;
+    const reqAt = Number(req.at || 0);
+    if (reqAt === this.lastOpenAt && this.graph) return;
+    this.lastOpenAt = reqAt;
+    this.openReq = req;
+    const sid = req.mode === "block"
+      ? `blk-${req.terminal || "t"}-${req.blockId || "0"}`
+      : `scratch-${req.tab || "main"}`;
+    this.sessionId = sid;
+    this.sel = { nodeIds: [], wireIds: [] };
+    this.drag = null;
+    this.deleteModal = null;
+    this.textEdit = null;
+    this.guardConfirm = false;
+    this.statusMsg = null;
+    this.cmdQueue = [];
+
+    const openCmd = {
+      op: "open_session",
+      session_id: sid,
+      mode: req.mode === "block" ? "block" : req.mode === "file" ? "file" : "scratch",
+      cwd: req.cwd || home() || ".",
+      cmd: req.cmd || null,
+      file: req.file || null,
+      spool_path: req.spoolPath || null,
+      edited_stage: Boolean(req.editedStage),
+      start_collapsed: Boolean(req.startCollapsed),
+    };
+    this.dispatchCmd(openCmd, cx, () => {
+      this.fitView();
+    });
+  }
+
+  dispatchCmd(cmdObj, cx, onDone) {
+    if (!this.alive) return;
+    if (this.cmdQueue.length >= MAX_CMD_QUEUE) {
+      this.cmdQueue.shift();
+    }
+    this.cmdQueue.push({ cmdObj, onDone });
+    if (this.cmdRunning) return;
+    this.drainCmdQueue(cx);
+  }
+
+  drainCmdQueue(cx) {
+    if (!this.alive || this.cmdRunning || this.cmdQueue.length === 0) return;
+    this.cmdRunning = true;
+    cx.spawn(async c => {
+      try {
+        while (this.alive && this.cmdQueue.length > 0) {
+          const item = this.cmdQueue.shift();
+          const sid = this.sessionId || "scratch";
+          try {
+            const res = await exec(matrixBin(), ["cmd", "--session", sid, "--json", JSON.stringify(item.cmdObj)]);
+            if (!this.alive) break;
+            const parsed = safeJson(res?.stdout);
+            if (!parsed || parsed.error) {
+              this.statusMsg = { err: true, text: parsed?.message || res?.stderr || "matrix-core failed" };
+            } else {
+              this.applyGraphView(parsed);
+              if (item.onDone) item.onDone(parsed);
+            }
+          } catch (err) {
+            if (!this.alive) break;
+            this.statusMsg = { err: true, text: String(err?.message || err) };
+          }
+          this.notifyAll(c);
+        }
+      } finally {
+        this.cmdRunning = false;
+      }
+    });
+  }
+
+  async dispatchCmdAwait(cmdObj, cx) {
+    // Wait briefly if queue is draining so IPC commands never race user clicks
+    let waits = 0;
+    while (this.cmdRunning && waits < 60) {
+      await new Promise(r => setTimeout(r, 15));
+      waits++;
+    }
+    if (!this.alive) return null;
+    this.cmdRunning = true;
+    try {
+      const sid = this.sessionId || "scratch";
+      const res = await exec(matrixBin(), ["cmd", "--session", sid, "--json", JSON.stringify(cmdObj)]);
+      if (!this.alive) return null;
+      const parsed = safeJson(res?.stdout);
+      if (parsed && !parsed.error) {
+        this.applyGraphView(parsed);
+        this.notifyAll(cx);
+        return parsed;
+      }
+      this.statusMsg = { err: true, text: parsed?.message || res?.stderr || "command failed" };
+      this.notifyAll(cx);
+      return null;
+    } finally {
+      this.cmdRunning = false;
+      if (this.alive && this.cmdQueue.length > 0) {
+        this.drainCmdQueue(cx);
+      }
+    }
+  }
+
+  applyGraphView(view) {
+    this.graph = view;
+    this.guardConfirm = false;
+    const liveNodes = new Set((view.nodes || []).map(n => n.id));
+    const liveWires = new Set((view.wires || []).map(w => w.id));
+    this.sel.nodeIds = this.sel.nodeIds.filter(id => liveNodes.has(id));
+    this.sel.wireIds = this.sel.wireIds.filter(id => liveWires.has(id));
+
+    if (view.problems && view.problems.length > 0) {
+      this.statusMsg = { err: true, text: view.problems[0].message };
+    } else if (this.statusMsg?.err) {
+      this.statusMsg = null;
+    }
+
+    if (view.scratch?.path) {
+      try {
+        setShared(MATRIX_SCRATCH_KEY, {
+          path: view.scratch.path,
+          name: view.scratch.name,
+          rev: view.rev,
+          bash: view.bash || "",
+          at: Date.now(),
+        });
+      } catch (_) {}
+    }
+  }
+
+  // ---- Automated Visual-Test IPC (100% isolated, zero wtype) ----------------
+
+  async handleIpc(raw, cx) {
+    const msg = safeJson(decodeB64UrlUtf8(raw)) || safeJson(raw);
+    if (!msg) return;
+    if (msg.action === "sync") {
+      this.syncFromOpenShared(cx);
+      return;
+    }
+    if (msg.action === "cmd" && msg.payload) {
+      await this.dispatchCmdAwait(msg.payload, cx);
+      if (msg.fit) {
+        this.fitView();
+        this.notifyAll(cx);
+      }
+      return;
+    }
+    if (msg.action === "select") {
+      this.sel = {
+        nodeIds: Array.isArray(msg.node_ids) ? msg.node_ids : [],
+        wireIds: Array.isArray(msg.wire_ids) ? msg.wire_ids : [],
+      };
+      this.notifyAll(cx);
+      return;
+    }
+    if (msg.action === "ui") {
+      if (typeof msg.palette === "boolean") this.paletteOpen = msg.palette;
+      if (typeof msg.inspector === "boolean") this.inspectorOpen = msg.inspector;
+      if (typeof msg.tab === "string") this.inspectorTab = msg.tab;
+      if (typeof msg.cat === "string") this.activeCat = msg.cat;
+      if (typeof msg.query === "string") {
+        this.paletteQuery = msg.query;
+        this.paletteScrollX = 0;
+      }
+      if (typeof msg.zoom === "number") this.camera.zoom = clamp(msg.zoom, MIN_ZOOM, MAX_ZOOM);
+      if (typeof msg.inspectorWidth === "number") this.inspectorWidth = clamp(msg.inspectorWidth, MIN_INSP_W, MAX_INSP_W);
+      if (typeof msg.bashBar === "boolean") this.bashBarOpen = msg.bashBar;
+      if (typeof msg.showGrid === "boolean") this.showGrid = msg.showGrid;
+      if (msg.editToml && typeof msg.editToml === "string") {
+        const node = (this.graph?.nodes || []).find(n => n.node_type === msg.editToml);
+        if (node) {
+          this.inspectorTab = "config";
+          this.beginTextEdit({
+            kind: "toml",
+            nodeType: node.node_type,
+            value: node.toml_source || "",
+            multiLine: true,
+          }, cx);
+        }
+      } else if (msg.editToml === false && this.textEdit?.kind === "toml") {
+        this.textEdit = null;
+      }
+      if (msg.deleteModal) this.deleteModal = msg.deleteModal;
+      else if (msg.deleteModal === null) this.deleteModal = null;
+      if (msg.fit) this.fitView();
+      this.notifyAll(cx);
+      return;
+    }
+    if (msg.action === "done") {
+      this.finishAndClose(Boolean(msg.run), cx);
+    }
+  }
+
+  // ---- Done / Run handoff back to CATALYST ----------------------------------
+
+  finishAndClose(runNow, cx) {
+    const req = this.openReq || shared(MATRIX_OPEN_KEY);
+    const bash = (this.graph?.bash || "").trim();
+
+    if (runNow && this.graph?.guard_rail?.mutating_nodes?.length && !this.guardConfirm) {
+      this.guardConfirm = true;
+      this.statusMsg = {
+        err: false,
+        text: `Modifies files (${this.graph.guard_rail.mutating_nodes.join(", ")}). Press ^Enter again to run.`,
+      };
+      this.notifyAll(cx);
+      return;
+    }
+
+    if (req?.mode === "block") {
+      try {
+        setShared(MATRIX_DONE_KEY, {
+          tab: req.tab || "",
+          terminal: req.terminal || "",
+          bash,
+          runNow: Boolean(runNow),
+          spoolPath: req.spoolPath || "",
+          at: Date.now(),
+        });
+      } catch (_) {}
+      try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
+      try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+      return;
+    }
+
+    cx.spawn(async c => {
+      if (bash) {
+        await this.dispatchCmdAwait({ op: "write_scratch", name: null }, c);
+      }
+      try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
+      try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+    });
+  }
+
+  // ---- Modal Confirmation Dialog for Custom Node Deletion -------------------
+
+  openDeleteModal(nodeType, name, cx) {
+    this.deleteModal = { nodeType, name: name || nodeType };
+    this.focusSelf(cx);
+    this.notifyOverlayOnly(cx);
+  }
+
+  closeDeleteModal(cx) {
+    if (!this.deleteModal) return;
+    this.deleteModal = null;
+    this.notifyOverlayOnly(cx);
+  }
+
+  confirmDeleteModal(cx) {
+    const m = this.deleteModal;
+    this.deleteModal = null;
+    this.notifyOverlayOnly(cx);
+    if (!m) return;
+    this.dispatchCmd({ op: "delete_user_node", node_type: m.nodeType }, cx);
+  }
+
+  // ---- Palette & Inspector helpers ------------------------------------------
+
+  setActiveCategory(catId, cx) {
+    this.activeCat = catId;
+    this.paletteQuery = "";
+    this.paletteScrollX = 0;
+    if (this.textEdit?.kind === "palette_search") this.textEdit = null;
+    try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+  }
+
+  setPaletteQuery(q, cx) {
+    this.paletteQuery = String(q || "");
+    this.paletteScrollX = 0;
+    if (!q && this.textEdit?.kind === "palette_search") this.textEdit = null;
+    try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+  }
+
+  setInspectorTab(tab, cx) {
+    this.inspectorTab = tab;
+    this.textEdit = null;
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+  }
+
+  selectSingleNode(nodeId, additive, cx) {
+    this.commitActiveTextEdit(cx);
+    const now = Date.now();
+    if (!additive && this.lastClickNodeId === nodeId && now - this.lastClickAt < 380) {
+      const node = (this.graph?.nodes || []).find(n => n.id === nodeId);
+      if (node?.can_split) {
+        this.lastClickNodeId = null;
+        this.dispatchCmd({ op: "split_script", node_id: nodeId }, cx);
+        return;
+      }
+    }
+    this.lastClickNodeId = nodeId;
+    this.lastClickAt = now;
+
+    if (additive) {
+      const has = this.sel.nodeIds.includes(nodeId);
+      this.sel.nodeIds = has
+        ? this.sel.nodeIds.filter(id => id !== nodeId)
+        : [...this.sel.nodeIds, nodeId];
+    } else {
+      this.sel = { nodeIds: [nodeId], wireIds: [] };
+    }
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+  }
+
+  setNodeField(nodeId, field, value, cx) {
+    this.dispatchCmd({ op: "set_field", node_id: nodeId, field, value }, cx);
+  }
+
+  deleteSelection(cx) {
+    if (this.sel.nodeIds.length === 0 && this.sel.wireIds.length === 0) return;
+    const node_ids = [...this.sel.nodeIds];
+    const wire_ids = [...this.sel.wireIds];
+    this.sel = { nodeIds: [], wireIds: [] };
+    this.dispatchCmd({ op: "delete_selection", node_ids, wire_ids }, cx);
+  }
+
+  fitView() {
+    const nodes = this.graph?.nodes || [];
+    if (nodes.length === 0) {
+      this.camera = { panX: 48, panY: 42, zoom: 1.0 };
+      return;
+    }
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const x = n.gx * GRID_UNIT;
+      const y = n.gy * GRID_UNIT;
+      const w = Math.max(14, n.gw || 16) * GRID_UNIT;
+      const h = Math.max(8, n.gh || 9) * GRID_UNIT;
+      if (x < minX) minX = x;
+      if (y < minY) minY = y;
+      if (x + w > maxX) maxX = x + w;
+      if (y + h > maxY) maxY = y + h;
+    }
+    const pad = 42;
+    const bw = Math.max(260, maxX - minX);
+    const bh = Math.max(160, maxY - minY);
+    const vw = Math.max(320, this.canvasSize.w || 960);
+    const vh = Math.max(200, this.canvasSize.h || 520);
+    const fitZ = Math.min((vw - pad * 2) / bw, (vh - pad * 2) / bh, 1.0);
+    const z = clamp(fitZ, MIN_ZOOM, 1.0);
+    this.camera = {
+      zoom: z,
+      panX: (vw - bw * z) / 2 - minX * z,
+      panY: (vh - bh * z) / 2 - minY * z,
+    };
+  }
+
+  // ---- Bitwig Grid Exact Scroll / Zoom / Pan Model --------------------------
+
+  zoomAt(nextZoom, anchorX, anchorY, cx) {
+    const oldZ = this.camera.zoom || 1;
+    const newZ = clamp(nextZoom, MIN_ZOOM, MAX_ZOOM);
+    if (Math.abs(newZ - oldZ) < 0.0005) return;
+    this.camera.panX = anchorX - ((anchorX - this.camera.panX) / oldZ) * newZ;
+    this.camera.panY = anchorY - ((anchorY - this.camera.panY) / oldZ) * newZ;
+    this.camera.zoom = newZ;
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    cx.notify();
+  }
+
+  onCanvasWheel(ev, cx) {
+    cx.stop_propagation();
+    const dx = Number(ev?.delta?.x ?? 0);
+    const dy = Number(ev?.delta?.y ?? 0);
+    if (dx === 0 && dy === 0) return;
+    const mod = ev?.modifiers || {};
+
+    // Ctrl (or Cmd) + Wheel -> cursor-anchored smooth zoom (15%–300%)
+    if (mod.control || mod.platform) {
+      const factor = dy > 0 ? 1.12 : 0.89;
+      const sp = this.stagePtFromEvent(ev, { x: this.canvasSize.w / 2, y: this.canvasSize.h / 2 });
+      this.zoomAt(this.camera.zoom * factor, sp.x, sp.y, cx);
+      return;
+    }
+
+    const scale = Math.abs(dy) < 6 && Math.abs(dx) < 6 ? 42 : 1.0;
+
+    // Alt + Wheel -> horizontal scroll
+    if (mod.alt) {
+      const stepX = (Math.abs(dx) > Math.abs(dy) ? dx : dy) * scale;
+      this.camera.panX += stepX;
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      return;
+    }
+
+    // Unmodified wheel -> vertical scroll (plus horizontal for 2D trackpad swipes)
+    this.camera.panX += dx * scale;
+    this.camera.panY += dy * scale;
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+  }
+
+  onModifiersChanged(ev, cx) {
+    const mod = ev?.modifiers || {};
+    const wantPan = Boolean(mod.alt || mod.shift);
+    if (wantPan !== this.panReady) {
+      this.panReady = wantPan;
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
+  }
+
+  // ---- Local 60 FPS Drag Gestures (OverlayView owns window listeners!) ------
+
+  winPt(ev) {
+    const z = uiZoom();
+    return {
+      x: Number(ev?.position?.x ?? 0) / z,
+      y: Number(ev?.position?.y ?? 0) / z,
+    };
+  }
+
+  stagePtFromEvent(ev, fallback) {
+    const z = uiZoom();
+    if (ev?.local_position && Number.isFinite(ev.local_position.x) && Number.isFinite(ev.local_position.y)) {
+      if (ev?.bounds && Number.isFinite(ev.bounds.x) && Number.isFinite(ev.bounds.y)) {
+        this.stageWinOrigin = { x: ev.bounds.x / z, y: ev.bounds.y / z };
+      }
+      return {
+        x: ev.local_position.x / z,
+        y: ev.local_position.y / z,
+      };
+    }
+    if (ev?.position && Number.isFinite(ev.position.x) && Number.isFinite(ev.position.y)) {
+      return {
+        x: ev.position.x / z - this.stageWinOrigin.x,
+        y: ev.position.y / z - this.stageWinOrigin.y,
+      };
+    }
+    return fallback || { x: 0, y: 0 };
+  }
+
+  startInspectorResize(ev, cx) {
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "resize_inspector",
+      startWinX: wp.x,
+      origWidth: this.inspectorWidth,
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
+  startMinimapDrag(ev, mmW, mmH, cx) {
+    const z = uiZoom();
+    const lp = ev?.local_position;
+    const mx = lp ? lp.x / z : mmW / 2;
+    const my = lp ? lp.y / z : mmH / 2;
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "minimap",
+      mmW,
+      mmH,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      startMx: mx,
+      startMy: my,
+    };
+    this.panToMinimapPoint(mx, my, mmW, mmH);
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  panToMinimapPoint(mx, my, mmW, mmH) {
+    const mm = minimapGeometry(this.graph, this.camera, this.canvasSize, mmW, mmH);
+    const pt = mm.fromMm(mx, my);
+    this.camera.panX = (this.canvasSize.w || 960) / 2 - pt.wx * this.camera.zoom;
+    this.camera.panY = (this.canvasSize.h || 520) / 2 - pt.wy * this.camera.zoom;
+  }
+
+  startPaletteDrag(paletteNode, ev, cx) {
+    this.commitActiveTextEdit(cx);
+    this.focusSelf(cx);
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "palette",
+      paletteNode,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      sx: -100,
+      sy: -100,
+      snapGx: null,
+      snapGy: null,
+      moved: false,
+      highlight: null,
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
+  startNodeDrag(node, ev, cx) {
+    this.commitActiveTextEdit(cx);
+    this.focusSelf(cx);
+    this.selectSingleNode(node.id, Boolean(ev?.modifiers?.shift), cx);
+    const wp = this.winPt(ev);
+    const r = nodeScreenRect(node, this.camera);
+    this.drag = {
+      kind: "node",
+      node,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      startX: r.x + r.w / 2,
+      startY: r.y + r.h / 2,
+      sx: r.x + r.w / 2,
+      sy: r.y + r.h / 2,
+      snapGx: node.gx,
+      snapGy: node.gy,
+      moved: false,
+      highlight: null,
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
+  onPortMouseDown(node, port, side, ev, cx) {
+    this.commitActiveTextEdit(cx);
+    this.focusSelf(cx);
+
+    if (side === "in" && Boolean(ev?.modifiers?.control)) {
+      const existing = (this.graph?.wires || []).find(
+        w => w.to_node === node.id && w.to_port === port.id
+      );
+      if (existing) {
+        const srcNode = (this.graph?.nodes || []).find(n => n.id === existing.from_node);
+        if (srcNode) {
+          const orig = portScreenPos(srcNode, existing.from_port, "out", this.camera);
+          const cur = portScreenPos(node, port.id, "in", this.camera);
+          const wp = this.winPt(ev);
+          this.drag = {
+            kind: "unplug",
+            wireId: existing.id,
+            fromNodeId: existing.from_node,
+            fromPortId: existing.from_port,
+            fromSide: "out",
+            wireKind: existing.kind,
+            originX: orig.x,
+            originY: orig.y,
+            startWinX: wp.x,
+            startWinY: wp.y,
+            startX: cur.x,
+            startY: cur.y,
+            sx: cur.x,
+            sy: cur.y,
+            moved: true,
+            highlight: null,
+          };
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+          this.notifyOverlayOnly(cx);
+          return;
+        }
+      }
+    }
+
+    const orig = portScreenPos(node, port.id, side, this.camera);
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "wire",
+      fromNodeId: node.id,
+      fromPortId: port.id,
+      fromSide: side,
+      wireKind: port.kind,
+      originX: orig.x,
+      originY: orig.y,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      startX: orig.x,
+      startY: orig.y,
+      sx: orig.x,
+      sy: orig.y,
+      moved: true,
+      highlight: null,
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
+  onStageMouseDown(ev, cx) {
+    this.commitActiveTextEdit(cx);
+    this.focusSelf(cx);
+    const sp = this.stagePtFromEvent(ev);
+    const wp = this.winPt(ev);
+    const mod = ev?.modifiers || {};
+
+    // Bitwig hand-pan: Alt or Shift + LMB drag on empty canvas pans freely in 2D!
+    if (mod.alt || mod.shift) {
+      this.drag = {
+        kind: "pan",
+        startWinX: wp.x,
+        startWinY: wp.y,
+        origPanX: this.camera.panX,
+        origPanY: this.camera.panY,
+      };
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
+    // Hit-test wires first (click wire -> select wire ONLY!)
+    const hitWire = hitTestWire(this.graph, this.camera, sp.x, sp.y);
+    if (hitWire) {
+      this.sel = { nodeIds: [], wireIds: [hitWire.id] };
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+      return;
+    }
+
+    // Empty canvas click: clear selection and start marquee (supports wire-only OR node marquee!)
+    this.sel = { nodeIds: [], wireIds: [] };
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+
+    this.drag = {
+      kind: "marquee",
+      startWinX: wp.x,
+      startWinY: wp.y,
+      startX: sp.x,
+      startY: sp.y,
+      sx: sp.x,
+      sy: sp.y,
+      moved: false,
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
+  onStageWindowMove(ev, cx) {
+    const d = this.drag;
+    if (!d) return;
+    if (ev?.pressed_button !== "left" && ev?.pressed_button !== "middle") {
+      this.cancelDrag(cx);
+      return;
+    }
+
+    const wp = this.winPt(ev);
+    const wdx = wp.x - d.startWinX;
+    const wdy = wp.y - d.startWinY;
+
+    if (d.kind === "resize_inspector") {
+      const nextW = clamp(Math.round(d.origWidth - wdx), MIN_INSP_W, MAX_INSP_W);
+      if (nextW !== this.inspectorWidth) {
+        this.inspectorWidth = nextW;
+        cx.notify();
+        try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+      }
+      return;
+    }
+
+    if (d.kind === "minimap") {
+      this.panToMinimapPoint(d.startMx + wdx, d.startMy + wdy, d.mmW, d.mmH);
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      return;
+    }
+
+    if (d.kind === "pan") {
+      this.camera.panX = d.origPanX + wdx;
+      this.camera.panY = d.origPanY + wdy;
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      return;
+    }
+
+    if (d.kind === "marquee") {
+      d.sx = d.startX + wdx;
+      d.sy = d.startY + wdy;
+      if (Math.hypot(wdx, wdy) >= 4) d.moved = true;
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
+    if (d.kind === "palette") {
+      const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
+      if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
+      d.sx = sp.x;
+      d.sy = sp.y;
+      if (d.moved && sp.y >= 0 && sp.x >= 0) {
+        const cardW = 16 * GRID_UNIT;
+        const cardH = 9 * GRID_UNIT;
+        const wpt = screenToWorld(sp.x, sp.y, this.camera);
+        d.snapGx = snapGridUnits((wpt.x - cardW / 2) / GRID_UNIT, this.camera.zoom);
+        d.snapGy = snapGridUnits((wpt.y - cardH / 2) / GRID_UNIT, this.camera.zoom);
+        d.highlight = findPortHighlightTarget(this.graph, this.camera, sp.x, sp.y, {
+          wantSide: "either",
+          sourceKindsIn: d.paletteNode.ports_in || [],
+          sourceKindsOut: d.paletteNode.ports_out || [],
+        });
+      } else {
+        d.snapGx = null;
+        d.snapGy = null;
+        d.highlight = null;
+      }
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
+    if (d.kind === "node") {
+      if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
+      d.sx = d.startX + wdx;
+      d.sy = d.startY + wdy;
+      if (d.moved) {
+        const deltaUnitsX = wdx / (this.camera.zoom * GRID_UNIT);
+        const deltaUnitsY = wdy / (this.camera.zoom * GRID_UNIT);
+        d.snapGx = snapGridUnits(d.node.gx + deltaUnitsX, this.camera.zoom);
+        d.snapGy = snapGridUnits(d.node.gy + deltaUnitsY, this.camera.zoom);
+        const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
+        d.highlight = findPortHighlightTarget(this.graph, this.camera, sp.x, sp.y, {
+          wantSide: "either",
+          sourceKindsIn: (d.node.ports_in || []).map(p => p.kind),
+          sourceKindsOut: (d.node.ports_out || []).map(p => p.kind),
+          excludeNodeId: d.node.id,
+        });
+      }
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
+    if (d.kind === "wire" || d.kind === "unplug") {
+      d.sx = d.startX + wdx;
+      d.sy = d.startY + wdy;
+      d.highlight = findPortHighlightTarget(this.graph, this.camera, d.sx, d.sy, {
+        wantSide: d.fromSide === "out" ? "in" : "out",
+        wireKind: d.wireKind,
+        excludeNodeId: d.fromNodeId,
+        fromNodeForCycle: d.fromSide === "out" ? d.fromNodeId : null,
+        toNodeForCycle: d.fromSide === "in" ? d.fromNodeId : null,
+      });
+      this.notifyOverlayOnly(cx);
+    }
+  }
+
+  onStageWindowUp(_ev, cx) {
+    const d = this.drag;
+    if (!d) return;
+    this.drag = null;
+    this.notifyOverlayOnly(cx);
+
+    if (d.kind === "pan" || d.kind === "minimap" || d.kind === "resize_inspector") {
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      return;
+    }
+
+    if (d.kind === "palette") {
+      if (d.moved && d.highlight) {
+        this.dispatchCmd({
+          op: "drop_node_on_port",
+          node_type: d.paletteNode.node_type,
+          target_node: d.highlight.node.id,
+          target_port: d.highlight.port.id,
+          target_side: d.highlight.side,
+          gx: d.snapGx ?? null,
+          gy: d.snapGy ?? null,
+        }, cx);
+      } else {
+        let gx = 2;
+        let gy = 2;
+        if (d.moved && d.snapGx != null && d.snapGy != null) {
+          gx = d.snapGx;
+          gy = d.snapGy;
+        } else {
+          // Click on palette card -> place neatly inside current viewport!
+          const nodes = this.graph?.nodes || [];
+          if (nodes.length === 0) {
+            const c = screenToWorld((this.canvasSize.w || 960) / 2, (this.canvasSize.h || 520) / 2, this.camera);
+            gx = snapGridUnits((c.x - 8 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+            gy = snapGridUnits((c.y - 4.5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+          } else {
+            let maxRight = -Infinity;
+            let refY = nodes[0].gy;
+            for (let i = 0; i < nodes.length; i++) {
+              const r = nodes[i].gx + (nodes[i].gw || 16) + 4;
+              if (r > maxRight) {
+                maxRight = r;
+                refY = nodes[i].gy;
+              }
+            }
+            gx = maxRight;
+            gy = refY;
+          }
+        }
+        this.dispatchCmd({
+          op: "drop_node_on_canvas",
+          node_type: d.paletteNode.node_type,
+          gx,
+          gy,
+        }, cx);
+      }
+      return;
+    }
+
+    if (d.kind === "node") {
+      if (!d.moved) return;
+      if (d.highlight) {
+        this.dispatchCmd({
+          op: "move_node_onto_port",
+          node_id: d.node.id,
+          target_node: d.highlight.node.id,
+          target_port: d.highlight.port.id,
+          target_side: d.highlight.side,
+          gx: d.snapGx ?? null,
+          gy: d.snapGy ?? null,
+        }, cx);
+      } else if (d.snapGx != null && d.snapGy != null && (d.snapGx !== d.node.gx || d.snapGy !== d.node.gy)) {
+        this.dispatchCmd({ op: "move_node", node_id: d.node.id, gx: d.snapGx, gy: d.snapGy }, cx);
+      }
+      return;
+    }
+
+    if (d.kind === "wire") {
+      if (d.highlight) {
+        const from_node = d.fromSide === "out" ? d.fromNodeId : d.highlight.node.id;
+        const from_port = d.fromSide === "out" ? d.fromPortId : d.highlight.port.id;
+        const to_node = d.fromSide === "out" ? d.highlight.node.id : d.fromNodeId;
+        const to_port = d.fromSide === "out" ? d.highlight.port.id : d.fromPortId;
+        this.dispatchCmd({ op: "connect", from_node, from_port, to_node, to_port }, cx);
+      }
+      return;
+    }
+
+    if (d.kind === "unplug") {
+      if (d.highlight) {
+        this.dispatchCmd({
+          op: "move_wire",
+          wire_id: d.wireId,
+          to_node: d.highlight.node.id,
+          to_port: d.highlight.port.id,
+        }, cx);
+      } else {
+        this.dispatchCmd({ op: "disconnect_wire", wire_id: d.wireId }, cx);
+      }
+      return;
+    }
+
+    if (d.kind === "marquee") {
+      if (!d.moved) return;
+      const x0 = Math.min(d.startX, d.sx);
+      const y0 = Math.min(d.startY, d.sy);
+      const x1 = Math.max(d.startX, d.sx);
+      const y1 = Math.max(d.startY, d.sy);
+      // Supports WIRE-ONLY selection if marquee touches wires and zero nodes!
+      this.sel = marqueeHitTest(this.graph, this.camera, x0, y0, x1, y1);
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    }
+  }
+
+  cancelDrag(cx) {
+    if (!this.drag) return;
+    const needCanvas = this.drag.kind === "unplug" || this.drag.kind === "pan";
+    this.drag = null;
+    this.notifyOverlayOnly(cx);
+    if (needCanvas) {
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
+  }
+
+  // ---- Local text editing (60 FPS, zero IPC per keystroke) ------------------
+
+  beginTextEdit(spec, cx) {
+    this.commitActiveTextEdit(cx);
+    const val = String(spec.value ?? "");
+    this.textEdit = {
+      ...spec,
+      value: val,
+      cursor: spec.kind === "toml" ? 0 : val.length,
+    };
+    if (spec.kind === "toml") this.tomlScrollLine = 0;
+    this.focusSelf(cx);
+    this.notifyAll(cx);
+  }
+
+  keepTomlCursorVisible() {
+    const ed = this.textEdit;
+    if (!ed || ed.kind !== "toml") return;
+    const lineIdx = ed.value.slice(0, ed.cursor).split("\n").length - 1;
+    const visible = 18;
+    if (lineIdx < this.tomlScrollLine) this.tomlScrollLine = lineIdx;
+    else if (lineIdx >= this.tomlScrollLine + visible) this.tomlScrollLine = lineIdx - visible + 1;
+  }
+
+  commitActiveTextEdit(cx) {
+    const ed = this.textEdit;
+    if (!ed) return;
+    // Keep partial .toml edits safe until explicit Save / ^S / ^Enter!
+    if (ed.kind === "toml") return;
+    this.textEdit = null;
+    if (ed.kind === "palette_search") {
+      this.paletteQuery = ed.value;
+      this.paletteScrollX = 0;
+    } else if (ed.kind === "field") {
+      this.dispatchCmd({
+        op: "set_field",
+        node_id: ed.nodeId,
+        field: ed.field,
+        value: ed.value,
+      }, cx);
+    } else if (ed.kind === "bash") {
+      if (ed.value.trim()) {
+        this.dispatchCmd({ op: "parse_bash_line", text: ed.value, commit: true }, cx, () => {
+          this.fitView();
+        });
+      }
+    } else if (ed.kind === "save_name") {
+      this.saveNodeNameDraft = ed.value.trim() || "my-node";
+    }
+    this.notifyAll(cx);
+  }
+
+  commitSaveAsNode(nodeIds, scriptNodeId, cx) {
+    if (this.textEdit?.kind === "save_name") {
+      this.saveNodeNameDraft = this.textEdit.value.trim() || "my-node";
+      this.textEdit = null;
+    }
+    const name = this.saveNodeNameDraft || "my-node";
+    this.dispatchCmd({
+      op: "save_as_node",
+      node_ids: nodeIds || [],
+      script_node_id: scriptNodeId ?? null,
+      name,
+      family: "yours",
+      project_only: false,
+    }, cx);
+  }
+
+  commitTomlSave(nodeType, fallbackToml, cx) {
+    const toml =
+      this.textEdit?.kind === "toml" && this.textEdit.nodeType === nodeType
+        ? this.textEdit.value
+        : (fallbackToml || "");
+    this.textEdit = null;
+    if (!toml.trim()) return;
+    this.dispatchCmd({
+      op: "save_node_config",
+      node_type: nodeType,
+      toml,
+      project_only: false,
+    }, cx, view => {
+      if (!view?.problems?.length) {
+        this.statusMsg = { err: false, text: `Saved ${nodeType}.toml` };
+      }
+    });
+  }
+
+  resetFactoryNode(nodeType, cx) {
+    if (this.textEdit?.kind === "toml" && this.textEdit.nodeType === nodeType) {
+      this.textEdit = null;
+    }
+    this.tomlScrollLine = 0;
+    this.dispatchCmd({ op: "reset_factory_node", node_type: nodeType }, cx, view => {
+      if (!view?.problems?.length) {
+        this.statusMsg = { err: false, text: `Factory reset restored ${nodeType}.toml` };
+      }
+    });
+  }
+
+  pasteClipboardIntoTextEdit(cx) {
+    if (!this.textEdit) return;
+    cx.spawn(async c => {
+      try {
+        const res = await exec("wl-paste", ["--no-newline"]);
+        if (!this.alive || !this.textEdit) return;
+        const txt = String(res?.stdout || "").replace(/\r\n?/g, "\n");
+        if (!txt) return;
+        const insert = this.textEdit.multiLine ? txt : txt.replace(/\n/g, " ");
+        const ed = this.textEdit;
+        ed.value = ed.value.slice(0, ed.cursor) + insert + ed.value.slice(ed.cursor);
+        ed.cursor += insert.length;
+        if (ed.kind === "palette_search") {
+          this.paletteQuery = ed.value;
+          this.paletteScrollX = 0;
+        }
+        this.keepTomlCursorVisible();
+        this.notifyAll(c);
+      } catch (_) {}
+    });
+  }
+
+  // ---- Keyboard handling ----------------------------------------------------
+
+  onKeyDown(ev, cx) {
+    const key = String(ev?.key || "");
+    const mod = ev?.modifiers || {};
+    const ctrl = Boolean(mod.control);
+
+    if (this.deleteModal) {
+      if (key === "escape") {
+        this.closeDeleteModal(cx);
+      } else if (key === "enter") {
+        this.confirmDeleteModal(cx);
+      }
+      return;
+    }
+
+    if (this.textEdit) {
+      const ed = this.textEdit;
+      if (key === "escape") {
+        if (ed.kind === "palette_search") {
+          this.paletteQuery = "";
+          this.paletteScrollX = 0;
+        }
+        this.textEdit = null;
+        this.notifyAll(cx);
+        return;
+      }
+      if (ctrl && key === "s" && ed.kind === "toml") {
+        this.commitTomlSave(ed.nodeType, ed.value, cx);
+        return;
+      }
+      if (ctrl && key === "v") {
+        this.pasteClipboardIntoTextEdit(cx);
+        return;
+      }
+      if (key === "enter") {
+        if (ed.multiLine && !ctrl) {
+          ed.value = ed.value.slice(0, ed.cursor) + "\n" + ed.value.slice(ed.cursor);
+          ed.cursor += 1;
+          this.keepTomlCursorVisible();
+          this.notifyAll(cx);
+          return;
+        }
+        if (ed.kind === "toml") {
+          this.commitTomlSave(ed.nodeType, ed.value, cx);
+        } else if (ed.kind === "save_name") {
+          this.commitSaveAsNode(ed.nodeIds, ed.scriptNodeId, cx);
+        } else {
+          this.commitActiveTextEdit(cx);
+        }
+        return;
+      }
+      if (key === "backspace") {
+        if (ed.cursor > 0) {
+          ed.value = ed.value.slice(0, ed.cursor - 1) + ed.value.slice(ed.cursor);
+          ed.cursor -= 1;
+          if (ed.kind === "palette_search") {
+            this.paletteQuery = ed.value;
+            this.paletteScrollX = 0;
+          }
+          this.keepTomlCursorVisible();
+          this.notifyAll(cx);
+        }
+        return;
+      }
+      if (key === "delete") {
+        if (ed.cursor < ed.value.length) {
+          ed.value = ed.value.slice(0, ed.cursor) + ed.value.slice(ed.cursor + 1);
+          if (ed.kind === "palette_search") {
+            this.paletteQuery = ed.value;
+            this.paletteScrollX = 0;
+          }
+          this.keepTomlCursorVisible();
+          this.notifyAll(cx);
+        }
+        return;
+      }
+      if (key === "up" && ed.multiLine) {
+        const prevNl = ed.value.lastIndexOf("\n", ed.cursor - 1);
+        if (prevNl >= 0) {
+          const col = ed.cursor - prevNl - 1;
+          const prevLineStart = ed.value.lastIndexOf("\n", prevNl - 1) + 1;
+          const prevLineLen = prevNl - prevLineStart;
+          ed.cursor = prevLineStart + Math.min(col, prevLineLen);
+          this.keepTomlCursorVisible();
+          this.notifyAll(cx);
+        }
+        return;
+      }
+      if (key === "down" && ed.multiLine) {
+        const nextNl = ed.value.indexOf("\n", ed.cursor);
+        if (nextNl >= 0) {
+          const lineStart = ed.value.lastIndexOf("\n", ed.cursor - 1) + 1;
+          const col = ed.cursor - lineStart;
+          const nextLineStart = nextNl + 1;
+          const nextLineEnd = ed.value.indexOf("\n", nextLineStart);
+          const nextLineLen = (nextLineEnd < 0 ? ed.value.length : nextLineEnd) - nextLineStart;
+          ed.cursor = nextLineStart + Math.min(col, nextLineLen);
+          this.keepTomlCursorVisible();
+          this.notifyAll(cx);
+        }
+        return;
+      }
+      if (key === "left") {
+        ed.cursor = Math.max(0, ed.cursor - 1);
+        this.keepTomlCursorVisible();
+        this.notifyAll(cx);
+        return;
+      }
+      if (key === "right") {
+        ed.cursor = Math.min(ed.value.length, ed.cursor + 1);
+        this.keepTomlCursorVisible();
+        this.notifyAll(cx);
+        return;
+      }
+      if (key === "home" || (ctrl && key === "a")) {
+        ed.cursor = ed.multiLine ? ed.value.lastIndexOf("\n", ed.cursor - 1) + 1 : 0;
+        this.keepTomlCursorVisible();
+        this.notifyAll(cx);
+        return;
+      }
+      if (key === "end" || (ctrl && key === "e")) {
+        if (ed.multiLine) {
+          const nextNl = ed.value.indexOf("\n", ed.cursor);
+          ed.cursor = nextNl < 0 ? ed.value.length : nextNl;
+        } else {
+          ed.cursor = ed.value.length;
+        }
+        this.keepTomlCursorVisible();
+        this.notifyAll(cx);
+        return;
+      }
+      if (ctrl && key === "u") {
+        ed.value = ed.value.slice(ed.cursor);
+        ed.cursor = 0;
+        if (ed.kind === "palette_search") {
+          this.paletteQuery = ed.value;
+          this.paletteScrollX = 0;
+        }
+        this.notifyAll(cx);
+        return;
+      }
+      const ch = typeof ev?.key_char === "string" && ev.key_char.length > 0
+        ? ev.key_char
+        : (key === "space" ? " " : key.length === 1 ? key : "");
+      if (ch && !ctrl && !mod.alt && !mod.platform) {
+        ed.value = ed.value.slice(0, ed.cursor) + ch + ed.value.slice(ed.cursor);
+        ed.cursor += ch.length;
+        if (ed.kind === "palette_search") {
+          this.paletteQuery = ed.value;
+          this.paletteScrollX = 0;
+        }
+        this.keepTomlCursorVisible();
+        this.notifyAll(cx);
+      }
+      return;
+    }
+
+    if (!ctrl && !mod.alt) {
+      if (key === "/" || ev?.key_char === "/") {
+        this.paletteOpen = true;
+        this.beginTextEdit({
+          kind: "palette_search",
+          value: this.paletteQuery || "",
+          multiLine: false,
+        }, cx);
+        return;
+      }
+      if (key === "a") {
+        this.bashBarOpen = true;
+        this.beginTextEdit({
+          kind: "bash",
+          value: this.graph?.bash || "",
+          multiLine: false,
+        }, cx);
+        return;
+      }
+      if (key === "p") {
+        this.paletteOpen = !this.paletteOpen;
+        this.notifyAll(cx);
+        return;
+      }
+      if (key === "i") {
+        this.inspectorOpen = !this.inspectorOpen;
+        this.notifyAll(cx);
+        return;
+      }
+      if (key === "f") {
+        this.fitView();
+        try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        cx.notify();
+        return;
+      }
+      if (key === "enter" && this.sel.nodeIds.length === 1) {
+        const node = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
+        if (node?.can_split) {
+          this.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
+          return;
+        }
+      }
+    }
+  }
+
+  // ---- Main render ----------------------------------------------------------
+
+  render() {
+    const g = this.graph;
+    const mode = this.openReq?.mode || g?.mode || "scratch";
+    const zoomPct = Math.round((this.camera.zoom || 1) * 100);
+    const gridSpec = gridSpecForZoom(this.camera.zoom || 1);
+    const bashBarEditing = this.textEdit?.kind === "bash";
+    const bashBarText = bashBarEditing
+      ? this.textEdit.value.slice(0, this.textEdit.cursor) + "▌" + this.textEdit.value.slice(this.textEdit.cursor)
+      : (g?.bash || "Type or paste any bash pipeline and press Enter…");
+
+    const vSep = () => div().w(1).h(18).flex_none().bg(BORDER_SUBTLE);
+
+    const header = h_flex()
+      .id("mx-header")
+      .w_full()
+      .h(44)
+      .flex_none()
+      .px(12)
+      .items_center()
+      .justify_between()
+      .bg(HEADER_BG)
+      .border_b(1)
+      .border_color(BORDER)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(8)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(svg(ICON_MATRIX).size(16).text_color(CYAN))
+              .child(div().text_size(13).font_weight(700).text_color(WHITE).child("MATRIX"))
+          )
+          .child(
+            div()
+              .px(7)
+              .py(2)
+              .rounded(4)
+              .bg(alpha(CYAN, 0.14))
+              .border(1)
+              .border_color(alpha(CYAN, 0.38))
+              .text_size(10.5)
+              .font_weight(600)
+              .text_color(CYAN)
+              .child(mode === "block" ? `Block #${this.openReq?.blockId ?? ""}` : "Scratch")
+          )
+          .child(vSep())
+          .child(
+            headerBtn("mx-btn-pal", "▦ Modules", this.paletteOpen, (_e, cx) => {
+              this.paletteOpen = !this.paletteOpen;
+              this.notifyAll(cx);
+            })
+          )
+          .child(
+            headerBtn("mx-btn-bash", "a Bash", this.bashBarOpen, (_e, cx) => {
+              this.bashBarOpen = !this.bashBarOpen;
+              if (this.bashBarOpen) {
+                this.beginTextEdit({ kind: "bash", value: this.graph?.bash || "", multiLine: false }, cx);
+              } else {
+                this.notifyAll(cx);
+              }
+            })
+          )
+          .child(
+            headerBtn("mx-btn-prev", "▶ Preview", false, (_e, cx) => {
+              this.dispatchCmd({ op: "run_preview" }, cx);
+            })
+          )
+          .when(Boolean(this.statusMsg), el =>
+            el.child(
+              div()
+                .px(8)
+                .py(2)
+                .rounded(4)
+                .bg(this.statusMsg.err ? alpha(RED, 0.2) : alpha(AMBER, 0.18))
+                .border(1)
+                .border_color(this.statusMsg.err ? RED : AMBER)
+                .text_size(10.5)
+                .text_color(WHITE)
+                .child(truncate(this.statusMsg.text, 52))
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .items_center()
+          .gap(6)
+          .child(
+            div()
+              .id("mx-btn-grid")
+              .px(7)
+              .py(3)
+              .rounded(4)
+              .bg(this.showGrid ? INPUT_BG : "#00000000")
+              .border(1)
+              .border_color(this.showGrid ? BORDER_SUBTLE : DIM)
+              .text_size(10.5)
+              .text_color(this.showGrid ? MUTED : DIM)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                this.showGrid = !this.showGrid;
+                this.notifyAll(cx);
+              })
+              .child(this.showGrid ? `Grid ${gridSpec.label}` : "Grid off")
+          )
+          .child(
+            headerBtn("mx-btn-undo", "↶", false, (_e, cx) => {
+              if (this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
+            }, !g?.can_undo)
+          )
+          .child(
+            headerBtn("mx-btn-redo", "↷", false, (_e, cx) => {
+              if (this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
+            }, !g?.can_redo)
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap(2)
+              .px(5)
+              .py(2)
+              .rounded(5)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER_SUBTLE)
+              .child(
+                div()
+                  .id("mx-zoom-out")
+                  .px(5)
+                  .text_size(12.5)
+                  .text_color(MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    // Bitwig spec: header +/-/100% zoom anchors to viewport center!
+                    this.zoomAt(this.camera.zoom * 0.82, this.canvasSize.w / 2, this.canvasSize.h / 2, cx);
+                  })
+                  .child("−")
+              )
+              .child(
+                div()
+                  .id("mx-zoom-reset")
+                  .px(4)
+                  .text_size(11)
+                  .text_color(FG)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    this.zoomAt(1.0, this.canvasSize.w / 2, this.canvasSize.h / 2, cx);
+                  })
+                  .child(`${zoomPct}%`)
+              )
+              .child(
+                div()
+                  .id("mx-zoom-in")
+                  .px(5)
+                  .text_size(12.5)
+                  .text_color(MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    this.zoomAt(this.camera.zoom * 1.22, this.canvasSize.w / 2, this.canvasSize.h / 2, cx);
+                  })
+                  .child("+")
+              )
+              .child(
+                div()
+                  .id("mx-zoom-fit")
+                  .px(5)
+                  .text_size(10.5)
+                  .font_weight(600)
+                  .text_color(CYAN)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    this.fitView();
+                    this.notifyAll(cx);
+                  })
+                  .child("Fit")
+              )
+          )
+          .child(vSep())
+          .child(
+            headerBtn("mx-btn-insp", "Inspector", this.inspectorOpen, (_e, cx) => {
+              this.inspectorOpen = !this.inspectorOpen;
+              this.notifyAll(cx);
+            })
+          )
+          .child(
+            div()
+              .id("mx-btn-done")
+              .px(9)
+              .py(4)
+              .rounded(5)
+              .bg(alpha(CYAN, 0.18))
+              .border(1)
+              .border_color(CYAN)
+              .text_size(11)
+              .font_weight(600)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                this.finishAndClose(false, cx);
+              })
+              .child(mode === "block" ? "Done [Esc]" : "Save & Close [Esc]")
+          )
+          .child(
+            div()
+              .id("mx-btn-run")
+              .px(9)
+              .py(4)
+              .rounded(5)
+              .bg(alpha(this.guardConfirm ? ORANGE : GREEN, 0.24))
+              .border(1)
+              .border_color(this.guardConfirm ? ORANGE : GREEN)
+              .text_size(11)
+              .font_weight(600)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                this.finishAndClose(true, cx);
+              })
+              .child(mode === "block" ? (this.guardConfirm ? "Confirm Run [^↵]" : "Run [^↵]") : "Write .sh [^↵]")
+          )
+      );
+
+    const bashBar = h_flex()
+      .id("mx-bash-bar")
+      .w_full()
+      .h(40)
+      .flex_none()
+      .px(12)
+      .gap(8)
+      .items_center()
+      .bg(PANEL_BG)
+      .border_b(1)
+      .border_color(BORDER)
+      .child(div().text_size(11.5).font_weight(700).text_color(CYAN).child("bash $"))
+      .child(
+        div()
+          .id("mx-bash-input")
+          .flex_1()
+          .px(10)
+          .py(5)
+          .rounded(5)
+          .bg(INPUT_BG)
+          .border(1)
+          .border_color(bashBarEditing ? CYAN : BORDER)
+          .text_size(12)
+          .text_color(bashBarEditing ? WHITE : g?.bash ? FG : DIM)
+          .cursor_text()
+          .on_mouse_down("left", (_e, cx) => {
+            this.beginTextEdit({ kind: "bash", value: this.graph?.bash || "", multiLine: false }, cx);
+          })
+          .child(truncate(bashBarText, 140))
+      )
+      .child(
+        div()
+          .id("mx-bash-apply")
+          .px(10)
+          .py(5)
+          .rounded(5)
+          .bg(alpha(GREEN, 0.22))
+          .border(1)
+          .border_color(GREEN)
+          .text_size(11.5)
+          .font_weight(600)
+          .text_color(WHITE)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            this.commitActiveTextEdit(cx);
+          })
+          .child("Parse -> Graph [↵]")
+      );
+
+    const stage = div()
+      .id("mx-stage")
+      .relative()
+      .flex_1()
+      .h_full()
+      .min_w(0)
+      .overflow_hidden()
+      .on_size_change((sz, cx) => {
+        if (sz?.width && sz?.height) {
+          const z = uiZoom();
+          this.canvasSize = { w: sz.width / z, h: sz.height / z };
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+          try { if (this.overlay) cx.notify(this.overlay); } catch (_) {}
+        }
+      })
+      .on_mouse_down("middle", (ev, cx) => {
+        const wp = this.winPt(ev);
+        this.drag = {
+          kind: "pan",
+          startWinX: wp.x,
+          startWinY: wp.y,
+          origPanX: this.camera.panX,
+          origPanY: this.camera.panY,
+        };
+        try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        this.notifyOverlayOnly(cx);
+      })
+      .child(div().absolute().left(0).top(0).size_full().child(this.canvas))
+      .child(div().absolute().left(0).top(0).size_full().child(this.overlay));
+
+    // Draggable vertical splitter for resizing Inspector panel!
+    const resizingInsp = this.drag?.kind === "resize_inspector";
+    const splitter = div()
+      .id("mx-insp-splitter")
+      .w(6)
+      .h_full()
+      .flex_none()
+      .bg(resizingInsp || this.splitterHover ? alpha(CYAN, 0.35) : PANEL_BG)
+      .border_l(1)
+      .border_color(resizingInsp || this.splitterHover ? CYAN : BORDER)
+      .cursor_col_resize()
+      .on_hover((entering, cx) => {
+        if (this.splitterHover !== entering) {
+          this.splitterHover = entering;
+          cx.notify();
+        }
+      })
+      .on_mouse_down("left", (ev, cx) => {
+        cx.stop_propagation();
+        this.startInspectorResize(ev, cx);
+      });
+
+    const workspace = h_flex()
+      .flex_1()
+      .w_full()
+      .min_h(0)
+      .overflow_hidden()
+      .child(stage)
+      .when(this.inspectorOpen, el =>
+        el
+          .child(splitter)
+          .child(div().w(this.inspectorWidth).h_full().flex_none().child(this.inspector))
+      );
+
+    return v_flex()
+      .id("matrix-root")
+      .size_full()
+      .bg(BG)
+      .border(1)
+      .border_color(BORDER_HI)
+      .rounded(2)
+      .overflow_hidden()
+      .key_context(KEY_CONTEXT)
+      .track_focus(this.handle)
+      .on_modifiers_changed((ev, cx) => this.onModifiersChanged(ev, cx))
+      .on_action("matrix.escape", (_e, cx) => {
+        if (this.deleteModal) {
+          this.closeDeleteModal(cx);
+        } else if (this.drag) {
+          this.cancelDrag(cx);
+        } else if (this.textEdit) {
+          if (this.textEdit.kind === "palette_search") {
+            this.paletteQuery = "";
+            this.paletteScrollX = 0;
+          }
+          this.textEdit = null;
+          this.notifyAll(cx);
+        } else {
+          this.finishAndClose(false, cx);
+        }
+      })
+      .on_action("matrix.run", (_e, cx) => {
+        if (this.deleteModal) {
+          this.confirmDeleteModal(cx);
+        } else if (this.textEdit) {
+          if (this.textEdit.kind === "toml") {
+            this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
+          } else {
+            this.commitActiveTextEdit(cx);
+          }
+        } else {
+          this.finishAndClose(true, cx);
+        }
+      })
+      .on_action("matrix.undo", (_e, cx) => {
+        if (!this.textEdit && !this.deleteModal && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
+      })
+      .on_action("matrix.redo", (_e, cx) => {
+        if (!this.textEdit && !this.deleteModal && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
+      })
+      .on_action("matrix.backspace", (_e, cx) => {
+        if (this.deleteModal) return;
+        if (this.textEdit) {
+          this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
+        } else {
+          this.deleteSelection(cx);
+        }
+      })
+      .on_action("matrix.delete", (_e, cx) => {
+        if (this.deleteModal) return;
+        if (this.textEdit) {
+          this.onKeyDown({ key: "delete", modifiers: {} }, cx);
+        } else {
+          this.deleteSelection(cx);
+        }
+      })
+      .on_action("matrix.select_all", (_e, cx) => {
+        if (this.deleteModal) return;
+        if (this.textEdit) {
+          this.textEdit.cursor = 0;
+          this.notifyAll(cx);
+        } else if (this.graph) {
+          this.sel = {
+            nodeIds: (this.graph.nodes || []).map(n => n.id),
+            wireIds: (this.graph.wires || []).map(w => w.id),
+          };
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+          try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        }
+      })
+      .on_action("matrix.toggle_palette", (_e, cx) => {
+        if (this.deleteModal) return;
+        if (this.textEdit) {
+          if (this.textEdit.multiLine) {
+            const ed = this.textEdit;
+            ed.value = ed.value.slice(0, ed.cursor) + "  " + ed.value.slice(ed.cursor);
+            ed.cursor += 2;
+            this.notifyAll(cx);
+          }
+          return;
+        }
+        this.paletteOpen = !this.paletteOpen;
+        this.notifyAll(cx);
+      })
+      .on_key_down((ev, cx) => this.onKeyDown(ev, cx))
+      .child(header)
+      .when(this.bashBarOpen, el => el.child(bashBar))
+      .when(this.paletteOpen, el =>
+        el.child(div().w_full().h(162).flex_none().child(this.palette))
+      )
+      .child(workspace);
+  }
+}
+
+function headerBtn(id, label, active, onClick, disabled = false) {
+  return div()
+    .id(id)
+    .px(8)
+    .py(4)
+    .rounded(5)
+    .bg(active ? alpha(CYAN, 0.18) : "#00000000")
+    .border(1)
+    .border_color(active ? CYAN : BORDER_SUBTLE)
+    .text_size(11)
+    .font_weight(active ? 600 : 500)
+    .text_color(disabled ? DIM : active ? WHITE : MUTED)
+    .cursor_pointer()
+    .on_mouse_down("left", (e, cx) => {
+      if (!disabled) onClick(e, cx);
+    })
+    .child(label);
+}
+
+function safeJson(raw) {
+  if (!raw || typeof raw !== "string") return null;
+  try {
+    return JSON.parse(raw);
+  } catch (_) {
+    return null;
+  }
+}
+
+function truncate(s, max) {
+  const str = String(s || "");
+  return str.length > max ? str.slice(0, max - 1) + "…" : str;
+}

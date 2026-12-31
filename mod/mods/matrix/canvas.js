@@ -1,0 +1,795 @@
+// Main modular canvas view — True Bitwig Grid Uniform 2D Vector Scaling:
+//   - Every module, port, cable, control, and label scales 1:1 proportionally with zoom (15%–300%)
+//   - ZERO semantic LOD box-collapsing; interactive controls stay live at any zoom!
+//   - Inset rounded family accent bars INSIDE each card so all 4 curved corners stay crisp
+//   - 4-tier adaptive blueprint snap grid (toggleable on/off)
+//   - Exact Bitwig scroll & hand-pan model (wheel=Y, Alt+wheel=X, Ctrl+wheel=cursor zoom,
+//     Middle or Alt/Shift+LMB drag = 2D hand pan with real OS grab/grabbing hand cursor)
+//   - Floating bottom-right live interactive Viewport Minimap
+import { View, div, PathBuilder } from "gpui-kit";
+import { h_flex, v_flex } from "gpui-base";
+import {
+  CANVAS_BG, CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
+  GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET,
+  GRID_UNIT, EFFECT_META,
+  sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
+  staticPortsForNode, portScreenPos, wireControlPoints,
+  bezierPointAndTangent, arrowTriangle, minimapGeometry,
+} from "./theme.js";
+
+const MM_W = 186;
+const MM_H = 108;
+
+export class CanvasView extends View {
+  init(p) {
+    this.host = p.host;
+  }
+
+  render() {
+    const h = this.host;
+    const g = h.graph;
+    const cam = h.camera;
+    const w = Math.max(120, h.canvasSize.w || 960);
+    const hPx = Math.max(120, h.canvasSize.h || 560);
+    const nodes = g?.nodes || [];
+    const wires = g?.wires || [];
+    const isPanning = h.drag?.kind === "pan";
+    const panCursor = isPanning || h.panReady;
+
+    const layers = [];
+
+    // 1. 4-tier adaptive blueprint snap grid (toggleable via header Grid button)
+    if (h.showGrid !== false) {
+      const gridEls = this.buildAdaptiveGrid(w, hPx, cam);
+      for (let i = 0; i < gridEls.length; i++) layers.push(gridEls[i]);
+    }
+
+    // 2. Patch cords (uniformly scaled thickness, arrowheads, and count badges)
+    const nodeMap = new Map();
+    for (let i = 0; i < nodes.length; i++) nodeMap.set(nodes[i].id, nodes[i]);
+
+    const wireEls = this.buildWireLayers(wires, nodeMap, w, hPx, cam, h);
+    for (let i = 0; i < wireEls.length; i++) layers.push(wireEls[i]);
+
+    // 3. Viewport-culled uniformly scaled module cards
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const r = nodeScreenRect(n, cam);
+      if (r.x + r.w < -160 || r.x > w + 160 || r.y + r.h < -160 || r.y > hPx + 160) {
+        continue;
+      }
+      layers.push(this.renderNodeCard(n, r, cam));
+    }
+
+    // 4. Empty-canvas welcome
+    if (nodes.length === 0) {
+      layers.push(
+        div()
+          .absolute()
+          .left(0)
+          .top(0)
+          .w(w)
+          .h(hPx)
+          .flex()
+          .items_center()
+          .justify_center()
+          .child(
+            v_flex()
+              .items_center()
+              .gap(8)
+              .px(26)
+              .py(20)
+              .rounded(10)
+              .bg(alpha("#0f1914", 0.92))
+              .border(1)
+              .border_color(BORDER)
+              .child(div().text_size(14.5).font_weight(700).text_color(WHITE).child("Empty Matrix Canvas"))
+              .child(
+                div()
+                  .text_size(12)
+                  .text_color(MUTED)
+                  .child("Drag or click a primitive above · Press '/' to search · Press 'a' to paste any bash script")
+              )
+          )
+      );
+    }
+
+    // 5. Floating live interactive Viewport Minimap (bottom-right)
+    if (w >= 340 && hPx >= 200) {
+      layers.push(this.renderMinimap(g, cam, w, hPx));
+    }
+
+    // 6. Subtle Hand-Pan indicator pill when Alt/Shift held or panning
+    if (panCursor) {
+      layers.push(
+        div()
+          .absolute()
+          .left(14)
+          .bottom(14)
+          .px(10)
+          .py(4)
+          .rounded(6)
+          .bg(alpha("#0d1a14", 0.92))
+          .border(1)
+          .border_color(CYAN)
+          .text_size(11)
+          .font_weight(600)
+          .text_color(CYAN)
+          .child(isPanning ? "✋ Panning canvas" : "✋ Drag to pan · Wheel = horizontal")
+      );
+    }
+
+    const root = div()
+      .id("mx-canvas-layer")
+      .relative()
+      .size_full()
+      .bg(CANVAS_BG)
+      .overflow_hidden()
+      .on_mouse_down("left", (ev, cx) => h.onStageMouseDown(ev, cx))
+      .on_scroll_wheel((ev, cx) => h.onCanvasWheel(ev, cx))
+      .children(layers);
+
+    return isPanning ? root.cursor_grabbing() : panCursor ? root.cursor_grab() : root.cursor_default();
+  }
+
+  buildAdaptiveGrid(w, hPx, cam) {
+    const out = [];
+    const spec = gridSpecForZoom(cam.zoom);
+    const drawPitch = (units, color) => {
+      if (!units) return;
+      const step = units * GRID_UNIT * cam.zoom;
+      if (step < 10) return;
+      const pb = PathBuilder.stroke(1);
+      let any = false;
+      const startCol = Math.floor(-cam.panX / step) - 1;
+      const endCol = Math.ceil((w - cam.panX) / step) + 1;
+      const startRow = Math.floor(-cam.panY / step) - 1;
+      const endRow = Math.ceil((hPx - cam.panY) / step) + 1;
+      for (let c = startCol; c <= endCol; c++) {
+        const x = c * step + cam.panX;
+        if (x >= 0 && x <= w) {
+          pb.move_to(x, 0).line_to(x, hPx);
+          any = true;
+        }
+      }
+      for (let r = startRow; r <= endRow; r++) {
+        const y = r * step + cam.panY;
+        if (y >= 0 && y <= hPx) {
+          pb.move_to(0, y).line_to(w, y);
+          any = true;
+        }
+      }
+      if (any) {
+        const p = pb.build();
+        if (p) out.push(window.paint_path(p, color).absolute().left(0).top(0).w(w).h(hPx));
+      }
+    };
+
+    if (spec.fineUnits) drawPitch(spec.fineUnits, GRID_FINE);
+    drawPitch(spec.minorUnits, GRID_MINOR);
+    drawPitch(spec.majorUnits, GRID_MAJOR);
+    return out;
+  }
+
+  buildWireLayers(wires, nodeMap, w, hPx, cam, h) {
+    const out = [];
+    const z = cam.zoom;
+    const unpluggedId = h.drag?.kind === "unplug" ? h.drag.wireId : null;
+    const selWires = h.sel.wireIds;
+
+    const strokeByColor = new Map();
+    const fillByColor = new Map();
+    const badges = [];
+    // Bitwig uniform vector wire thickness & arrowheads scaling 1:1 with zoom!
+    const strokeW = Math.max(0.85, 2.6 * z);
+    const arrowSz = Math.max(2.2, 6.8 * z);
+
+    for (let i = 0; i < wires.length; i++) {
+      const wire = wires[i];
+      if (wire.id === unpluggedId) continue;
+      const fn = nodeMap.get(wire.from_node);
+      const tn = nodeMap.get(wire.to_node);
+      if (!fn || !tn) continue;
+
+      const p0 = portScreenPos(fn, wire.from_port, "out", cam);
+      const p1 = portScreenPos(tn, wire.to_port, "in", cam);
+
+      const minX = Math.min(p0.x, p1.x) - 80;
+      const maxX = Math.max(p0.x, p1.x) + 80;
+      const minY = Math.min(p0.y, p1.y) - 80;
+      const maxY = Math.max(p0.y, p1.y) + 80;
+      if (maxX < 0 || minX > w || maxY < 0 || minY > hPx) continue;
+
+      const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+      const selected = selWires.includes(wire.id);
+      const color = sigColor(wire.kind);
+
+      if (selected) {
+        const halo = PathBuilder.stroke(Math.max(2.5, strokeW * 2.8))
+          .move_to(p0.x, p0.y)
+          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
+          .build();
+        if (halo) out.push(window.paint_path(halo, alpha(WHITE, 0.36)).absolute().left(0).top(0).w(w).h(hPx));
+
+        const core = PathBuilder.stroke(Math.max(1.3, strokeW * 1.35))
+          .move_to(p0.x, p0.y)
+          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
+          .build();
+        if (core) out.push(window.paint_path(core, WHITE).absolute().left(0).top(0).w(w).h(hPx));
+
+        const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
+        const tri = PathBuilder.fill()
+          .add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, Math.max(2.8, arrowSz * 1.15)), true)
+          .build();
+        if (tri) out.push(window.paint_path(tri, WHITE).absolute().left(0).top(0).w(w).h(hPx));
+      } else {
+        let sb = strokeByColor.get(color);
+        if (!sb) {
+          sb = PathBuilder.stroke(strokeW);
+          strokeByColor.set(color, sb);
+        }
+        sb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+
+        let fb = fillByColor.get(color);
+        if (!fb) {
+          fb = PathBuilder.fill();
+          fillByColor.set(color, fb);
+        }
+        const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
+        fb.add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, arrowSz), true);
+      }
+
+      if (wire.split_fanout || wire.badge) {
+        const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.34);
+        const bFs = Math.max(2.5, 10 * z);
+        badges.push(
+          div()
+            .absolute()
+            .left(Math.round(bp.x - 14 * z))
+            .top(Math.round(bp.y - 10 * z))
+            .px(Math.max(1.5, 5.5 * z))
+            .py(Math.max(0.5, 1 * z))
+            .rounded(Math.max(1.5, 4 * z))
+            .bg("#0b1712")
+            .border(Math.max(0.5, 1 * z))
+            .border_color(alpha(color, 0.72))
+            .text_size(bFs)
+            .font_weight(600)
+            .text_color(color)
+            .child(wire.badge || "split")
+        );
+      }
+    }
+
+    for (const [color, sb] of strokeByColor.entries()) {
+      const path = sb.build();
+      if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));
+    }
+    for (const [color, fb] of fillByColor.entries()) {
+      const path = fb.build();
+      if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));
+    }
+    for (let i = 0; i < badges.length; i++) out.push(badges[i]);
+    return out;
+  }
+
+  renderNodeCard(node, rect, cam) {
+    const h = this.host;
+    const z = cam.zoom;
+    const selected = h.sel.nodeIds.includes(node.id);
+    const famCol = familyColor(node.family);
+    const eff = EFFECT_META[node.effect] || EFFECT_META.pure;
+    const portsIn = staticPortsForNode(node, "in");
+    const portsOut = staticPortsForNode(node, "out");
+    const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
+
+    // Pure Bitwig 1:1 uniform vector proportions across 15%–300% zoom!
+    const cardRadius = Math.max(2, 9 * z);
+    const cardBorder = Math.max(0.75, (selected ? 2 : 1.15) * z);
+    const topBarWrapH = 7.5 * z;
+    const topBarH = Math.max(1, 2.8 * z);
+    const topBarPadX = Math.max(2, 10 * z);
+    const topBarPadT = Math.max(1, 4.5 * z);
+    const headerH = 27 * z;
+    const footerH = 20 * z;
+    const dotSize = Math.max(2.6, 11 * z);
+    const dotBorder = Math.max(0.65, 2 * z);
+    const titleFs = Math.max(2.4, 12.5 * z);
+    const summaryFs = Math.max(2, 10 * z);
+    const tagFs = Math.max(2, 9 * z);
+    const portFs = Math.max(2, 10 * z);
+    const footFs = Math.max(2, 9.5 * z);
+
+    // Inset rounded top accent pill INSIDE the card — all 4 curved corners remain 100% visible & crisp!
+    const insetAccent = div()
+      .w_full()
+      .h(topBarWrapH)
+      .flex_none()
+      .px(topBarPadX)
+      .pt(topBarPadT)
+      .child(div().w_full().h(topBarH).rounded_full().bg(famCol));
+
+    // Header (transparent over CARD_BG so zero square corner bleeding!)
+    const header = h_flex()
+      .w_full()
+      .h(headerH)
+      .flex_none()
+      .px(Math.max(2, 8 * z))
+      .gap(Math.max(1.5, 5 * z))
+      .items_center()
+      .justify_between()
+      .border_b(Math.max(0.5, 1 * z))
+      .border_color(selected ? alpha(famCol, 0.55) : BORDER_SUBTLE)
+      .child(
+        h_flex()
+          .items_center()
+          .gap(Math.max(1.5, 5 * z))
+          .flex_1()
+          .min_w(0)
+          .overflow_hidden()
+          .child(
+            div()
+              .flex_none()
+              .text_size(titleFs)
+              .font_weight(700)
+              .text_color(WHITE)
+              .child(node.name)
+          )
+          .when(Boolean(node.summary), el =>
+            el.child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(summaryFs)
+                .text_color(MUTED)
+                .child(node.summary)
+            )
+          )
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .items_center()
+          .gap(Math.max(1, 4 * z))
+          .when(Boolean(node.pin_label), e2 =>
+            e2.child(
+              div()
+                .px(Math.max(1.5, 5 * z))
+                .py(Math.max(0.5, 1 * z))
+                .rounded(Math.max(1, 3 * z))
+                .bg(alpha(CYAN, 0.18))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(alpha(CYAN, 0.55))
+                .text_size(tagFs)
+                .font_weight(600)
+                .text_color(CYAN)
+                .child("pinned")
+            )
+          )
+          .when(node.can_split, e2 =>
+            e2.child(
+              div()
+                .id(`mx-split-${node.id}`)
+                .px(Math.max(1.5, 6 * z))
+                .py(Math.max(0.5, 1 * z))
+                .rounded(Math.max(1, 3 * z))
+                .bg(alpha(AMBER, 0.22))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(alpha(AMBER, 0.75))
+                .text_size(tagFs)
+                .font_weight(600)
+                .text_color(AMBER)
+                .cursor_pointer()
+                .on_mouse_down("left", (_ev, cx) => {
+                  cx.stop_propagation();
+                  h.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
+                })
+                .child("Split")
+            )
+          )
+          .when(!node.pin_label && !node.can_split, e2 =>
+            e2.child(
+              div()
+                .px(Math.max(1.5, 5 * z))
+                .py(Math.max(0.5, 1 * z))
+                .rounded(Math.max(1, 3 * z))
+                .bg(alpha(eff.color, 0.14))
+                .text_size(tagFs)
+                .font_weight(500)
+                .text_color(eff.color)
+                .child(eff.label)
+            )
+          )
+      );
+
+    // 3-column uniform-scaled flex body (ports + live controls always proportional & never overflow!)
+    const leftPortCol = v_flex()
+      .flex_none()
+      .h_full()
+      .pl(Math.max(1.5, 6 * z))
+      .pr(Math.max(1, 3.5 * z))
+      .justify_around();
+
+    for (let i = 0; i < portsIn.length; i++) {
+      const p = portsIn[i];
+      const pCol = sigColor(p.kind);
+      leftPortCol.child(
+        h_flex()
+          .id(`mx-port-${node.id}-in-${p.id}`)
+          .items_center()
+          .gap(Math.max(1, 4.5 * z))
+          .cursor_pointer()
+          .on_mouse_down("left", (ev, cx) => {
+            cx.stop_propagation();
+            h.onPortMouseDown(node, p, "in", ev, cx);
+          })
+          .child(portJack(dotSize, dotBorder, pCol, p.connected))
+          .child(
+            div()
+              .text_size(portFs)
+              .font_weight(500)
+              .text_color(p.connected ? WHITE : MUTED)
+              .whitespace_nowrap()
+              .child(p.label)
+          )
+      );
+    }
+
+    const rightPortCol = v_flex()
+      .flex_none()
+      .h_full()
+      .pr(Math.max(1.5, 6 * z))
+      .pl(Math.max(1, 3.5 * z))
+      .items_end()
+      .justify_around();
+
+    for (let i = 0; i < portsOut.length; i++) {
+      const p = portsOut[i];
+      const pCol = sigColor(p.kind);
+      rightPortCol.child(
+        h_flex()
+          .id(`mx-port-${node.id}-out-${p.id}`)
+          .items_center()
+          .gap(Math.max(1, 4.5 * z))
+          .cursor_pointer()
+          .on_mouse_down("left", (ev, cx) => {
+            cx.stop_propagation();
+            h.onPortMouseDown(node, p, "out", ev, cx);
+          })
+          .child(
+            div()
+              .text_size(portFs)
+              .font_weight(500)
+              .text_color(p.connected ? WHITE : MUTED)
+              .whitespace_nowrap()
+              .child(p.label)
+          )
+          .child(portJack(dotSize, dotBorder, pCol, p.connected))
+      );
+    }
+
+    const centerBody = this.renderCenterControls(node, cam, famCol);
+
+    const bodyRow = h_flex()
+      .flex_1()
+      .w_full()
+      .min_h(0)
+      .overflow_hidden()
+      .items_center()
+      .when(portsIn.length > 0, el => el.child(leftPortCol))
+      .child(centerBody)
+      .when(portsOut.length > 0, el => el.child(rightPortCol));
+
+    // Footer status strip (transparent over CARD_BG so bottom curved corners stay crisp!)
+    const statusText = node.badge || (scope ? scope.status_text : truncate(node.bash, 32));
+    const statusCol = node.effect === "changes" ? ORANGE : scope?.out_lines > 0 ? GREEN : DIM;
+    const footer = h_flex()
+      .w_full()
+      .h(footerH)
+      .flex_none()
+      .px(Math.max(2, 9 * z))
+      .items_center()
+      .border_t(Math.max(0.5, 1 * z))
+      .border_color(BORDER_SUBTLE)
+      .child(
+        div()
+          .flex_1()
+          .min_w(0)
+          .truncate()
+          .text_size(footFs)
+          .text_color(statusCol)
+          .child(statusText || node.bash || "")
+      );
+
+    return div()
+      .id(`mx-node-${node.id}`)
+      .absolute()
+      .left(Math.round(rect.x))
+      .top(Math.round(rect.y))
+      .w(Math.max(16, Math.round(rect.w)))
+      .h(Math.max(10, Math.round(rect.h)))
+      .rounded(cardRadius)
+      .bg(selected ? CARD_SEL : node.is_frame ? alpha("#151123", 0.96) : CARD_BG)
+      .border(cardBorder)
+      .border_color(selected ? WHITE : node.is_frame ? alpha(VIOLET, 0.65) : alpha(famCol, 0.48))
+      .overflow_hidden()
+      .cursor_pointer()
+      .on_mouse_down("left", (ev, cx) => {
+        if (ev?.modifiers?.alt) return;
+        cx.stop_propagation();
+        h.startNodeDrag(node, ev, cx);
+      })
+      .child(
+        v_flex()
+          .size_full()
+          .child(insetAccent)
+          .child(header)
+          .child(bodyRow)
+          .child(footer)
+      );
+  }
+
+  renderCenterControls(node, cam, famCol) {
+    const h = this.host;
+    const z = cam.zoom;
+    const ctrls = node.controls || [];
+
+    if (node.hero_value != null) {
+      return v_flex()
+        .flex_1()
+        .min_w(0)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(
+          div()
+            .text_size(Math.max(5, 28 * z))
+            .font_weight(700)
+            .text_color(famCol)
+            .child(String(node.hero_value))
+        );
+    }
+
+    if (node.node_type === "and-then" || node.node_type === "or-else") {
+      return v_flex()
+        .flex_1()
+        .min_w(0)
+        .h_full()
+        .items_center()
+        .justify_center()
+        .child(
+          div()
+            .px(Math.max(2, 10 * z))
+            .py(Math.max(1, 4 * z))
+            .rounded(Math.max(1.5, 6 * z))
+            .bg(alpha(famCol, 0.14))
+            .border(Math.max(0.5, 1 * z))
+            .border_color(alpha(famCol, 0.5))
+            .text_size(Math.max(4, 18 * z))
+            .font_weight(700)
+            .text_color(famCol)
+            .child(node.name)
+        );
+    }
+
+    const inner = v_flex()
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .px(Math.max(1.5, 5 * z))
+      .py(Math.max(1, 4 * z))
+      .gap(Math.max(1, 4 * z))
+      .justify_center()
+      .overflow_hidden();
+
+    // Clean summary face for multi-field primitives (`set-var`, `if-cond`, `replace-text`)
+    const ctrlFs = Math.max(2, 11 * z);
+    const pillFs = Math.max(2, 9.5 * z);
+    const padX = Math.max(1.5, 6.5 * z);
+    const padY = Math.max(1, 3.5 * z);
+    const rSm = Math.max(1, 4.5 * z);
+    const bSm = Math.max(0.5, 1 * z);
+
+    let mainPreviewText = null;
+    let mainWired = false;
+    if (node.node_type === "set-var") {
+      const nm = ctrls.find(c => c.field === "name")?.value || "VAR";
+      const vc = ctrls.find(c => c.field === "value");
+      mainWired = Boolean(vc?.wired);
+      mainPreviewText = `${nm}=${mainWired ? "← wired" : String(vc?.value ?? "")}`;
+    } else if (node.node_type === "replace-text") {
+      const f = ctrls.find(c => c.field === "find")?.value ?? "";
+      const r = ctrls.find(c => c.field === "replace")?.value ?? "";
+      mainPreviewText = `${f} → ${r}`;
+    } else if (node.node_type === "if-cond") {
+      const cond = ctrls.find(c => c.field === "cond")?.value ?? "";
+      mainPreviewText = String(cond || "[ ... ]");
+    } else {
+      const mainCtrl = ctrls.find(c => c.widget !== "switch" && c.widget !== "stepper");
+      if (mainCtrl) {
+        mainWired = Boolean(mainCtrl.wired);
+        mainPreviewText = mainCtrl.wired
+          ? "← wired"
+          : String(mainCtrl.value ?? "").replace(/\s+/g, " ").trim() || "(empty)";
+      }
+    }
+
+    if (mainPreviewText != null) {
+      inner.child(
+        div()
+          .w_full()
+          .px(padX)
+          .py(padY)
+          .rounded(rSm)
+          .bg(INPUT_BG)
+          .border(bSm)
+          .border_color(mainWired ? alpha(AMBER, 0.72) : BORDER_SUBTLE)
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .text_size(ctrlFs)
+          .text_color(mainWired ? AMBER : FG)
+          .child(truncate(mainPreviewText, 22))
+      );
+    }
+
+    // Live interactive switches & steppers stay active at ANY zoom (Bitwig rule!)
+    const inlineCtrls = ctrls.filter(c => c.widget === "switch" || c.widget === "stepper");
+    if (inlineCtrls.length > 0) {
+      const row = h_flex().gap(Math.max(1, 4 * z)).items_center().overflow_hidden();
+      for (let i = 0; i < Math.min(2, inlineCtrls.length); i++) {
+        const c = inlineCtrls[i];
+        if (c.widget === "switch") {
+          const on = Boolean(c.value);
+          row.child(
+            div()
+              .id(`mx-sw-${node.id}-${c.field}`)
+              .px(Math.max(1.5, 6 * z))
+              .py(Math.max(0.5, 2.5 * z))
+              .rounded(Math.max(1, 4 * z))
+              .bg(on ? alpha(famCol, 0.25) : INPUT_BG)
+              .border(bSm)
+              .border_color(on ? famCol : BORDER)
+              .text_size(pillFs)
+              .font_weight(on ? 600 : 400)
+              .text_color(on ? WHITE : MUTED)
+              .whitespace_nowrap()
+              .cursor_pointer()
+              .on_mouse_down("left", (_ev, cx) => {
+                cx.stop_propagation();
+                h.setNodeField(node.id, c.field, !on, cx);
+              })
+              .child(c.label)
+          );
+        } else if (c.widget === "stepper") {
+          const cur = Number(c.value ?? 5);
+          const min = c.min ?? 1;
+          const max = c.max ?? 9999;
+          row.child(
+            h_flex()
+              .id(`mx-step-${node.id}-${c.field}`)
+              .items_center()
+              .gap(Math.max(1, 4.5 * z))
+              .px(Math.max(1.5, 5.5 * z))
+              .py(Math.max(0.5, 2.5 * z))
+              .rounded(rSm)
+              .bg(INPUT_BG)
+              .border(bSm)
+              .border_color(BORDER_HI)
+              .on_scroll_wheel((ev, cx) => {
+                cx.stop_propagation();
+                const dy = Number(ev?.delta?.y ?? 0);
+                if (dy === 0) return;
+                const next = Math.max(min, Math.min(max, cur + (dy > 0 ? 1 : -1)));
+                if (next !== cur) h.setNodeField(node.id, c.field, next, cx);
+              })
+              .child(
+                div()
+                  .id(`mx-step-dec-${node.id}-${c.field}`)
+                  .px(Math.max(1, 3.5 * z))
+                  .text_size(ctrlFs)
+                  .text_color(MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_ev, cx) => {
+                    cx.stop_propagation();
+                    h.setNodeField(node.id, c.field, Math.max(min, cur - 1), cx);
+                  })
+                  .child("−")
+              )
+              .child(div().text_size(ctrlFs).font_weight(700).text_color(WHITE).child(String(cur)))
+              .child(
+                div()
+                  .id(`mx-step-inc-${node.id}-${c.field}`)
+                  .px(Math.max(1, 3.5 * z))
+                  .text_size(ctrlFs)
+                  .text_color(MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_ev, cx) => {
+                    cx.stop_propagation();
+                    h.setNodeField(node.id, c.field, Math.min(max, cur + 1), cx);
+                  })
+                  .child("+")
+              )
+          );
+        }
+      }
+      inner.child(row);
+    }
+
+    return inner;
+  }
+
+  renderMinimap(graph, cam, canvasW, canvasH) {
+    const h = this.host;
+    const mm = minimapGeometry(graph, cam, { w: canvasW, h: canvasH }, MM_W, MM_H);
+    const nodes = graph?.nodes || [];
+    const items = [];
+
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      const wr = nodeWorldRect(n);
+      const p0 = mm.toMm(wr.x, wr.y);
+      const p1 = mm.toMm(wr.x + wr.w, wr.y + wr.h);
+      const sel = h.sel.nodeIds.includes(n.id);
+      items.push(
+        div()
+          .absolute()
+          .left(Math.round(p0.x))
+          .top(Math.round(p0.y))
+          .w(Math.max(5, Math.round(p1.x - p0.x)))
+          .h(Math.max(3, Math.round(p1.y - p0.y)))
+          .rounded(2)
+          .bg(alpha(familyColor(n.family), sel ? 0.95 : 0.68))
+          .when(sel, el => el.border(1).border_color(WHITE))
+      );
+    }
+
+    items.push(
+      div()
+        .absolute()
+        .left(Math.round(mm.vp.x))
+        .top(Math.round(mm.vp.y))
+        .w(Math.round(mm.vp.w))
+        .h(Math.round(mm.vp.h))
+        .rounded(2)
+        .bg(alpha(CYAN, 0.12))
+        .border(1.5)
+        .border_color(CYAN)
+    );
+
+    return div()
+      .id("mx-minimap")
+      .absolute()
+      .right(14)
+      .bottom(14)
+      .w(MM_W)
+      .h(MM_H)
+      .rounded(8)
+      .bg("#09120de8")
+      .border(1)
+      .border_color(BORDER)
+      .overflow_hidden()
+      .cursor_grab()
+      .on_mouse_down("left", (ev, cx) => {
+        cx.stop_propagation();
+        h.startMinimapDrag(ev, MM_W, MM_H, cx);
+      })
+      .children(items);
+  }
+}
+
+function portJack(size, borderW, col, connected) {
+  return div()
+    .w(size)
+    .h(size)
+    .flex_none()
+    .rounded_full()
+    .bg(connected ? col : "#060b08")
+    .border(borderW)
+    .border_color(col);
+}
+
+function truncate(s, max) {
+  const str = String(s || "");
+  return str.length > max ? str.slice(0, max - 1) + "…" : str;
+}

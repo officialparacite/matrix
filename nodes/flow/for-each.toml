@@ -1,0 +1,47 @@
+version = 1
+id = "for-each"
+name = "for"
+family = "loops"
+effect = "pure"
+summary = "Loop over files or items"
+words = ["for", "loop", "each", "iterate", "files", "glob"]
+
+[ports]
+in = [
+  { id = "items", kind = "list", help = "items or file glob to iterate" },
+]
+out = [
+  { id = "item", kind = "value", help = "current item ($f)" },
+  { id = "status", kind = "status", help = "exit status of loop" },
+]
+
+[bash]
+run = "for {var} in {pattern}; do [ -e \"${var}\" ] || continue; {body}; done"
+
+[ui]
+frame = true
+badge = "{glob_count}"
+
+[[ui.control]]
+field = "pattern"
+label = "items"
+widget = "glob"
+default = "*.log"
+help = "file glob or list to iterate over"
+
+[[ui.control]]
+field = "var"
+label = "var"
+widget = "text"
+default = "f"
+help = "loop variable name"
+
+[[ui.control]]
+field = "body"
+label = "body"
+widget = "text"
+default = "echo \"$f\""
+help = "command run per item"
+
+[exit]
+0 = { means = "loop finished", failed = false }

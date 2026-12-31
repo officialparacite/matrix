@@ -1,0 +1,47 @@
+version = 1
+id = "make-dir"
+name = "mkdir"
+family = "files"
+effect = "changes"
+summary = "Create directory"
+words = ["mkdir", "folder", "dir", "directory", "create", "new", "files"]
+
+[ports]
+in = []
+out = [
+  { id = "out", kind = "stream", help = "stdout" },
+  { id = "status", kind = "status", help = "0 if created or exists" },
+]
+
+[bash]
+run = "mkdir {parents} {path}"
+end_of_options = "--"
+
+[read]
+command = "mkdir"
+flags = { "-p" = "parents", "--parents" = "parents" }
+positional = ["path"]
+end_of_options = "--"
+
+[ui]
+badge = "writes disk"
+
+[[ui.control]]
+field = "path"
+label = "path"
+widget = "file"
+default = "out"
+port = true
+help = "directory path to create"
+
+[[ui.control]]
+field = "parents"
+label = "parents (-p)"
+widget = "switch"
+flag = "-p"
+default = true
+help = "create parent dirs & ignore if exists"
+
+[exit]
+0 = { means = "directory ready", failed = false }
+1 = { means = "failed to create", failed = true }

@@ -1,0 +1,548 @@
+// Theme tokens, signal colors, 4-tier adaptive zoom grid, wire-marquee hit test,
+// minimap projection, and port-highlight helpers for Matrix (zero-leak GPUI painter).
+import { home, settings as hostSettings } from "herdr";
+
+export const BG = "#080d0a";
+export const CANVAS_BG = "#070b09";
+export const HEADER_BG = "#0c1410";
+export const PANEL_BG = "#0e1712";
+export const CARD_BG = "#111b15";
+export const CARD_HEAD = "#16241c";
+export const CARD_SEL = "#1a3126";
+export const RAISED = "#1b2c22";
+export const INPUT_BG = "#08100c";
+export const BORDER = "#22362b";
+export const BORDER_SUBTLE = "#17251d";
+export const BORDER_HI = "#448565";
+export const GRID_FINE = "#0d1611";
+export const GRID_MINOR = "#111d17";
+export const GRID_MAJOR = "#1b2e24";
+
+export const FG = "#ddf7e5";
+export const MUTED = "#92b89d";
+export const DIM = "#5f7f6b";
+export const WHITE = "#f3faf5";
+
+export const CYAN = "#6fe3d3";
+export const AMBER = "#ffb547";
+export const VIOLET = "#b48cff";
+export const GREEN = "#7ee2a0";
+export const RED = "#ff6b6b";
+export const SKY = "#6ec1ff";
+export const ORANGE = "#ff8a5b";
+export const PINK = "#ff8fd1";
+
+export const SIG_COLORS = {
+  stream: CYAN,
+  value: AMBER,
+  list: VIOLET,
+  status: GREEN,
+  stderr: RED,
+  trigger: SKY,
+};
+
+export const FAMILY_COLORS = {
+  io: CYAN,
+  text: GREEN,
+  variables: AMBER,
+  conditions: SKY,
+  loops: VIOLET,
+  files: ORANGE,
+  shell: "#8aa8ff",
+  yours: PINK,
+  // Legacy aliases for any older custom .toml files
+  sources: CYAN,
+  filters: GREEN,
+  math: GREEN,
+  logic: SKY,
+  flow: VIOLET,
+};
+
+export const EFFECT_META = {
+  pure: {
+    label: "pure",
+    color: GREEN,
+    desc: "Safe text transform (stdin -> stdout only) — auto-runs for live preview.",
+  },
+  reads: {
+    label: "reads",
+    color: CYAN,
+    desc: "Reads files from disk — never modifies files; uses pinned output for preview.",
+  },
+  changes: {
+    label: "writes",
+    color: ORANGE,
+    desc: "Modifies files on disk — live preview pauses before this node for safety.",
+  },
+  interactive: {
+    label: "tui",
+    color: VIOLET,
+    desc: "Interactive terminal program — runs only when executed in terminal.",
+  },
+  unknown: {
+    label: "script",
+    color: AMBER,
+    desc: "Arbitrary bash — preview paused unless you toggle 'mark pure'.",
+  },
+};
+
+// Shared state keys (bounded scalars/objects only)
+export const MATRIX_OPEN_KEY = "matrix.open";
+export const MATRIX_DONE_KEY = "matrix.done";
+export const MATRIX_SCRATCH_KEY = "matrix.scratch";
+export const MATRIX_DRAG_KEY = "ram.matrix.drag";
+export const MATRIX_BAR_KEY = "matrix.bar";
+export const KB_TOOK_KEY = "ram.kb.took";
+export const KEY_CONTEXT = "MatrixCanvas";
+export const KEYS_BOUND_KEY = "matrix.keysBound.v2";
+
+export const ICON_MATRIX = "mods/matrix/icons/matrix.svg";
+
+// World micro-grid unit: 1 unit = 16px (matches Rust gw=16 -> 256px, gh=9 -> 144px)
+export const GRID_UNIT = 16;
+export const HIGHLIGHT_RADIUS = 46;
+export const MIN_ZOOM = 0.15;
+export const MAX_ZOOM = 3.0;
+export const MIN_INSP_W = 260;
+export const MAX_INSP_W = 640;
+
+export const BINDINGS = [
+  { keystroke: "escape", action: "matrix.escape", context: KEY_CONTEXT },
+  { keystroke: "ctrl-enter", action: "matrix.run", context: KEY_CONTEXT },
+  { keystroke: "ctrl-z", action: "matrix.undo", context: KEY_CONTEXT },
+  { keystroke: "ctrl-y", action: "matrix.redo", context: KEY_CONTEXT },
+  { keystroke: "ctrl-shift-z", action: "matrix.redo", context: KEY_CONTEXT },
+  { keystroke: "backspace", action: "matrix.backspace", context: KEY_CONTEXT },
+  { keystroke: "delete", action: "matrix.delete", context: KEY_CONTEXT },
+  { keystroke: "ctrl-a", action: "matrix.select_all", context: KEY_CONTEXT },
+  { keystroke: "tab", action: "matrix.toggle_palette", context: KEY_CONTEXT },
+];
+
+export function uiZoom() {
+  try {
+    const z = Number(hostSettings?.()?.zoom ?? 1);
+    return Number.isFinite(z) && z >= 0.4 && z <= 3 ? z : 1;
+  } catch (_) {
+    return 1;
+  }
+}
+
+export function matrixBin() {
+  return `${home()}/.local/bin/matrix-core`;
+}
+
+export function sigColor(kind) {
+  return SIG_COLORS[kind] || CYAN;
+}
+
+export function familyColor(fam) {
+  return FAMILY_COLORS[fam] || CYAN;
+}
+
+export function alpha(hex, a) {
+  const s = String(hex || CYAN).slice(0, 7);
+  const v = Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, "0");
+  return s + v;
+}
+
+export function clamp(v, lo, hi) {
+  return Math.max(lo, Math.min(hi, v));
+}
+
+/**
+ * 4-tier adaptive Bitwig/DAW grid pitch: zooming in reveals sharper grid lines
+ * AND tightens snapping automatically (128px -> 64px -> 32px -> 16px).
+ */
+export function gridSpecForZoom(zoom) {
+  if (zoom >= 1.3) {
+    return { snapUnits: 1, fineUnits: 1, minorUnits: 4, majorUnits: 16, label: "16px" };
+  }
+  if (zoom >= 0.78) {
+    return { snapUnits: 2, fineUnits: 0, minorUnits: 2, majorUnits: 8, label: "32px" };
+  }
+  if (zoom >= 0.38) {
+    return { snapUnits: 4, fineUnits: 0, minorUnits: 4, majorUnits: 16, label: "64px" };
+  }
+  return { snapUnits: 8, fineUnits: 0, minorUnits: 8, majorUnits: 32, label: "128px" };
+}
+
+/**
+ * True 4-quadrant infinite canvas snapping (supports negative world coordinates!).
+ */
+export function snapGridUnits(rawUnits, zoom) {
+  const step = gridSpecForZoom(zoom).snapUnits;
+  return clamp(Math.round(rawUnits / step) * step, -10000, 10000);
+}
+
+export function worldToScreen(wx, wy, cam) {
+  return {
+    x: wx * cam.zoom + cam.panX,
+    y: wy * cam.zoom + cam.panY,
+  };
+}
+
+export function screenToWorld(sx, sy, cam) {
+  return {
+    x: (sx - cam.panX) / cam.zoom,
+    y: (sy - cam.panY) / cam.zoom,
+  };
+}
+
+export function nodeWorldRect(node) {
+  return {
+    x: node.gx * GRID_UNIT,
+    y: node.gy * GRID_UNIT,
+    w: Math.max(14, node.gw || 16) * GRID_UNIT,
+    h: Math.max(8, node.gh || 9) * GRID_UNIT,
+  };
+}
+
+export function nodeScreenRect(node, cam) {
+  const r = nodeWorldRect(node);
+  return {
+    x: r.x * cam.zoom + cam.panX,
+    y: r.y * cam.zoom + cam.panY,
+    w: r.w * cam.zoom,
+    h: r.h * cam.zoom,
+  };
+}
+
+export function staticPortsForNode(node, side) {
+  return side === "in" ? (node.ports_in || []) : (node.ports_out || []);
+}
+
+/**
+ * Exact screen-space center of a port jack under Bitwig uniform 2D vector scaling.
+ * Matches `CanvasView.renderNodeCard` proportions 1:1 at every zoom (15%–300%).
+ */
+export function portScreenPos(node, portId, side, cam) {
+  const z = cam.zoom;
+  const rect = nodeScreenRect(node, cam);
+  const list = staticPortsForNode(node, side);
+  let idx = list.findIndex(p => p.id === portId);
+  if (idx < 0) idx = 0;
+  const topInsetH = 7.5 * z;
+  const headerH = 27 * z;
+  const footerH = 20 * z;
+  const bodyH = Math.max(4, rect.h - topInsetH - headerH - footerH);
+  const count = Math.max(1, list.length);
+  const y = rect.y + topInsetH + headerH + ((idx + 0.5) / count) * bodyH;
+  const inset = 11.5 * z;
+  const x = side === "in" ? rect.x + inset : rect.x + rect.w - inset;
+  return { x, y };
+}
+
+export function kindsCompatible(outKind, inKind) {
+  if (outKind === inKind) return true;
+  if (outKind === "stream" && inKind === "value") return true;
+  if (outKind === "status" && inKind === "trigger") return true;
+  if (outKind === "stderr" && inKind === "stream") return true;
+  return false;
+}
+
+export function isForbiddenPair(graph, fromNodeId, toNodeId) {
+  if (!graph || fromNodeId === toNodeId) return true;
+  const pairs = graph.snap_rules?.forbidden_pairs;
+  if (!Array.isArray(pairs)) return false;
+  for (let i = 0; i < pairs.length; i++) {
+    const pair = pairs[i];
+    if (pair[0] === fromNodeId && pair[1] === toNodeId) return true;
+  }
+  return false;
+}
+
+export function findPortHighlightTarget(graph, cam, sx, sy, opts) {
+  if (!graph || !Array.isArray(graph.nodes)) return null;
+  const {
+    wantSide,
+    sourceKindsIn,
+    sourceKindsOut,
+    wireKind,
+    excludeNodeId,
+    fromNodeForCycle,
+    toNodeForCycle,
+  } = opts || {};
+
+  let best = null;
+  let bestDist = HIGHLIGHT_RADIUS;
+
+  for (let ni = 0; ni < graph.nodes.length; ni++) {
+    const n = graph.nodes[ni];
+    if (excludeNodeId != null && n.id === excludeNodeId) continue;
+
+    const checkSide = side => {
+      if (wantSide !== "either" && wantSide !== side) return;
+      const ports = staticPortsForNode(n, side);
+      for (let pi = 0; pi < ports.length; pi++) {
+        const p = ports[pi];
+        if (wireKind) {
+          if (side === "in") {
+            if (!kindsCompatible(wireKind, p.kind)) continue;
+            if (fromNodeForCycle != null && isForbiddenPair(graph, fromNodeForCycle, n.id)) continue;
+          } else {
+            if (!kindsCompatible(p.kind, wireKind)) continue;
+            if (toNodeForCycle != null && isForbiddenPair(graph, n.id, toNodeForCycle)) continue;
+          }
+        } else {
+          if (side === "out") {
+            const ok = (sourceKindsIn || []).some(k => kindsCompatible(p.kind, k));
+            if (!ok) continue;
+            if (excludeNodeId != null && isForbiddenPair(graph, n.id, excludeNodeId)) continue;
+          } else {
+            const ok = (sourceKindsOut || []).some(k => kindsCompatible(k, p.kind));
+            if (!ok) continue;
+            if (excludeNodeId != null && isForbiddenPair(graph, excludeNodeId, n.id)) continue;
+          }
+        }
+        const pos = portScreenPos(n, p.id, side, cam);
+        const d = Math.hypot(pos.x - sx, pos.y - sy);
+        if (d < bestDist) {
+          bestDist = d;
+          best = { node: n, port: p, side, x: pos.x, y: pos.y };
+        }
+      }
+    };
+
+    checkSide("out");
+    checkSide("in");
+  }
+  return best;
+}
+
+export function bezierPointAndTangent(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t) {
+  const u = 1 - t;
+  const tt = t * t;
+  const uu = u * u;
+  const uuu = uu * u;
+  const ttt = tt * t;
+  const x = uuu * x0 + 3 * uu * t * c1x + 3 * u * tt * c2x + ttt * x1;
+  const y = uuu * y0 + 3 * uu * t * c1y + 3 * u * tt * c2y + ttt * y1;
+  const dx = 3 * uu * (c1x - x0) + 6 * u * t * (c2x - c1x) + 3 * tt * (x1 - c2x);
+  const dy = 3 * uu * (c1y - y0) + 6 * u * t * (c2y - c1y) + 3 * tt * (y1 - c2y);
+  return { x, y, dx, dy };
+}
+
+export function wireControlPoints(p0, p1) {
+  const dx = Math.abs(p1.x - p0.x);
+  const bend = Math.max(42, Math.min(200, dx * 0.48));
+  return {
+    c1x: p0.x + bend,
+    c1y: p0.y,
+    c2x: p1.x - bend,
+    c2y: p1.y,
+  };
+}
+
+export function hitTestWire(graph, cam, px, py) {
+  if (!graph || !Array.isArray(graph.wires)) return null;
+  const nodeById = new Map();
+  for (let i = 0; i < (graph.nodes || []).length; i++) {
+    nodeById.set(graph.nodes[i].id, graph.nodes[i]);
+  }
+  let best = null;
+  let bestDist = 12;
+  for (let wi = 0; wi < graph.wires.length; wi++) {
+    const w = graph.wires[wi];
+    const fn = nodeById.get(w.from_node);
+    const tn = nodeById.get(w.to_node);
+    if (!fn || !tn) continue;
+    const p0 = portScreenPos(fn, w.from_port, "out", cam);
+    const p1 = portScreenPos(tn, w.to_port, "in", cam);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    for (let s = 1; s <= 15; s++) {
+      const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 16);
+      const d = Math.hypot(pt.x - px, pt.y - py);
+      if (d < bestDist) {
+        bestDist = d;
+        best = w;
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Compute marquee hit-test: returns `{ nodeIds, wireIds }`.
+ * Supports WIRE-ONLY marquee selection when dragging across wires without touching any node!
+ */
+export function marqueeHitTest(graph, cam, x0, y0, x1, y1) {
+  const nodes = graph?.nodes || [];
+  const wires = graph?.wires || [];
+  const nodeById = new Map();
+  const hitNodes = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    nodeById.set(n.id, n);
+    const r = nodeScreenRect(n, cam);
+    if (r.x + r.w >= x0 && r.x <= x1 && r.y + r.h >= y0 && r.y <= y1) {
+      hitNodes.push(n.id);
+    }
+  }
+  const hitSet = new Set(hitNodes);
+  const hitWires = [];
+  for (let i = 0; i < wires.length; i++) {
+    const w = wires[i];
+    if (hitSet.size > 0 && (hitSet.has(w.from_node) || hitSet.has(w.to_node))) {
+      hitWires.push(w.id);
+      continue;
+    }
+    const fn = nodeById.get(w.from_node);
+    const tn = nodeById.get(w.to_node);
+    if (!fn || !tn) continue;
+    const p0 = portScreenPos(fn, w.from_port, "out", cam);
+    const p1 = portScreenPos(tn, w.to_port, "in", cam);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    let prev = p0;
+    let touched = false;
+    for (let s = 1; s <= 20; s++) {
+      const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 20);
+      if (segmentIntersectsRect(prev.x, prev.y, pt.x, pt.y, x0, y0, x1, y1)) {
+        touched = true;
+        break;
+      }
+      prev = pt;
+    }
+    if (touched) hitWires.push(w.id);
+  }
+  return { nodeIds: hitNodes, wireIds: hitWires };
+}
+
+function segmentIntersectsRect(ax, ay, bx, by, x0, y0, x1, y1) {
+  if (Math.max(ax, bx) < x0 || Math.min(ax, bx) > x1 || Math.max(ay, by) < y0 || Math.min(ay, by) > y1) {
+    return false;
+  }
+  if ((ax >= x0 && ax <= x1 && ay >= y0 && ay <= y1) || (bx >= x0 && bx <= x1 && by >= y0 && by <= y1)) {
+    return true;
+  }
+  // Sample midpoint and quarters for fast reliable intersection
+  for (const t of [0.25, 0.5, 0.75]) {
+    const px = ax + (bx - ax) * t;
+    const py = ay + (by - ay) * t;
+    if (px >= x0 && px <= x1 && py >= y0 && py <= y1) return true;
+  }
+  return false;
+}
+
+/**
+ * Shared projection math for the live interactive Viewport Minimap.
+ */
+export function minimapGeometry(graph, cam, canvasSize, mmW, mmH) {
+  const vw = Math.max(200, canvasSize.w || 960);
+  const vh = Math.max(150, canvasSize.h || 520);
+  const viewW0 = -cam.panX / cam.zoom;
+  const viewH0 = -cam.panY / cam.zoom;
+  const viewW1 = (vw - cam.panX) / cam.zoom;
+  const viewH1 = (vh - cam.panY) / cam.zoom;
+
+  let minX = viewW0, minY = viewH0, maxX = viewW1, maxY = viewH1;
+  const nodes = graph?.nodes || [];
+  for (let i = 0; i < nodes.length; i++) {
+    const r = nodeWorldRect(nodes[i]);
+    if (r.x < minX) minX = r.x;
+    if (r.y < minY) minY = r.y;
+    if (r.x + r.w > maxX) maxX = r.x + r.w;
+    if (r.y + r.h > maxY) maxY = r.y + r.h;
+  }
+  const pad = 160;
+  minX -= pad;
+  minY -= pad;
+  maxX += pad;
+  maxY += pad;
+  const spanX = Math.max(400, maxX - minX);
+  const spanY = Math.max(260, maxY - minY);
+  const innerW = mmW - 12;
+  const innerH = mmH - 12;
+  const scale = Math.min(innerW / spanX, innerH / spanY);
+  const offX = 6 + (innerW - spanX * scale) / 2;
+  const offY = 6 + (innerH - spanY * scale) / 2;
+  const toMm = (wx, wy) => ({
+    x: offX + (wx - minX) * scale,
+    y: offY + (wy - minY) * scale,
+  });
+  const fromMm = (mx, my) => ({
+    wx: minX + (mx - offX) / scale,
+    wy: minY + (my - offY) / scale,
+  });
+  const vp0 = toMm(viewW0, viewH0);
+  const vp1 = toMm(viewW1, viewH1);
+  return {
+    toMm,
+    fromMm,
+    scale,
+    vp: {
+      x: vp0.x,
+      y: vp0.y,
+      w: Math.max(10, vp1.x - vp0.x),
+      h: Math.max(8, vp1.y - vp0.y),
+    },
+  };
+}
+
+export function arrowTriangle(x, y, dx, dy, size) {
+  const len = Math.hypot(dx, dy) || 1;
+  const ux = dx / len;
+  const uy = dy / len;
+  const px = -uy;
+  const py = ux;
+  return [
+    [x + ux * size * 0.8, y + uy * size * 0.8],
+    [x - ux * size * 0.9 + px * size * 0.58, y - uy * size * 0.9 + py * size * 0.58],
+    [x - ux * size * 0.9 - px * size * 0.58, y - uy * size * 0.9 - py * size * 0.58],
+  ];
+}
+
+const B64_ALPH = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+
+export function encodeB64UrlUtf8(str) {
+  const bytes = [];
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    let cp = s.charCodeAt(i);
+    if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < s.length) {
+      const lo = s.charCodeAt(++i);
+      cp = 0x10000 + ((cp - 0xd800) << 10) + (lo - 0xdc00);
+    }
+    if (cp < 0x80) bytes.push(cp);
+    else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i], b = i + 1 < bytes.length ? bytes[i + 1] : 0, c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    const tri = (a << 16) | (b << 8) | c;
+    out += B64_ALPH[(tri >> 18) & 63] + B64_ALPH[(tri >> 12) & 63];
+    if (i + 1 < bytes.length) out += B64_ALPH[(tri >> 6) & 63];
+    if (i + 2 < bytes.length) out += B64_ALPH[tri & 63];
+  }
+  return out;
+}
+
+export function decodeB64UrlUtf8(b64) {
+  const s = String(b64 || "").replace(/=+$/, "");
+  const bytes = [];
+  let buf = 0, bits = 0;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i] === "+" ? "-" : s[i] === "/" ? "_" : s[i];
+    const v = B64_ALPH.indexOf(ch);
+    if (v < 0) continue;
+    buf = (buf << 6) | v;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      bytes.push((buf >> bits) & 0xff);
+    }
+  }
+  let out = "";
+  for (let i = 0; i < bytes.length; ) {
+    const b0 = bytes[i++];
+    if (b0 < 0x80) out += String.fromCharCode(b0);
+    else if ((b0 & 0xe0) === 0xc0) out += String.fromCharCode(((b0 & 0x1f) << 6) | (bytes[i++] & 0x3f));
+    else if ((b0 & 0xf0) === 0xe0) out += String.fromCharCode(((b0 & 0x0f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f));
+    else {
+      const cp = (((b0 & 0x07) << 18) | ((bytes[i++] & 0x3f) << 12) | ((bytes[i++] & 0x3f) << 6) | (bytes[i++] & 0x3f)) - 0x10000;
+      out += String.fromCharCode(0xd800 + (cp >> 10), 0xdc00 + (cp & 0x3ff));
+    }
+  }
+  return out;
+}

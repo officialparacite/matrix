@@ -1,0 +1,259 @@
+//! Safe bash argument, glob, and identifier quoting helpers.
+//!
+//! Verified by property tests against real `bash` (`printf '[%s]\n'`).
+use std::path::Path;
+
+/// Characters that need no quoting in bash arguments.
+fn is_bare_safe(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'=' | b':' | b',' | b'@' | b'%' | b'+' | b'-')
+}
+
+/// Returns true if `s` contains any ASCII/C1 control char or Unicode line separator.
+pub fn has_control_chars(s: &str) -> bool {
+    s.chars().any(|c| {
+        let u = c as u32;
+        u < 0x20 || (0x7f..=0x9f).contains(&u) || u == 0x2028 || u == 0x2029
+    })
+}
+
+/// Quote a single bash argument so bash always passes `s` verbatim as one argument.
+pub fn quote_arg(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    if s.bytes().all(is_bare_safe) {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+/// Quote a path/glob field: keeps leading `~/`, `/` separators, and wildcard runs (`*`, `?`, `[...]`)
+/// bare so bash still expands them, while single-quoting spaces & metacharacters in each segment.
+/// Example: `my logs/*.log` -> `'my logs'/*.log`
+pub fn quote_glob(s: &str) -> String {
+    if s.is_empty() {
+        return "''".to_string();
+    }
+    let mut rest = s;
+    let mut out = String::with_capacity(s.len() + 4);
+    if let Some(after) = rest.strip_prefix("~/") {
+        out.push_str("~/");
+        rest = after;
+    }
+    for (idx, part) in rest.split('/').enumerate() {
+        if idx > 0 {
+            out.push('/');
+        }
+        if !part.is_empty() {
+            quote_glob_component(part, &mut out);
+        }
+    }
+    if out.is_empty() {
+        "''".to_string()
+    } else {
+        out
+    }
+}
+
+fn quote_glob_component(part: &str, out: &mut String) {
+    let bytes = part.as_bytes();
+    let mut i = 0;
+    let mut seg_start = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'*' || b == b'?' {
+            if i > seg_start {
+                out.push_str(&quote_arg(&part[seg_start..i]));
+            }
+            out.push(b as char);
+            i += 1;
+            seg_start = i;
+        } else if b == b'[' {
+            if let Some(rel_close) = part[i + 1..].find(']') {
+                let close = i + 1 + rel_close;
+                let inner = &part[i + 1..close];
+                // Only treat as glob bracket if free of whitespace/quotes/control chars
+                if !inner.is_empty()
+                    && !inner
+                        .chars()
+                        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '`' | '\\'))
+                {
+                    if i > seg_start {
+                        out.push_str(&quote_arg(&part[seg_start..i]));
+                    }
+                    out.push_str(&part[i..=close]);
+                    i = close + 1;
+                    seg_start = i;
+                    continue;
+                }
+            }
+            i += 1;
+        } else {
+            i += 1;
+        }
+    }
+    if seg_start < bytes.len() {
+        out.push_str(&quote_arg(&part[seg_start..]));
+    }
+}
+
+/// True when an argument starts with `-` and needs `--` before it.
+pub fn needs_end_of_options(s: &str) -> bool {
+    s.starts_with('-')
+}
+
+/// True when `s` is a valid bash identifier (`[A-Za-z_][A-Za-z0-9_]*`).
+pub fn is_valid_ident(s: &str) -> bool {
+    let mut chars = s.chars();
+    match chars.next() {
+        Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+            chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        }
+        _ => false,
+    }
+}
+
+/// Sanitize a script/node filename stem to safe ASCII `[a-z0-9_-]`.
+pub fn sanitize_slug(s: &str, fallback: &str) -> String {
+    let mut out = String::new();
+    for ch in s.chars() {
+        let low = ch.to_ascii_lowercase();
+        if low.is_ascii_alphanumeric() || low == '-' || low == '_' {
+            out.push(low);
+        } else if (low.is_whitespace() || low == '.' || low == '/') && !out.ends_with('-') && !out.is_empty() {
+            out.push('-');
+        }
+        if out.len() >= 48 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('-').to_string();
+    if trimmed.is_empty() {
+        fallback.to_string()
+    } else {
+        trimmed
+    }
+}
+
+/// Simple safe glob expansion counter (never runs shell / `$(...)`) for Read/For-each badges.
+/// Handles common `dir/*.ext`, `*.ext`, or single existing file paths.
+pub fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {
+    let pat = pattern.trim();
+    if pat.is_empty() || pat.contains("$(") || pat.contains('`') || has_control_chars(pat) {
+        return None;
+    }
+    let expanded = if let Some(rest) = pat.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            format!("{home}/{rest}")
+        } else {
+            pat.to_string()
+        }
+    } else {
+        pat.to_string()
+    };
+    let path = if Path::new(&expanded).is_absolute() {
+        std::path::PathBuf::from(&expanded)
+    } else {
+        Path::new(cwd).join(&expanded)
+    };
+    if !expanded.contains('*') && !expanded.contains('?') {
+        return Some(if path.exists() { 1 } else { 0 });
+    }
+    let parent = path.parent()?;
+    let file_pat = path.file_name()?.to_str()?;
+    let entries = std::fs::read_dir(parent).ok()?;
+    let mut count = 0usize;
+    for entry in entries.flatten().take(4096) {
+        if let Some(name) = entry.file_name().to_str() {
+            if name.starts_with('.') && !file_pat.starts_with('.') {
+                continue;
+            }
+            if wildcard_match(file_pat, name) {
+                count += 1;
+            }
+        }
+    }
+    Some(count)
+}
+
+fn wildcard_match(pat: &str, text: &str) -> bool {
+    let p: Vec<char> = pat.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let (mut star_p, mut star_t) = (None, 0);
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star_p = Some(pi);
+            star_t = ti;
+            pi += 1;
+        } else if let Some(sp) = star_p {
+            pi = sp + 1;
+            star_t += 1;
+            ti = star_t;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn quote_arg_basics_and_real_bash_roundtrip() {
+        let cases = [
+            "",
+            "simple",
+            "my logs",
+            "it's a 'quoted' test",
+            "-n",
+            "*.log",
+            "$HOME $(whoami) `id`",
+            "line1\nline2",
+            "unicode 🚀 café",
+            "   trailing spaces   ",
+        ];
+        for s in cases {
+            let q = quote_arg(s);
+            let script = format!("printf -- '[%s]' {q}");
+            let out = Command::new("bash").arg("-c").arg(&script).output().expect("bash");
+            assert!(out.status.success(), "bash failed for {s:?}: {script}");
+            assert_eq!(String::from_utf8_lossy(&out.stdout), format!("[{s}]"));
+        }
+    }
+
+    #[test]
+    fn quote_glob_preserves_wildcards_and_tilde() {
+        assert_eq!(quote_glob("my logs/*.log"), "'my logs'/*.log");
+        assert_eq!(quote_glob("~/my logs/a?.txt"), "~/'my logs'/a?.txt");
+        assert_eq!(quote_glob("a b/[0-9]*.log"), "'a b'/[0-9]*.log");
+        assert_eq!(quote_glob("plain.txt"), "plain.txt");
+    }
+
+    #[test]
+    fn control_chars_rejected() {
+        assert!(has_control_chars("foo\nbar"));
+        assert!(has_control_chars("foo\x1bbar"));
+        assert!(has_control_chars("foo\u{2028}bar"));
+        assert!(!has_control_chars("my logs/*.log"));
+    }
+}

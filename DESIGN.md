@@ -920,3 +920,10 @@ These come from the owner's saved notes, named in quotes. Read the notes before 
   - A comment on its own line after `cmd |` and a line break, after `cmd &&` and a line break, or inside a `for` loop's body runs the same as without it.
 - **bash on Linux** (repology.org): Debian 12 has 5.2.15 and Debian 13 has 5.2.37; Ubuntu 22.04 has 5.1, 24.04 has 5.2.21 and 26.04 has 5.3; RHEL 8 has 4.4.20 and RHEL 9 has 5.1.8.
 - **Timing** (the agent's sandboxed shell): starting bash took about 12 ms, and the example pipeline about 26 ms. Starting rift takes about 6 ms.
+- **Phase 0 Render Probe (Linux, Herdr 0.1.21, 4 retained nested views: `PaletteView`, `CanvasView`, `OverlayView`, `InspectorView`, 300 nodes + 220 directional cubic Bézier `paint_path` cords):**
+  - `PaletteView` (4×3 category grid + scaled miniature cards with ports): p50 0 ms, p95 0 ms, max 0 ms.
+  - `CanvasView` at 100% zoom (viewport-culled full cards + cords): p50 4 ms, p95 12 ms, max 12 ms.
+  - `CanvasView` at 45% zoom LOD (all 300 nodes + 220 cords): p50 7 ms, p95 10 ms, max 10 ms.
+  - `OverlayView` during 60 FPS drag (moving cord + `[○]` reticle + ghost card): p50 0 ms, p95 1 ms, max 1 ms (0 `CanvasView` repaints during 30 drag frames).
+  - `InspectorView`: p50 0 ms, p95 0 ms, max 0 ms.
+  - Notes: `window.paint_path` uses the global `window` object (`render(cx)` receives `cx`); wrap each retained nested `Entity` in a sized `div()` wrapper (`flex_none()` or `.absolute().size_full()`).

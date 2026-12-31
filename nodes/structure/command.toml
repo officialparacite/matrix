@@ -1,0 +1,32 @@
+version = 1
+id = "command"
+name = "Command"
+family = "shell"
+effect = "unknown"
+summary = "Any bash command without a dedicated node file."
+words = ["command", "cmd", "exec", "run", "raw"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "stdin" },
+]
+out = [
+  { id = "out", kind = "stream", help = "stdout" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "{raw}"
+
+[ui]
+badge = "raw cmd"
+
+[[ui.control]]
+field = "raw"
+label = "cmd"
+widget = "text"
+default = "cat"
+help = "exact bash command text"
+
+[exit]
+0 = { means = "ok", failed = false }

@@ -1,0 +1,49 @@
+version = 1
+id = "save-copy"
+name = "tee"
+family = "io"
+effect = "changes"
+summary = "Save copy & pass through"
+words = ["tee", "save", "write", "copy", "file", "log", "io"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "lines to save and forward" },
+]
+out = [
+  { id = "out", kind = "stream", help = "same lines passed through" },
+  { id = "status", kind = "status", help = "0 if written cleanly" },
+]
+
+[bash]
+run = "tee {append} {file}"
+end_of_options = "--"
+
+[read]
+command = "tee"
+flags = { "-a" = "append", "--append" = "append" }
+positional = ["file"]
+end_of_options = "--"
+
+[ui]
+badge = "writes disk"
+
+[[ui.control]]
+field = "file"
+label = "file"
+widget = "file"
+default = "out.txt"
+port = true
+help = "destination file path"
+
+[[ui.control]]
+field = "append"
+label = "append"
+widget = "switch"
+flag = "-a"
+default = false
+help = "append instead of overwriting"
+
+[exit]
+0 = { means = "saved copy", failed = false }
+1 = { means = "write failed", failed = true }

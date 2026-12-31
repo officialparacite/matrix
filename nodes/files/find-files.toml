@@ -1,0 +1,47 @@
+version = 1
+id = "find-files"
+name = "find"
+family = "files"
+effect = "reads"
+summary = "Search files by name"
+words = ["find", "files", "search", "glob", "folder", "dir", "walk", "ls"]
+
+[ports]
+in = []
+out = [
+  { id = "out", kind = "stream", help = "matching file paths" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "find {dir} -name {pattern}"
+
+[ui]
+badge = "file list"
+
+[[ui.control]]
+field = "dir"
+label = "dir"
+widget = "file"
+default = "."
+port = true
+help = "starting directory"
+
+[[ui.control]]
+field = "pattern"
+label = "name"
+widget = "text"
+default = "*.log"
+port = true
+help = "filename glob pattern (quoted for find -name)"
+
+[[ui.control]]
+field = "files_only"
+label = "files only"
+widget = "switch"
+flag = "-type f"
+default = false
+help = "match regular files only (-type f)"
+
+[exit]
+0 = { means = "search ok", failed = false }

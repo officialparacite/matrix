@@ -1,0 +1,35 @@
+version = 1
+id = "top-errors"
+name = "top-errors"
+family = "yours"
+effect = "pure"
+summary = "Rank top error tokens"
+words = ["top", "errors", "rank", "uniq", "awk", "sort", "head", "custom"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "log lines coming in" },
+]
+out = [
+  { id = "out", kind = "stream", help = "ranked frequency lines" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "awk '{print $3}' | sort | uniq -c | sort -nr | head -n {limit}"
+
+[ui]
+badge = "{lines} groups"
+
+[[ui.control]]
+field = "limit"
+label = "limit"
+widget = "stepper"
+default = 5
+min = 1
+max = 500
+port = true
+help = "maximum number of ranked groups to return"
+
+[exit]
+0 = { means = "ranked ok", failed = false }

@@ -1,0 +1,53 @@
+version = 1
+id = "sort-lines"
+name = "sort"
+family = "text"
+effect = "pure"
+summary = "Sort & deduplicate lines"
+words = ["sort", "order", "unique", "uniq", "dedupe", "numeric", "reverse", "text"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "lines to sort" },
+]
+out = [
+  { id = "out", kind = "stream", help = "sorted lines" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "sort {unique} {reverse} {numeric}"
+
+[read]
+command = "sort"
+flags = { "-u" = "unique", "--unique" = "unique", "-r" = "reverse", "--reverse" = "reverse", "-n" = "numeric", "--numeric-sort" = "numeric" }
+
+[ui]
+badge = "{lines} lines"
+
+[[ui.control]]
+field = "unique"
+label = "unique"
+widget = "switch"
+flag = "-u"
+default = false
+help = "remove duplicate lines (-u)"
+
+[[ui.control]]
+field = "reverse"
+label = "reverse"
+widget = "switch"
+flag = "-r"
+default = false
+help = "descending order (-r)"
+
+[[ui.control]]
+field = "numeric"
+label = "numeric"
+widget = "switch"
+flag = "-n"
+default = false
+help = "compare numbers (-n)"
+
+[exit]
+0 = { means = "sorted", failed = false }

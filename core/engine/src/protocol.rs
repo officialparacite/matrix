@@ -1,0 +1,362 @@
+//! UI-agnostic command & view-model protocol for `matrix-engine`.
+//!
+//! Any frontend (Herdr GPUI mod, standalone Rust GPUI/Iced/egui, Qt, or web)
+//! dispatches discrete `MatrixCommand`s and paints the returned `GraphView`.
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionMode {
+    Block,
+    Scratch,
+    File,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortSide {
+    In,
+    Out,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PortKind {
+    Stream,
+    Value,
+    List,
+    Status,
+    Stderr,
+    Trigger,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NodeEffect {
+    Pure,
+    Reads,
+    Changes,
+    Interactive,
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WireRole {
+    Pipe,
+    Capture,
+    List,
+    TriggerOk,
+    TriggerFail,
+    Stderr,
+    StderrMerge,
+}
+
+/// Discrete semantic commands sent on user actions (never on 60 Hz PointerMove).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum MatrixCommand {
+    OpenSession {
+        session_id: String,
+        mode: SessionMode,
+        cwd: String,
+        #[serde(default)]
+        cmd: Option<String>,
+        #[serde(default)]
+        file: Option<String>,
+        #[serde(default)]
+        spool_path: Option<String>,
+        #[serde(default)]
+        edited_stage: bool,
+        /// When true (e.g. opening a file or complex multi-statement block),
+        /// start wrapped in a single Script node that the user can Split/Zoom into.
+        #[serde(default)]
+        start_collapsed: bool,
+    },
+    GetView,
+    DropNodeOnCanvas {
+        node_type: String,
+        gx: i32,
+        gy: i32,
+    },
+    DropNodeOnPort {
+        node_type: String,
+        target_node: u32,
+        target_port: String,
+        target_side: PortSide,
+        #[serde(default)]
+        gx: Option<i32>,
+        #[serde(default)]
+        gy: Option<i32>,
+    },
+    MoveNode {
+        node_id: u32,
+        gx: i32,
+        gy: i32,
+    },
+    MoveNodeOntoPort {
+        node_id: u32,
+        target_node: u32,
+        target_port: String,
+        target_side: PortSide,
+        #[serde(default)]
+        gx: Option<i32>,
+        #[serde(default)]
+        gy: Option<i32>,
+    },
+    Connect {
+        from_node: u32,
+        from_port: String,
+        to_node: u32,
+        to_port: String,
+    },
+    MoveWire {
+        wire_id: u32,
+        to_node: u32,
+        to_port: String,
+    },
+    DisconnectWire {
+        wire_id: u32,
+    },
+    DeleteSelection {
+        #[serde(default)]
+        node_ids: Vec<u32>,
+        #[serde(default)]
+        wire_ids: Vec<u32>,
+    },
+    SetField {
+        node_id: u32,
+        field: String,
+        value: Value,
+    },
+    SplitScript {
+        node_id: u32,
+    },
+    CollapseToScript {
+        node_ids: Vec<u32>,
+    },
+    ParseBashLine {
+        text: String,
+        #[serde(default)]
+        commit: bool,
+    },
+    SaveAsNode {
+        #[serde(default)]
+        node_ids: Vec<u32>,
+        #[serde(default)]
+        script_node_id: Option<u32>,
+        name: String,
+        #[serde(default)]
+        family: Option<String>,
+        #[serde(default)]
+        project_only: bool,
+    },
+    SaveNodeConfig {
+        node_type: String,
+        toml: String,
+        #[serde(default)]
+        project_only: bool,
+    },
+    DuplicateFactoryNode {
+        node_type: String,
+    },
+    ResetFactoryNode {
+        node_type: String,
+    },
+    DeleteUserNode {
+        node_type: String,
+    },
+    Undo,
+    Redo,
+    RunPreview,
+    WriteScratch {
+        #[serde(default)]
+        name: Option<String>,
+    },
+    CloseSession,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PortView {
+    pub id: String,
+    pub side: PortSide,
+    pub kind: PortKind,
+    pub label: String,
+    pub help: String,
+    pub connected: bool,
+    /// When false, shown cleanly on hover/drag unless connected (keeps cards compact).
+    pub visible_default: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ControlView {
+    pub field: String,
+    pub label: String,
+    pub widget: String, // text | glob | switch | stepper | select | file
+    pub value: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub min: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max: Option<i64>,
+    #[serde(default)]
+    pub has_port: bool,
+    #[serde(default)]
+    pub wired: bool,
+    pub help: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeView {
+    pub id: u32,
+    pub node_type: String,
+    pub name: String,
+    pub summary: String,
+    pub family: String,
+    pub effect: NodeEffect,
+    pub gx: i32,
+    pub gy: i32,
+    pub gw: i32,
+    pub gh: i32,
+    pub bash: String,
+    pub ports_in: Vec<PortView>,
+    pub ports_out: Vec<PortView>,
+    pub controls: Vec<ControlView>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hero_value: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pin_label: Option<String>,
+    pub is_frame: bool,
+    pub can_split: bool,
+    pub is_user_node: bool,
+    pub can_delete: bool,
+    #[serde(default)]
+    pub has_factory_default: bool,
+    #[serde(default)]
+    pub is_factory_override: bool,
+    pub toml_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WireView {
+    pub id: u32,
+    pub from_node: u32,
+    pub from_port: String,
+    pub to_node: u32,
+    pub to_port: String,
+    pub kind: PortKind,
+    pub role: WireRole,
+    pub split_fanout: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub badge: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PalettePortHint {
+    pub kind: PortKind,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaletteNodeView {
+    pub node_type: String,
+    pub name: String,
+    pub family: String,
+    pub effect: NodeEffect,
+    pub summary: String,
+    #[serde(default)]
+    pub words: Vec<String>,
+    pub cmd_hint: String,
+    pub ports_in: Vec<PortKind>,
+    pub ports_out: Vec<PortKind>,
+    #[serde(default)]
+    pub ports_in_info: Vec<PalettePortHint>,
+    #[serde(default)]
+    pub ports_out_info: Vec<PalettePortHint>,
+    pub mini_widget: String, // text_toggle | stepper | big_num | file | frame | code
+    pub sample: String,
+    pub is_user_node: bool,
+    pub can_delete: bool,
+    #[serde(default)]
+    pub has_factory_default: bool,
+    #[serde(default)]
+    pub is_factory_override: bool,
+    pub toml_source: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PaletteCategory {
+    pub id: String,
+    pub label: String,
+    pub nodes: Vec<PaletteNodeView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SnapRules {
+    /// Forbidden `(from_node, to_node)` pairs that would close an instant cycle.
+    pub forbidden_pairs: Vec<(u32, u32)>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NodeScope {
+    pub in_lines: usize,
+    pub out_lines: usize,
+    pub in_head: Vec<String>,
+    pub out_head: Vec<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    pub status_text: String,
+    pub pinned: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Diagnostic {
+    pub severity: String, // "error" | "warn"
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<u32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GuardRailSummary {
+    pub mutating_nodes: Vec<String>,
+    pub files: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScratchInfo {
+    pub path: String,
+    pub name: String,
+    pub mode: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GraphView {
+    pub rev: u64,
+    pub session_id: String,
+    pub mode: SessionMode,
+    pub title: String,
+    pub cwd: String,
+    pub bash: String,
+    pub palette: Vec<PaletteCategory>,
+    pub nodes: Vec<NodeView>,
+    pub wires: Vec<WireView>,
+    pub snap_rules: SnapRules,
+    pub scopes: HashMap<u32, NodeScope>,
+    pub problems: Vec<Diagnostic>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub guard_rail: Option<GuardRailSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scratch: Option<ScratchInfo>,
+    pub can_undo: bool,
+    pub can_redo: bool,
+}
