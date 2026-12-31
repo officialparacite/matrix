@@ -156,6 +156,10 @@ pub enum MatrixCommand {
     ToggleBypass {
         node_id: u32,
     },
+    SetBypass {
+        node_ids: Vec<u32>,
+        bypassed: bool,
+    },
     RunInMatrix {
         #[serde(default)]
         force: bool,

@@ -418,17 +418,27 @@ def test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp):
     v = run_cmd(sid, {"op": "duplicate_selection", "node_ids": [probe_n["id"]]})
     assert len(v["nodes"]) == before_n + 1
 
-    # Run inside Matrix (`run_in_matrix`) + Module Bypass (`toggle_bypass`) + Run-to-Run Diff!
+    # Run inside Matrix (`run_in_matrix`) + Group Mute (`set_bypass`) + Tight Flush Placement + Run-to-Run Diff!
     v = run_cmd(sid, {"op": "run_in_matrix", "force": False})
     assert v.get("last_run") and v["last_run"]["exit_code"] == 0 and v["last_run"]["stdout_lines"] == ["live_oscilloscope_ok"], v.get("last_run")
-    v = run_cmd(sid, {"op": "toggle_bypass", "node_id": grep_n["id"]})
+    echo_n = v["nodes"][0]
+    flush_x = echo_n["gx"] + echo_n["gw"]
+    v = run_cmd(sid, {"op": "move_node", "node_id": probe_n["id"], "gx": flush_x, "gy": echo_n["gy"]})
+    echo_after = next(n for n in v["nodes"] if n["id"] == echo_n["id"])
+    probe_after = next(n for n in v["nodes"] if n["id"] == probe_n["id"])
+    assert (echo_after["gx"], echo_after["gy"]) == (echo_n["gx"], echo_n["gy"]), "flush placement must NOT push neighbor!"
+    assert (probe_after["gx"], probe_after["gy"]) == (flush_x, echo_n["gy"]), "flush node shifted!"
+
+    v = run_cmd(sid, {"op": "set_bypass", "node_ids": [grep_n["id"], probe_n["id"]], "bypassed": True})
     assert "grep" not in v["bash"], v["bash"]
-    v = run_cmd(sid, {"op": "set_field", "node_id": v["nodes"][0]["id"], "field": "text", "value": "changed_output"})
+    assert next(n for n in v["nodes"] if n["id"] == grep_n["id"])["bypassed"] is True
+    assert next(n for n in v["nodes"] if n["id"] == probe_n["id"])["bypassed"] is False  # probe never muted
+    v = run_cmd(sid, {"op": "set_field", "node_id": echo_n["id"], "field": "text", "value": "changed_output"})
     v = run_cmd(sid, {"op": "run_in_matrix", "force": False})
     lr2 = v["last_run"]
     assert lr2["stdout_lines"] == ["changed_output"] and lr2["diff_added"] == 1 and lr2["diff_removed"] == 1, lr2
     run_cmd(sid, {"op": "close_session"})
-    print("[PASS] Scope oscilloscope, live scratch preview, wire-insert, auto-push, nudge, duplicate, bypass & Run-in-Matrix diff")
+    print("[PASS] Scope oscilloscope, flush placement, group mute, wire-insert, auto-push, nudge, duplicate & Run-in-Matrix diff")
 
 
 def main():

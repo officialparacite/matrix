@@ -6,12 +6,12 @@
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  PANEL_BG, CARD_BG, CARD_HEAD, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
+  PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, VIOLET, RED,
-  sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META,
+  sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META, safeText, truncate,
 } from "./theme.js";
 
-const CARD_W = 176;
+const CARD_W = 204;
 const CARD_GAP = 10;
 
 export class PaletteView extends View {
@@ -54,7 +54,7 @@ export class PaletteView extends View {
 
     const topStrip = h_flex()
       .w_full()
-      .h(34)
+      .h(40)
       .flex_none()
       .px(10)
       .gap(10)
@@ -68,13 +68,13 @@ export class PaletteView extends View {
           .items_center()
           .gap(6)
           .flex_1()
-          .max_w(460)
+          .max_w(500)
           .child(
             div()
               .id("mx-pal-search")
               .flex_1()
-              .h(24)
-              .px(9)
+              .h(28)
+              .px(10)
               .rounded(5)
               .bg(INPUT_BG)
               .border(1)
@@ -92,22 +92,22 @@ export class PaletteView extends View {
               })
               .child(
                 div()
-                  .text_size(11.5)
+                  .text_size(13)
                   .whitespace_nowrap()
                   .overflow_hidden()
                   .text_color(editingSearch ? WHITE : h.paletteQuery ? FG : DIM)
-                  .child(searchDisplay)
+                  .child(safeText(searchDisplay))
               )
           )
           .when(Boolean(h.paletteQuery), el =>
             el.child(
               div()
                 .id("mx-pal-search-clr")
-                .px(7)
-                .py(2)
+                .px(8)
+                .py(3)
                 .rounded(4)
                 .bg(RAISED)
-                .text_size(11)
+                .text_size(12.5)
                 .text_color(MUTED)
                 .cursor_pointer()
                 .on_mouse_down("left", (_e, cx) => {
@@ -121,7 +121,7 @@ export class PaletteView extends View {
         h_flex()
           .flex_none()
           .items_center()
-          .gap(12)
+          .gap(9)
           .child(legendDot(CYAN, "stream"))
           .child(legendDot(AMBER, "arg"))
           .child(legendDot(VIOLET, "list"))
@@ -129,10 +129,10 @@ export class PaletteView extends View {
           .when(maxScrollX > 0, el =>
             el.child(
               div()
-                .pl(4)
-                .text_size(10)
+                .pl(2)
+                .text_size(11)
                 .text_color(DIM)
-                .child("scroll wheel ↔")
+                .child("wheel ↔")
             )
           )
       );
@@ -150,22 +150,22 @@ export class PaletteView extends View {
     }
 
     const catPanel = v_flex()
-      .w(312)
+      .w(348)
       .h_full()
       .flex_none()
-      .p(8)
-      .gap(6)
+      .p(9)
+      .gap(7)
       .justify_center()
       .border_r(1)
       .border_color(BORDER)
       .overflow_hidden();
 
     for (let r = 0; r < Math.ceil(gridItems.length / 3); r++) {
-      const rowEl = h_flex().gap(5).w_full();
+      const rowEl = h_flex().gap(6).w_full();
       for (let c = 0; c < 3; c++) {
         const item = gridItems[r * 3 + c];
         if (!item) {
-          rowEl.child(div().flex_1().h(28));
+          rowEl.child(div().flex_1().h(34));
           continue;
         }
         const selected = !query && activeCat === item.id;
@@ -174,13 +174,13 @@ export class PaletteView extends View {
             .id(`mx-cat-${item.id}`)
             .flex_1()
             .min_w(0)
-            .h(28)
-            .px(7)
+            .h(34)
+            .px(8)
             .rounded(5)
             .flex()
             .items_center()
             .justify_between()
-            .gap(3)
+            .gap(4)
             .overflow_hidden()
             .bg(selected ? alpha(item.color, 0.2) : "#111b15")
             .border(1)
@@ -194,7 +194,7 @@ export class PaletteView extends View {
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_size(11)
+                .text_size(12.5)
                 .font_weight(selected ? 600 : 500)
                 .text_color(selected ? WHITE : FG)
                 .child(item.label)
@@ -202,7 +202,7 @@ export class PaletteView extends View {
             .child(
               div()
                 .flex_none()
-                .text_size(10)
+                .text_size(11.5)
                 .text_color(selected ? item.color : DIM)
                 .child(String(item.count))
             )
@@ -215,7 +215,7 @@ export class PaletteView extends View {
     const track = h_flex()
       .absolute()
       .left(Math.round(10 - scrollX))
-      .top(9)
+      .top(10)
       .items_center()
       .gap(CARD_GAP);
 
@@ -240,7 +240,7 @@ export class PaletteView extends View {
         // Bitwig rule: vertical mouse wheel over module shelf translates cleanly to horizontal scroll!
         const raw = Math.abs(dx) > Math.abs(dy) ? -dx : -dy;
         if (raw === 0 || maxScrollX <= 0) return;
-        const step = Math.abs(raw) < 6 ? raw * 48 : raw * 1.4;
+        const step = Math.abs(raw) < 6 ? raw * 52 : raw * 1.4;
         h.paletteScrollX = clamp((h.paletteScrollX || 0) + step, 0, maxScrollX);
         cx.notify();
       });
@@ -254,9 +254,9 @@ export class PaletteView extends View {
           .px(16)
           .child(
             div()
-              .text_size(12)
+              .text_size(13.5)
               .text_color(MUTED)
-              .child(query ? `No modules matching "${h.paletteQuery}" — try cat, echo, grep, sed, sort, head, var=, if, for, while, find.` : "No modules in this category.")
+              .child(query ? `No modules matching "${safeText(h.paletteQuery)}" — try cat, echo, grep, sed, sort, head, var=, if, for, while, find.` : "No modules in this category.")
           )
       );
     } else {
@@ -270,9 +270,9 @@ export class PaletteView extends View {
           div()
             .absolute()
             .left(10)
-            .bottom(3)
+            .bottom(4)
             .w(trackW)
-            .h(3)
+            .h(4)
             .rounded_full()
             .bg(alpha(WHITE, 0.06))
             .child(
@@ -281,7 +281,7 @@ export class PaletteView extends View {
                 .left(thumbX)
                 .top(0)
                 .w(thumbW)
-                .h(3)
+                .h(4)
                 .rounded_full()
                 .bg(alpha(CYAN, 0.48))
             )
@@ -320,24 +320,24 @@ export class PaletteView extends View {
       ? node.ports_out_info
       : (node.ports_out || []).map(k => ({ kind: k, label: k }));
 
-    const inCol = v_flex().gap(4).justify_center().min_w(0);
+    const inCol = v_flex().gap(5).justify_center().min_w(0);
     for (let i = 0; i < Math.min(3, ins.length); i++) {
       inCol.child(
         h_flex()
           .items_center()
           .gap(5)
           .child(miniJack(sigColor(ins[i].kind)))
-          .child(div().text_size(10).text_color(MUTED).whitespace_nowrap().child(truncate(ins[i].label, 8)))
+          .child(div().text_size(11.5).text_color(MUTED).whitespace_nowrap().child(truncate(ins[i].label, 8)))
       );
     }
 
-    const outCol = v_flex().gap(4).justify_center().items_end().min_w(0);
+    const outCol = v_flex().gap(5).justify_center().items_end().min_w(0);
     for (let i = 0; i < Math.min(3, outs.length); i++) {
       outCol.child(
         h_flex()
           .items_center()
           .gap(5)
-          .child(div().text_size(10).text_color(MUTED).whitespace_nowrap().child(truncate(outs[i].label, 8)))
+          .child(div().text_size(11.5).text_color(MUTED).whitespace_nowrap().child(truncate(outs[i].label, 8)))
           .child(miniJack(sigColor(outs[i].kind)))
       );
     }
@@ -345,9 +345,9 @@ export class PaletteView extends View {
     return v_flex()
       .id(`mx-pal-${node.node_type}`)
       .w(CARD_W)
-      .h(108)
+      .h(124)
       .flex_none()
-      .rounded(9)
+      .rounded(10)
       .bg(CARD_BG)
       .border(1)
       .border_color(alpha(famCol, 0.45))
@@ -360,18 +360,18 @@ export class PaletteView extends View {
       .child(
         div()
           .w_full()
-          .px(10)
+          .px(11)
           .pt(6)
-          .pb(1)
+          .pb(2)
           .flex_none()
-          .child(div().w_full().h(2.5).rounded_full().bg(famCol))
+          .child(div().w_full().h(3).rounded_full().bg(famCol))
       )
       .child(
         h_flex()
           .w_full()
-          .h(24)
-          .px(9)
-          .gap(5)
+          .h(28)
+          .px(10)
+          .gap(6)
           .items_center()
           .justify_between()
           .border_b(1)
@@ -381,23 +381,23 @@ export class PaletteView extends View {
               .flex_1()
               .min_w(0)
               .truncate()
-              .text_size(12.5)
+              .text_size(14.5)
               .font_weight(700)
               .text_color(WHITE)
-              .child(node.name)
+              .child(safeText(node.name))
           )
           .child(
             node.can_delete
               ? div()
                   .id(`mx-pal-del-${node.node_type}`)
                   .flex_none()
-                  .px(5)
-                  .py(1)
+                  .px(6)
+                  .py(1.5)
                   .rounded(4)
                   .bg(alpha(RED, 0.16))
                   .border(1)
                   .border_color(alpha(RED, 0.7))
-                  .text_size(10)
+                  .text_size(11.5)
                   .font_weight(700)
                   .text_color(RED)
                   .cursor_pointer()
@@ -409,21 +409,21 @@ export class PaletteView extends View {
               : node.is_factory_override
                 ? div()
                     .flex_none()
-                    .px(5)
-                    .py(1)
-                    .rounded(3)
+                    .px(6)
+                    .py(1.5)
+                    .rounded(4)
                     .bg(alpha(AMBER, 0.18))
-                    .text_size(9)
+                    .text_size(10.5)
                     .font_weight(600)
                     .text_color(AMBER)
                     .child("edited")
                 : div()
                     .flex_none()
-                    .px(5)
-                    .py(1)
-                    .rounded(3)
+                    .px(6)
+                    .py(1.5)
+                    .rounded(4)
                     .bg(alpha(eff.color, 0.15))
-                    .text_size(9.5)
+                    .text_size(11)
                     .font_weight(500)
                     .text_color(eff.color)
                     .child(eff.label)
@@ -432,9 +432,9 @@ export class PaletteView extends View {
       .child(
         div()
           .w_full()
-          .px(8)
-          .pt(4)
-          .text_size(10.5)
+          .px(10)
+          .pt(5)
+          .text_size(12)
           .text_color(MUTED)
           .whitespace_nowrap()
           .overflow_hidden()
@@ -444,11 +444,11 @@ export class PaletteView extends View {
         h_flex()
           .flex_1()
           .w_full()
-          .mx(6)
-          .mb(6)
-          .mt(3)
-          .px(6)
-          .rounded(5)
+          .mx(7)
+          .mb(7)
+          .mt(4)
+          .px(7)
+          .rounded(6)
           .bg(INPUT_BG)
           .border(1)
           .border_color(BORDER_SUBTLE)
@@ -463,8 +463,8 @@ export class PaletteView extends View {
 
 function miniJack(col) {
   return div()
-    .w(8)
-    .h(8)
+    .w(9)
+    .h(9)
     .flex_none()
     .rounded_full()
     .bg("#060b08")
@@ -475,9 +475,9 @@ function miniJack(col) {
 function legendDot(col, label) {
   return h_flex()
     .items_center()
-    .gap(4)
-    .child(div().w(7).h(7).rounded_full().bg(col))
-    .child(div().text_size(10.5).text_color(MUTED).child(label));
+    .gap(5)
+    .child(div().w(8).h(8).rounded_full().bg(col))
+    .child(div().text_size(12).text_color(MUTED).child(label));
 }
 
 function matchesQuery(node, q) {
@@ -498,9 +498,4 @@ function countAllNodes(cats) {
   let n = 0;
   for (let i = 0; i < cats.length; i++) n += (cats[i].nodes || []).length;
   return n;
-}
-
-function truncate(s, max) {
-  const str = String(s || "");
-  return str.length > max ? str.slice(0, max - 1) + "…" : str;
 }

@@ -98,13 +98,21 @@ export const KEYS_BOUND_KEY = "matrix.keysBound.v4";
 
 export const ICON_MATRIX = "mods/matrix/icons/matrix.svg";
 
-// World micro-grid unit: 1 unit = 16px (matches Rust gw=16 -> 256px, gh=9 -> 144px)
-export const GRID_UNIT = 16;
+// Global CATALYST UI scale factor (matches `herdr-ram/mods/ram/ui.js` U = 1.25)
+export const U = 1.25;
+
+// World micro-grid unit: 1 unit = 20px (16 * 1.25 -> standard 16x9 card = 320x180 px at 100% zoom)
+export const GRID_UNIT = 20;
+export const CARD_TOP_H = 9;
+export const CARD_HEADER_H = 33;
+export const CARD_FOOTER_H = 24;
+export const CARD_PORT_INSET = 14;
 export const HIGHLIGHT_RADIUS = 46;
+export const WIRE_SNAP_RADIUS = 38;
 export const MIN_ZOOM = 0.15;
 export const MAX_ZOOM = 3.0;
-export const MIN_INSP_W = 260;
-export const MAX_INSP_W = 640;
+export const MIN_INSP_W = 290;
+export const MAX_INSP_W = 680;
 
 export const BINDINGS = [
   { keystroke: "escape", action: "matrix.escape", context: KEY_CONTEXT },
@@ -151,21 +159,62 @@ export function clamp(v, lo, hi) {
   return Math.max(lo, Math.min(hi, v));
 }
 
+const SURROGATE_RE = /[\uD800-\uDFFF]/;
+
+/**
+ * Strip any unpaired UTF-16 surrogates so QuickJS -> Rust UTF-8 string conversion NEVER fails.
+ */
+export function safeText(s) {
+  const raw = String(s ?? "");
+  if (!SURROGATE_RE.test(raw)) return raw;
+  let out = "";
+  for (let i = 0; i < raw.length; i++) {
+    const c = raw.charCodeAt(i);
+    if (c >= 0xd800 && c <= 0xdbff) {
+      if (i + 1 < raw.length) {
+        const lo = raw.charCodeAt(i + 1);
+        if (lo >= 0xdc00 && lo <= 0xdfff) {
+          out += raw[i] + raw[i + 1];
+          i++;
+          continue;
+        }
+      }
+      continue;
+    }
+    if (c >= 0xdc00 && c <= 0xdfff) continue;
+    out += raw[i];
+  }
+  return out;
+}
+
+/**
+ * Surrogate-safe Unicode code-point truncation (never slices a 4-byte emoji/icon mid-pair!).
+ */
+export function truncate(s, max) {
+  const clean = safeText(s);
+  if (max <= 0) return "";
+  if (!SURROGATE_RE.test(clean)) {
+    return clean.length > max ? clean.slice(0, max - 1) + "…" : clean;
+  }
+  const cps = Array.from(clean);
+  return cps.length > max ? cps.slice(0, max - 1).join("") + "…" : clean;
+}
+
 /**
  * 4-tier adaptive Bitwig/DAW grid pitch: zooming in reveals sharper grid lines
- * AND tightens snapping automatically (128px -> 64px -> 32px -> 16px).
+ * AND tightens snapping automatically (160px -> 80px -> 40px -> 20px).
  */
 export function gridSpecForZoom(zoom) {
   if (zoom >= 1.3) {
-    return { snapUnits: 1, fineUnits: 1, minorUnits: 4, majorUnits: 16, label: "16px" };
+    return { snapUnits: 1, fineUnits: 1, minorUnits: 4, majorUnits: 16, label: "20px" };
   }
   if (zoom >= 0.78) {
-    return { snapUnits: 2, fineUnits: 0, minorUnits: 2, majorUnits: 8, label: "32px" };
+    return { snapUnits: 2, fineUnits: 0, minorUnits: 2, majorUnits: 8, label: "40px" };
   }
   if (zoom >= 0.38) {
-    return { snapUnits: 4, fineUnits: 0, minorUnits: 4, majorUnits: 16, label: "64px" };
+    return { snapUnits: 4, fineUnits: 0, minorUnits: 4, majorUnits: 16, label: "80px" };
   }
-  return { snapUnits: 8, fineUnits: 0, minorUnits: 8, majorUnits: 32, label: "128px" };
+  return { snapUnits: 8, fineUnits: 0, minorUnits: 8, majorUnits: 32, label: "160px" };
 }
 
 /**
@@ -223,13 +272,13 @@ export function portScreenPos(node, portId, side, cam) {
   const list = staticPortsForNode(node, side);
   let idx = list.findIndex(p => p.id === portId);
   if (idx < 0) idx = 0;
-  const topInsetH = 7.5 * z;
-  const headerH = 27 * z;
-  const footerH = 20 * z;
+  const topInsetH = CARD_TOP_H * z;
+  const headerH = CARD_HEADER_H * z;
+  const footerH = CARD_FOOTER_H * z;
   const bodyH = Math.max(4, rect.h - topInsetH - headerH - footerH);
   const count = Math.max(1, list.length);
   const y = rect.y + topInsetH + headerH + ((idx + 0.5) / count) * bodyH;
-  const inset = 11.5 * z;
+  const inset = CARD_PORT_INSET * z;
   const x = side === "in" ? rect.x + inset : rect.x + rect.w - inset;
   return { x, y };
 }
@@ -266,7 +315,7 @@ export function findPortHighlightTarget(graph, cam, sx, sy, opts) {
   } = opts || {};
 
   let best = null;
-  let bestDist = HIGHLIGHT_RADIUS;
+  let bestDist = opts?.radius ?? HIGHLIGHT_RADIUS;
 
   for (let ni = 0; ni < graph.nodes.length; ni++) {
     const n = graph.nodes[ni];
@@ -324,18 +373,47 @@ export function bezierPointAndTangent(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t) {
   return { x, y, dx, dy };
 }
 
-export function wireControlPoints(p0, p1) {
-  const dx = Math.abs(p1.x - p0.x);
-  const dy = Math.abs(p1.y - p0.y);
-  const bend = Math.max(40, Math.min(200, dx * 0.46));
-  // Subtle natural gravity sag proportional to cable span (Bitwig tactile cable feel)
-  const sag = Math.min(30, Math.hypot(dx, dy) * 0.055);
+/**
+ * Bitwig Grid cable math:
+ *  - Straight taut horizontal line when ports sit on the same row (sag = 0)
+ *  - Smooth S-curve cubic Bezier with gentle gravity sag when offset
+ *  - Wide horizontal exit/entry loop tangents when downstream sits left of upstream
+ */
+export function wireControlPoints(p0, p1, z = 1) {
+  const dx = p1.x - p0.x;
+  const adx = Math.abs(dx);
+  const ady = Math.abs(p1.y - p0.y);
+  if (dx >= 0) {
+    const bend = Math.max(adx * 0.5, Math.min(48 * z, adx * 0.85 + 10 * z));
+    const offsetMix = Math.min(1, ady / Math.max(8, 22 * z));
+    const sag = Math.min(adx * 0.08, 18 * z) * offsetMix;
+    return {
+      c1x: p0.x + bend,
+      c1y: p0.y + sag,
+      c2x: p1.x - bend,
+      c2y: p1.y + sag,
+    };
+  }
+  const loopBend = Math.max(58 * z, Math.min(220 * z, adx * 0.35 + 52 * z));
+  const vertLoop = ady < 36 * z
+    ? (p1.y >= p0.y ? 36 * z : -36 * z)
+    : Math.min(28 * z, ady * 0.16) * (p1.y >= p0.y ? 1 : -1);
   return {
-    c1x: p0.x + bend,
-    c1y: p0.y + sag,
-    c2x: p1.x - bend,
-    c2y: p1.y + sag,
+    c1x: p0.x + loopBend,
+    c1y: p0.y + vertLoop,
+    c2x: p1.x - loopBend,
+    c2y: p1.y - vertLoop * 0.35,
   };
+}
+
+/**
+ * True when two connected modules are docked flush side-by-side (`fn.right == tn.left`)
+ * with vertically aligned ports — draws a glowing flush bridge pill across the shared seam!
+ */
+export function isFlushDocked(fn, tn, p0, p1, z = 1) {
+  if (!fn || !tn) return false;
+  const fw = Math.max(14, fn.gw || 16);
+  return fn.gx + fw === tn.gx && Math.abs(p1.y - p0.y) <= Math.max(4, 10 * z);
 }
 
 /**
@@ -358,7 +436,7 @@ export function findWireInsertTarget(graph, cam, px, py, excludeNodeId = null) {
     if (!fn || !tn) continue;
     const p0 = portScreenPos(fn, w.from_port, "out", cam);
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
-    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
     for (let s = 2; s <= 14; s++) {
       const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 16);
       const d = Math.hypot(pt.x - px, pt.y - py);
@@ -389,7 +467,7 @@ export function knifeTrailHitWires(graph, cam, trail) {
     if (!fn || !tn) continue;
     const p0 = portScreenPos(fn, w.from_port, "out", cam);
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
-    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
     let prev = p0;
     let cut = false;
     for (let s = 1; s <= 18 && !cut; s++) {
@@ -410,52 +488,67 @@ export function knifeTrailHitWires(graph, cam, trail) {
 }
 
 /**
- * Preview Bitwig auto-push shifts BEFORE MouseUp so users see colliding neighbors slide cleanly.
- * Mirrors Rust `resolve_collisions` (bounded to 12 passes, returns only shifted neighbors).
+ * Live zero-padding Bitwig auto-push preview BEFORE MouseUp (matches Rust `resolve_collisions` 1:1).
+ * Supports single-node drags, multi-selected group drags, and palette drops.
+ * Returns a `Map<nodeId, { gx, gy, node }>` of ONLY the displaced neighbor nodes.
  */
-export function previewCollisionShifts(graph, anchorId, snapGx, snapGy, anchorGw, anchorGh) {
+export function previewCollisionShifts(graph, anchorRects) {
   const nodes = graph?.nodes || [];
-  if (!nodes.length || snapGx == null || snapGy == null) return [];
-  const pad = 2;
-  const sim = [];
+  if (!nodes.length || !Array.isArray(anchorRects) || anchorRects.length === 0) return new Map();
+  const anchorIds = new Set(anchorRects.map(a => a.id));
+  const all = [];
+  for (let i = 0; i < anchorRects.length; i++) {
+    const a = anchorRects[i];
+    all.push({
+      isAnchor: true,
+      id: a.id,
+      gx: a.gx,
+      gy: a.gy,
+      origGx: a.gx,
+      origGy: a.gy,
+      gw: Math.max(14, a.gw || 16),
+      gh: Math.max(8, a.gh || 9),
+      node: null,
+    });
+  }
+  const firstNonAnchor = all.length;
   for (let i = 0; i < nodes.length; i++) {
     const n = nodes[i];
-    if (n.id === anchorId) continue;
-    sim.push({
-      node: n,
+    if (anchorIds.has(n.id)) continue;
+    all.push({
+      isAnchor: false,
+      id: n.id,
       gx: n.gx,
       gy: n.gy,
       origGx: n.gx,
       origGy: n.gy,
       gw: Math.max(14, n.gw || 16),
       gh: Math.max(8, n.gh || 9),
+      node: n,
     });
   }
-  const anchor = {
-    isAnchor: true,
-    gx: snapGx,
-    gy: snapGy,
-    gw: anchorGw || 16,
-    gh: anchorGh || 9,
-  };
-  const all = [anchor, ...sim];
-  for (let pass = 0; pass < 12; pass++) {
+  for (let pass = 0; pass < 24; pass++) {
     let moved = false;
     for (let i = 0; i < all.length; i++) {
       const a = all[i];
-      for (let j = 1; j < all.length; j++) {
+      for (let j = firstNonAnchor; j < all.length; j++) {
         if (i === j) continue;
         const b = all[j];
-        if (!a.isAnchor && i > j) continue;
-        const ox = a.gx < b.gx + b.gw + pad && a.gx + a.gw + pad > b.gx;
-        const oy = a.gy < b.gy + b.gh + pad && a.gy + a.gh + pad > b.gy;
+        if (!a.isAnchor && a.id > b.id) continue;
+        // Strict interior overlap only (pad = 0): flush/tight placement NEVER pushes!
+        const ox = a.gx < b.gx + b.gw && a.gx + a.gw > b.gx;
+        const oy = a.gy < b.gy + b.gh && a.gy + a.gh > b.gy;
         if (ox && oy) {
-          const pushR = a.gx + a.gw + pad - b.gx;
-          const pushD = a.gy + a.gh + pad - b.gy;
-          if (pushR <= pushD + 6) {
-            b.gx += Math.max(2, Math.ceil(pushR / 2) * 2);
+          const pushR = a.gx + a.gw - b.gx;
+          const pushL = b.gx + b.gw - a.gx;
+          const pushD = a.gy + a.gh - b.gy;
+          const pushU = b.gy + b.gh - a.gy;
+          const minX = Math.min(pushR, pushL);
+          const minY = Math.min(pushD, pushU);
+          if (minX <= minY + 4) {
+            b.gx = clamp(pushR <= pushL ? a.gx + a.gw : a.gx - b.gw, -10000, 10000);
           } else {
-            b.gy += Math.max(2, Math.ceil(pushD / 2) * 2);
+            b.gy = clamp(pushD <= pushU ? a.gy + a.gh : a.gy - b.gh, -10000, 10000);
           }
           moved = true;
         }
@@ -463,10 +556,11 @@ export function previewCollisionShifts(graph, anchorId, snapGx, snapGy, anchorGw
     }
     if (!moved) break;
   }
-  const shifts = [];
-  for (let i = 0; i < sim.length; i++) {
-    if (sim[i].gx !== sim[i].origGx || sim[i].gy !== sim[i].origGy) {
-      shifts.push({ node: sim[i].node, nextGx: sim[i].gx, nextGy: sim[i].gy, gw: sim[i].gw, gh: sim[i].gh });
+  const shifts = new Map();
+  for (let i = firstNonAnchor; i < all.length; i++) {
+    const item = all[i];
+    if (item.gx !== item.origGx || item.gy !== item.origGy) {
+      shifts.set(item.id, { gx: item.gx, gy: item.gy, node: item.node });
     }
   }
   return shifts;
@@ -503,7 +597,7 @@ export function hitTestWire(graph, cam, px, py) {
     if (!fn || !tn) continue;
     const p0 = portScreenPos(fn, w.from_port, "out", cam);
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
-    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
     for (let s = 1; s <= 15; s++) {
       const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 16);
       const d = Math.hypot(pt.x - px, pt.y - py);
@@ -546,7 +640,7 @@ export function marqueeHitTest(graph, cam, x0, y0, x1, y1) {
     if (!fn || !tn) continue;
     const p0 = portScreenPos(fn, w.from_port, "out", cam);
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
-    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
     let prev = p0;
     let touched = false;
     for (let s = 1; s <= 20; s++) {

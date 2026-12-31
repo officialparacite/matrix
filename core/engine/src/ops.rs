@@ -610,7 +610,31 @@ pub fn apply_in_memory(
             }
             sess.push_undo();
             if let Some(n) = sess.graph.node_mut(node_id) {
-                n.bypassed = !n.bypassed;
+                if n.node_type != "probe" {
+                    n.bypassed = !n.bypassed;
+                }
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::SetBypass { node_ids, bypassed } => {
+            if node_ids.is_empty() {
+                return Ok(());
+            }
+            let nset: HashSet<u32> = node_ids.into_iter().collect();
+            let any_change = sess
+                .graph
+                .nodes
+                .iter()
+                .any(|n| nset.contains(&n.id) && n.node_type != "probe" && n.bypassed != bypassed);
+            if !any_change {
+                return Ok(());
+            }
+            sess.push_undo();
+            for n in &mut sess.graph.nodes {
+                if nset.contains(&n.id) && n.node_type != "probe" {
+                    n.bypassed = bypassed;
+                }
             }
             sess.graph.dirty_topology = true;
         }
@@ -1042,11 +1066,11 @@ fn node_grid_size(node_type: &str, reg: &NodeRegistry) -> (i32, i32) {
     }
 }
 
-/// Bitwig-style auto-push overlap prevention: shifts colliding modules cleanly out of the way
-/// along 2-unit grid steps while keeping anchor (just-placed/moved) nodes pinned where dropped.
+/// Bitwig-style zero-padding auto-push overlap prevention:
+/// allows tight / flush side-by-side placement (`pad = 0`) and ONLY shifts neighbors
+/// when bounding boxes strictly overlap, along the minimum directional escape axis.
 fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegistry) {
     let anchors: HashSet<u32> = anchor_ids.iter().copied().collect();
-    let pad = 2;
     for _iter in 0..48 {
         let mut pushed_any = false;
         let len = graph.nodes.len();
@@ -1068,24 +1092,32 @@ fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegi
                 if anchors.contains(&bid) && !anchors.contains(&aid) {
                     continue;
                 }
-                if anchors.contains(&aid) && anchors.contains(&bid) && aid > bid {
+                if anchors.contains(&aid) && anchors.contains(&bid) {
                     continue;
                 }
                 if !anchors.contains(&aid) && !anchors.contains(&bid) && aid > bid {
                     continue;
                 }
-                let overlap_x = ax < bx + bw + pad && ax + aw + pad > bx;
-                let overlap_y = ay < by + bh + pad && ay + ah + pad > by;
+                // Strict interior overlap only (pad = 0): flush / abutted nodes NEVER push!
+                let overlap_x = ax < bx + bw && ax + aw > bx;
+                let overlap_y = ay < by + bh && ay + ah > by;
                 if overlap_x && overlap_y {
-                    // Decide shortest clean push axis (prefer horizontal right on pipeline rows)
-                    let push_right = (ax + aw + pad) - bx;
-                    let push_down = (ay + ah + pad) - by;
-                    if push_right <= push_down + 6 {
-                        let step = ((push_right + 1) / 2) * 2;
-                        graph.nodes[j].gx = (bx + step.max(2)).clamp(-10000, 10000);
+                    let push_right = (ax + aw) - bx;
+                    let push_left = (bx + bw) - ax;
+                    let push_down = (ay + ah) - by;
+                    let push_up = (by + bh) - ay;
+                    let min_x = push_right.min(push_left);
+                    let min_y = push_down.min(push_up);
+                    if min_x <= min_y + 4 {
+                        if push_right <= push_left {
+                            graph.nodes[j].gx = (ax + aw).clamp(-10000, 10000);
+                        } else {
+                            graph.nodes[j].gx = (ax - bw).clamp(-10000, 10000);
+                        }
+                    } else if push_down <= push_up {
+                        graph.nodes[j].gy = (ay + ah).clamp(-10000, 10000);
                     } else {
-                        let step = ((push_down + 1) / 2) * 2;
-                        graph.nodes[j].gy = (by + step.max(2)).clamp(-10000, 10000);
+                        graph.nodes[j].gy = (ay - bh).clamp(-10000, 10000);
                     }
                     pushed_any = true;
                 }
@@ -1346,11 +1378,15 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
 
             let badge = compute_badge(n, spec, scope, &sess.cwd, can_split);
             let hero_value = if spec.and_then(|s| s.ui.display.as_deref()) == Some("big_num") {
-                scope
-                    .and_then(|sc| sc.out_head.first())
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .or_else(|| Some("—".to_string()))
+                if n.bypassed {
+                    Some("—".to_string())
+                } else {
+                    scope
+                        .and_then(|sc| sc.out_head.first())
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| !s.is_empty())
+                        .or_else(|| Some("—".to_string()))
+                }
             } else {
                 None
             };

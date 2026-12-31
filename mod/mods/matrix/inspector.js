@@ -7,7 +7,7 @@ import { h_flex, v_flex, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, PINK,
-  EFFECT_META, sigColor, familyColor, alpha, clamp, formatBytes,
+  EFFECT_META, sigColor, familyColor, alpha, clamp, formatBytes, safeText, truncate,
 } from "./theme.js";
 
 export class InspectorView extends View {
@@ -31,10 +31,10 @@ export class InspectorView extends View {
 
     const tabBar = h_flex()
       .w_full()
-      .h(40)
+      .h(46)
       .flex_none()
-      .px(10)
-      .gap(6)
+      .px(12)
+      .gap(8)
       .items_center()
       .bg("#0b130f")
       .border_b(1)
@@ -102,13 +102,13 @@ export class InspectorView extends View {
     const h = this.host;
     return div()
       .id(`mx-itab-${id}`)
-      .px(10)
-      .py(5)
-      .rounded(5)
+      .px(12)
+      .py(6)
+      .rounded(6)
       .bg(active ? alpha(CYAN, 0.18) : "#00000000")
       .border(1)
       .border_color(active ? CYAN : BORDER_SUBTLE)
-      .text_size(11.5)
+      .text_size(13)
       .font_weight(active ? 600 : 500)
       .text_color(active ? WHITE : MUTED)
       .cursor_pointer()
@@ -127,30 +127,30 @@ export class InspectorView extends View {
     const card = v_flex()
       .w_full()
       .flex_none()
-      .p(12)
-      .rounded(8)
+      .p(13)
+      .rounded(9)
       .bg(CARD_BG)
       .border(1)
       .border_color(alpha(col, 0.6))
-      .gap(6)
+      .gap(7)
       .child(
         h_flex()
           .justify_between()
           .items_center()
           .child(
             div()
-              .text_size(13)
+              .text_size(15)
               .font_weight(700)
               .text_color(WHITE)
               .child(wires.length === 1 ? "Patch Cord" : `${wires.length} Patch Cords Selected`)
           )
           .child(
             div()
-              .px(7)
-              .py(2)
+              .px(8)
+              .py(2.5)
               .rounded(4)
               .bg(alpha(col, 0.18))
-              .text_size(10.5)
+              .text_size(12)
               .font_weight(600)
               .text_color(col)
               .child(wires.length === 1 ? wire.kind : "wires only")
@@ -163,9 +163,9 @@ export class InspectorView extends View {
       const tn = nodes.find(n => n.id === w.to_node);
       card.child(
         div()
-          .text_size(11.5)
+          .text_size(13)
           .text_color(FG)
-          .child(`${fn?.name || "#" + w.from_node} [${w.from_port}] → ${tn?.name || "#" + w.to_node} [${w.to_port}]`)
+          .child(safeText(`${fn?.name || "#" + w.from_node} [${w.from_port}] → ${tn?.name || "#" + w.to_node} [${w.to_port}]`))
       );
     }
 
@@ -175,13 +175,13 @@ export class InspectorView extends View {
         .id("mx-wire-del-btn")
         .w_full()
         .flex_none()
-        .px(12)
-        .py(8)
+        .px(13)
+        .py(9)
         .rounded(6)
         .bg(alpha(RED, 0.2))
         .border(1)
         .border_color(RED)
-        .text_size(12)
+        .text_size(13.5)
         .font_weight(600)
         .text_color(WHITE)
         .cursor_pointer()
@@ -192,7 +192,7 @@ export class InspectorView extends View {
       div()
         .w_full()
         .flex_none()
-        .text_size(11)
+        .text_size(12.5)
         .text_color(DIM)
         .child("Nodes stay untouched. Hold Ctrl + drag an input jack to unplug & re-route any single wire."),
     ];
@@ -200,70 +200,108 @@ export class InspectorView extends View {
 
   renderMultiSelection(selNodes, selWires) {
     const h = this.host;
+    const mutableNodes = selNodes.filter(n => n.node_type !== "probe");
+    const mutableIds = mutableNodes.map(n => n.id);
+    const allMuted = mutableNodes.length > 0 && mutableNodes.every(n => Boolean(n.bypassed));
+    const mutedCount = mutableNodes.filter(n => Boolean(n.bypassed)).length;
+
+    const actionRow = h_flex().w_full().flex_none().gap(8);
+    if (mutableIds.length > 0) {
+      actionRow.child(
+        div()
+          .id("mx-multi-mute-btn")
+          .flex_1()
+          .px(11)
+          .py(8)
+          .rounded(6)
+          .bg(allMuted ? alpha(AMBER, 0.24) : CARD_BG)
+          .border(1)
+          .border_color(allMuted ? AMBER : BORDER)
+          .text_size(13)
+          .font_weight(600)
+          .text_color(allMuted ? AMBER : FG)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.setNodesBypass(mutableIds, !allMuted, cx);
+          })
+          .child(allMuted ? `⏻ Unmute ${mutableIds.length} [m]` : `⏻ Mute ${mutableIds.length} [m]`)
+      );
+    }
+    actionRow.child(
+      div()
+        .id("mx-multi-del-btn")
+        .px(12)
+        .py(8)
+        .rounded(6)
+        .bg(alpha(RED, 0.2))
+        .border(1)
+        .border_color(RED)
+        .text_size(13)
+        .font_weight(600)
+        .text_color(WHITE)
+        .cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => {
+          h.deleteSelection(cx);
+        })
+        .child("Delete [Del]")
+    );
+
     return [
       v_flex()
         .w_full()
         .flex_none()
-        .p(12)
-        .rounded(8)
+        .p(13)
+        .rounded(9)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER)
-        .gap(6)
+        .gap(7)
         .child(
           div()
-            .text_size(13)
+            .text_size(15)
             .font_weight(700)
             .text_color(WHITE)
             .child(`${selNodes.length} nodes · ${selWires.length} wires selected`)
         )
         .child(
           div()
-            .text_size(11.5)
+            .text_size(13)
             .text_color(MUTED)
-            .child(selNodes.map(n => n.name).join(" → "))
+            .child(safeText(selNodes.map(n => n.name).join(" → ")))
+        )
+        .when(mutedCount > 0, el =>
+          el.child(
+            div()
+              .text_size(12)
+              .text_color(AMBER)
+              .child(`${mutedCount} of ${mutableIds.length} muted (pass-through)`)
+          )
         ),
-      h_flex()
+      actionRow,
+      div()
+        .id("mx-collapse-btn")
         .w_full()
         .flex_none()
-        .gap(8)
-        .child(
-          div()
-            .id("mx-collapse-btn")
-            .flex_1()
-            .px(10)
-            .py(7)
-            .rounded(5)
-            .bg(alpha(AMBER, 0.2))
-            .border(1)
-            .border_color(AMBER)
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(WHITE)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.dispatchCmd({ op: "collapse_to_script", node_ids: selNodes.map(n => n.id) }, cx);
-            })
-            .child("Collapse → Script")
-        )
-        .child(
-          div()
-            .id("mx-multi-del-btn")
-            .px(10)
-            .py(7)
-            .rounded(5)
-            .bg(alpha(RED, 0.2))
-            .border(1)
-            .border_color(RED)
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(WHITE)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.deleteSelection(cx);
-            })
-            .child("Delete [Del]")
-        ),
+        .px(12)
+        .py(8)
+        .rounded(6)
+        .bg(alpha(AMBER, 0.18))
+        .border(1)
+        .border_color(AMBER)
+        .text_size(13)
+        .font_weight(600)
+        .text_color(WHITE)
+        .cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => {
+          h.dispatchCmd({ op: "collapse_to_script", node_ids: selNodes.map(n => n.id) }, cx);
+        })
+        .child("Collapse selection → Script node"),
+      div()
+        .w_full()
+        .flex_none()
+        .text_size(12)
+        .text_color(DIM)
+        .child("Drag any selected card to move the whole group together · m mute · Ctrl+D duplicate · Arrows nudge."),
       this.renderSaveAsNodeBox(selNodes.map(n => n.id), null),
     ];
   }
@@ -274,6 +312,7 @@ export class InspectorView extends View {
     const eff = EFFECT_META[node.effect] || EFFECT_META.pure;
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
     const ctrls = node.controls || [];
+    const byp = Boolean(node.bypassed);
 
     const items = [];
 
@@ -282,12 +321,12 @@ export class InspectorView extends View {
       v_flex()
         .w_full()
         .flex_none()
-        .p(11)
-        .rounded(8)
+        .p(13)
+        .rounded(9)
         .bg(CARD_BG)
         .border(1)
-        .border_color(alpha(famCol, 0.55))
-        .gap(6)
+        .border_color(byp ? BORDER : alpha(famCol, 0.55))
+        .gap(7)
         .child(
           h_flex()
             .justify_between()
@@ -295,75 +334,77 @@ export class InspectorView extends View {
             .child(
               h_flex()
                 .items_center()
-                .gap(7)
-                .child(div().w(9).h(9).rounded_full().bg(famCol))
-                .child(div().text_size(14).font_weight(700).text_color(WHITE).child(node.name))
+                .gap(8)
+                .child(div().w(10).h(10).rounded_full().bg(byp ? DIM : famCol))
+                .child(div().text_size(16).font_weight(700).text_color(byp ? MUTED : WHITE).child(safeText(node.name)))
                 .when(Boolean(node.summary), el =>
-                  el.child(div().text_size(11).text_color(MUTED).child(node.summary))
+                  el.child(div().text_size(12.5).text_color(MUTED).child(safeText(node.summary)))
                 )
             )
             .child(
               div()
-                .px(6)
-                .py(2)
+                .px(7)
+                .py(2.5)
                 .rounded(4)
-                .bg(alpha(eff.color, 0.16))
-                .text_size(10)
+                .bg(byp ? alpha(DIM, 0.2) : alpha(eff.color, 0.16))
+                .text_size(11.5)
                 .font_weight(600)
-                .text_color(eff.color)
-                .child(eff.label)
+                .text_color(byp ? MUTED : eff.color)
+                .child(byp ? "muted" : eff.label)
             )
         )
         .child(
           div()
-            .px(8)
-            .py(6)
+            .px(9)
+            .py(7)
             .rounded(5)
             .bg(INPUT_BG)
-            .text_size(11.5)
-            .text_color(CYAN)
+            .text_size(13)
+            .text_color(byp ? DIM : CYAN)
             .child(truncate(node.bash || "", 120))
         )
         .child(
           div()
-            .text_size(10.5)
-            .text_color(DIM)
+            .text_size(12)
+            .text_color(byp ? AMBER : DIM)
             .child(
-              node.pin_label
-                ? `pinned: using snapshot from your terminal block (${node.pin_label}) so downstream nodes preview live without re-running.`
-                : `${eff.label}: ${eff.desc}`
+              byp
+                ? "muted: this module is bypassed (stdin passes straight to stdout in live preview and generated bash)."
+                : node.pin_label
+                  ? `pinned: using snapshot from your terminal block (${safeText(node.pin_label)}) so downstream nodes preview live without re-running.`
+                  : `${eff.label}: ${eff.desc}`
             )
         )
     );
 
     if (ctrls.length > 0) {
-      const box = v_flex().w_full().flex_none().gap(8);
+      const box = v_flex().w_full().flex_none().gap(9);
       for (let i = 0; i < ctrls.length; i++) {
         box.child(this.renderControlEditor(node, ctrls[i], famCol));
       }
       items.push(box);
     }
 
-    const actions = h_flex().gap(7).w_full().flex_none();
+    const actions = h_flex().gap(8).w_full().flex_none();
     if (node.node_type !== "probe") {
-      const byp = Boolean(node.bypassed);
       actions.child(
         div()
           .id("mx-insp-byp-btn")
-          .px(10)
-          .py(7)
-          .rounded(5)
-          .bg(byp ? alpha(AMBER, 0.28) : CARD_BG)
+          .flex_1()
+          .px(11)
+          .py(8)
+          .rounded(6)
+          .bg(byp ? alpha(AMBER, 0.26) : CARD_BG)
           .border(1)
           .border_color(byp ? AMBER : BORDER)
-          .text_size(11.5)
+          .text_size(13)
           .font_weight(600)
           .text_color(byp ? AMBER : FG)
           .cursor_pointer()
           .on_mouse_down("left", (_e, cx) => {
-            h.toggleNodeBypass(node.id, cx);
+            h.setNodesBypass([node.id], !byp, cx);
           })
-          .child(byp ? "⏻ Bypassed" : "⏻ Bypass")
+          .child(byp ? "⏻ Unmute [m]" : "⏻ Mute [m]")
       );
     }
     if (node.can_split) {
@@ -371,13 +412,13 @@ export class InspectorView extends View {
         div()
           .id("mx-insp-split-btn")
           .flex_1()
-          .px(10)
-          .py(7)
-          .rounded(5)
+          .px(11)
+          .py(8)
+          .rounded(6)
           .bg(alpha(AMBER, 0.22))
           .border(1)
           .border_color(AMBER)
-          .text_size(11.5)
+          .text_size(13)
           .font_weight(600)
           .text_color(WHITE)
           .cursor_pointer()
@@ -391,13 +432,13 @@ export class InspectorView extends View {
       div()
         .id("mx-insp-del-btn")
         .flex_1()
-        .px(10)
-        .py(7)
-        .rounded(5)
+        .px(11)
+        .py(8)
+        .rounded(6)
         .bg(alpha(RED, 0.18))
         .border(1)
         .border_color(alpha(RED, 0.7))
-        .text_size(11.5)
+        .text_size(13)
         .font_weight(500)
         .text_color(WHITE)
         .cursor_pointer()
@@ -418,36 +459,36 @@ export class InspectorView extends View {
       const pbox = v_flex()
         .w_full()
         .flex_none()
-        .p(10)
-        .rounded(8)
+        .p(12)
+        .rounded(9)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER_SUBTLE)
-        .gap(5)
-        .child(div().text_size(10.5).font_weight(700).text_color(MUTED).child("PORTS"));
+        .gap(6)
+        .child(div().text_size(12).font_weight(700).text_color(MUTED).child("PORTS"));
       for (let i = 0; i < allPorts.length; i++) {
         const p = allPorts[i];
         pbox.child(
           h_flex()
             .items_center()
-            .gap(6)
-            .child(div().w(8).h(8).flex_none().rounded_full().bg(sigColor(p.kind)))
+            .gap(7)
+            .child(div().w(9).h(9).flex_none().rounded_full().bg(sigColor(p.kind)))
             .child(
               div()
                 .flex_none()
-                .text_size(11)
+                .text_size(12.5)
                 .font_weight(600)
                 .text_color(WHITE)
-                .child(`${p.side === "in" ? "in" : "out"} · ${p.label}`)
+                .child(`${p.side === "in" ? "in" : "out"} · ${safeText(p.label)}`)
             )
             .child(
               div()
                 .flex_1()
                 .min_w(0)
                 .truncate()
-                .text_size(10.5)
+                .text_size(12)
                 .text_color(DIM)
-                .child(p.help || p.kind)
+                .child(safeText(p.help || p.kind))
             )
         );
       }
@@ -466,18 +507,18 @@ export class InspectorView extends View {
         v_flex()
           .w_full()
           .flex_none()
-          .p(10)
-          .rounded(8)
+          .p(12)
+          .rounded(9)
           .bg(CARD_BG)
           .border(1)
           .border_color(hasErr ? alpha(RED, 0.55) : BORDER_SUBTLE)
-          .gap(6)
+          .gap(7)
           .child(
             h_flex()
               .justify_between()
               .items_center()
-              .child(div().text_size(10.5).font_weight(700).text_color(MUTED).child("LIVE SCOPE"))
-              .child(div().text_size(10.5).font_weight(600).text_color(statusCol).child(metaBits.join(" · ") || scope.status_text || ""))
+              .child(div().text_size(12).font_weight(700).text_color(MUTED).child("LIVE SCOPE"))
+              .child(div().text_size(12).font_weight(600).text_color(statusCol).child(safeText(metaBits.join(" · ") || scope.status_text || "")))
           )
           .when((scope.stderr_head || []).length > 0, el =>
             el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6, "stdin"))
@@ -501,27 +542,27 @@ export class InspectorView extends View {
       return h_flex()
         .justify_between()
         .items_center()
-        .px(10)
-        .py(7)
-        .rounded(6)
+        .px(11)
+        .py(8)
+        .rounded(7)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER_SUBTLE)
         .child(
           v_flex()
-            .child(div().text_size(12).font_weight(500).text_color(FG).child(c.label))
-            .child(div().text_size(10.5).text_color(DIM).child(c.help || ""))
+            .child(div().text_size(13.5).font_weight(500).text_color(FG).child(safeText(c.label)))
+            .child(div().text_size(12).text_color(DIM).child(safeText(c.help || "")))
         )
         .child(
           div()
             .id(`mx-isw-${node.id}-${c.field}`)
-            .px(10)
-            .py(4)
-            .rounded(4)
+            .px(12)
+            .py(5)
+            .rounded(5)
             .bg(on ? alpha(famCol, 0.28) : INPUT_BG)
             .border(1)
             .border_color(on ? famCol : BORDER)
-            .text_size(11)
+            .text_size(12.5)
             .font_weight(600)
             .text_color(on ? WHITE : MUTED)
             .cursor_pointer()
@@ -538,9 +579,9 @@ export class InspectorView extends View {
       return h_flex()
         .justify_between()
         .items_center()
-        .px(10)
-        .py(7)
-        .rounded(6)
+        .px(11)
+        .py(8)
+        .rounded(7)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER_SUBTLE)
@@ -551,19 +592,19 @@ export class InspectorView extends View {
           const next = Math.max(min, Math.min(max, cur + (dy > 0 ? 1 : -1)));
           if (next !== cur) h.setNodeField(node.id, c.field, next, cx);
         })
-        .child(div().text_size(12).font_weight(500).text_color(FG).child(c.label))
+        .child(div().text_size(13.5).font_weight(500).text_color(FG).child(safeText(c.label)))
         .child(
           h_flex()
             .items_center()
-            .gap(8)
+            .gap(9)
             .child(
               div()
                 .id(`mx-istep-m-${node.id}-${c.field}`)
-                .px(8)
-                .py(3)
+                .px(9)
+                .py(4)
                 .rounded(4)
                 .bg(RAISED)
-                .text_size(12)
+                .text_size(13.5)
                 .text_color(WHITE)
                 .cursor_pointer()
                 .on_mouse_down("left", (_e, cx) => {
@@ -571,15 +612,15 @@ export class InspectorView extends View {
                 })
                 .child("−")
             )
-            .child(div().text_size(12.5).font_weight(700).text_color(WHITE).child(String(cur)))
+            .child(div().text_size(14).font_weight(700).text_color(WHITE).child(String(cur)))
             .child(
               div()
                 .id(`mx-istep-p-${node.id}-${c.field}`)
-                .px(8)
-                .py(3)
+                .px(9)
+                .py(4)
                 .rounded(4)
                 .bg(RAISED)
-                .text_size(12)
+                .text_size(13.5)
                 .text_color(WHITE)
                 .cursor_pointer()
                 .on_mouse_down("left", (_e, cx) => {
@@ -602,24 +643,24 @@ export class InspectorView extends View {
 
     return v_flex()
       .w_full()
-      .gap(4)
+      .gap(5)
       .child(
         h_flex()
           .justify_between()
-          .child(div().text_size(11.5).font_weight(600).text_color(MUTED).child(c.label))
-          .when(c.wired, el => el.child(div().text_size(10.5).text_color(AMBER).child("wired via port")))
+          .child(div().text_size(13).font_weight(600).text_color(MUTED).child(safeText(c.label)))
+          .when(c.wired, el => el.child(div().text_size(12).text_color(AMBER).child("wired via port")))
       )
       .child(
         div()
           .id(`mx-ifld-${node.id}-${c.field}`)
           .w_full()
-          .px(10)
-          .py(7)
-          .rounded(5)
+          .px(11)
+          .py(8)
+          .rounded(6)
           .bg(INPUT_BG)
           .border(1)
           .border_color(editing ? CYAN : c.wired ? alpha(AMBER, 0.7) : BORDER)
-          .text_size(12)
+          .text_size(13.5)
           .text_color(editing ? WHITE : rawVal ? FG : DIM)
           .cursor_text()
           .on_mouse_down("left", (_e, cx) => {
@@ -646,27 +687,27 @@ export class InspectorView extends View {
     return v_flex()
       .w_full()
       .flex_none()
-      .p(10)
-      .rounded(8)
+      .p(12)
+      .rounded(9)
       .bg(CARD_BG)
       .border(1)
       .border_color(alpha(PINK, 0.5))
-      .gap(7)
-      .child(div().text_size(11).font_weight(700).text_color(PINK).child("Save as reusable node (Yours)"))
+      .gap(8)
+      .child(div().text_size(12.5).font_weight(700).text_color(PINK).child("Save as reusable node (Yours)"))
       .child(
         h_flex()
-          .gap(6)
+          .gap(7)
           .child(
             div()
               .id("mx-savenode-name")
               .flex_1()
-              .px(8)
-              .py(6)
-              .rounded(4)
+              .px(9)
+              .py(7)
+              .rounded(5)
               .bg(INPUT_BG)
               .border(1)
               .border_color(editing ? PINK : BORDER)
-              .text_size(11.5)
+              .text_size(13)
               .text_color(WHITE)
               .cursor_text()
               .on_mouse_down("left", (_e, cx) => {
@@ -678,18 +719,18 @@ export class InspectorView extends View {
                   scriptNodeId,
                 }, cx);
               })
-              .child(display)
+              .child(safeText(display))
           )
           .child(
             div()
               .id("mx-savenode-btn")
-              .px(11)
-              .py(6)
-              .rounded(4)
+              .px(13)
+              .py(7)
+              .rounded(5)
               .bg(alpha(PINK, 0.24))
               .border(1)
               .border_color(PINK)
-              .text_size(11.5)
+              .text_size(13)
               .font_weight(600)
               .text_color(WHITE)
               .cursor_pointer()
@@ -728,12 +769,12 @@ export class InspectorView extends View {
       .relative()
       .w_full()
       .flex_none()
-      .p(8)
-      .rounded(5)
+      .p(9)
+      .rounded(6)
       .bg(INPUT_BG)
       .border(1)
       .border_color(isDiff ? alpha(AMBER, 0.45) : BORDER_SUBTLE)
-      .gap(2)
+      .gap(2.5)
       .on_scroll_wheel((ev, cx) => {
         if (maxS <= 0) return;
         const dy = Number(ev?.delta?.y ?? 0);
@@ -747,7 +788,7 @@ export class InspectorView extends View {
           .justify_between()
           .items_center()
           .gap(6)
-          .child(div().text_size(10.5).font_weight(700).text_color(titleCol).child(title))
+          .child(div().text_size(12).font_weight(700).text_color(titleCol).child(safeText(title)))
           .when(maxS > 0, el =>
             el.child(
               h_flex()
@@ -756,10 +797,10 @@ export class InspectorView extends View {
                 .child(
                   div()
                     .id(`mx-sc-up-${scrollKey}`)
-                    .px(4)
+                    .px(5)
                     .rounded(3)
                     .bg(RAISED)
-                    .text_size(9.5)
+                    .text_size(11)
                     .text_color(curS > 0 ? CYAN : DIM)
                     .cursor_pointer()
                     .on_mouse_down("left", (_e, cx) => {
@@ -770,17 +811,17 @@ export class InspectorView extends View {
                 )
                 .child(
                   div()
-                    .text_size(9.5)
+                    .text_size(11)
                     .text_color(MUTED)
                     .child(`${curS + 1}–${end}/${total}`)
                 )
                 .child(
                   div()
                     .id(`mx-sc-dn-${scrollKey}`)
-                    .px(4)
+                    .px(5)
                     .rounded(3)
                     .bg(RAISED)
-                    .text_size(9.5)
+                    .text_size(11)
                     .text_color(curS < maxS ? CYAN : DIM)
                     .cursor_pointer()
                     .on_mouse_down("left", (_e, cx) => {
@@ -802,24 +843,24 @@ export class InspectorView extends View {
       box.child(
         div()
           .w_full()
-          .pr(maxS > 0 ? 8 : 0)
+          .pr(maxS > 0 ? 10 : 0)
           .truncate()
-          .text_size(11)
+          .text_size(12.5)
           .text_color(lnCol)
-          .child(truncate(ln, 52))
+          .child(truncate(ln, 48))
       );
     }
 
     if (maxS > 0) {
-      const trackH = Math.max(36, visibleRows * 14);
-      const thumbH = Math.max(18, Math.round((visibleRows / total) * trackH));
+      const trackH = Math.max(40, visibleRows * 16);
+      const thumbH = Math.max(20, Math.round((visibleRows / total) * trackH));
       const thumbY = Math.round((curS / maxS) * (trackH - thumbH));
       box.child(
         div()
           .absolute()
           .right(3)
-          .top(24)
-          .w(3)
+          .top(28)
+          .w(3.5)
           .h(trackH)
           .rounded_full()
           .bg(alpha(WHITE, 0.08))
@@ -828,10 +869,10 @@ export class InspectorView extends View {
               .absolute()
               .left(0)
               .top(thumbY)
-              .w(3)
+              .w(3.5)
               .h(thumbH)
               .rounded_full()
-              .bg(alpha(CYAN, 0.6))
+              .bg(alpha(CYAN, 0.62))
           )
       );
     }
@@ -882,59 +923,63 @@ export class InspectorView extends View {
     const liveCard = v_flex()
       .w_full()
       .flex_none()
-      .p(10)
-      .rounded(8)
+      .p(12)
+      .rounded(9)
       .bg(CARD_BG)
       .border(1)
       .border_color(activeErr ? alpha(RED, 0.55) : (useRun || monScope) ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
-      .gap(6)
+      .gap(7)
       .child(
         h_flex()
           .justify_between()
           .items_center()
-          .gap(6)
+          .gap(5)
           .child(
             h_flex()
+              .flex_1()
+              .min_w(0)
+              .overflow_hidden()
               .items_center()
               .gap(6)
-              .child(div().w(7).h(7).rounded_full().bg(activeErr ? RED : (useRun || monScope) ? GREEN : DIM))
-              .child(div().text_size(11).font_weight(700).text_color(CYAN).child(useRun ? "RUN OUTPUT" : "LIVE OUTPUT"))
+              .child(div().w(8).h(8).flex_none().rounded_full().bg(activeErr ? RED : (useRun || monScope) ? GREEN : DIM))
+              .child(div().flex_none().text_size(12.5).font_weight(700).text_color(CYAN).child(useRun ? "RUN OUTPUT" : "LIVE OUTPUT"))
               .when(!useRun && Boolean(monitorNode), el =>
-                el.child(div().text_size(10).text_color(MUTED).child(`(${monitorNode.name})`))
+                el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(MUTED).child(`(${safeText(monitorNode.name)})`))
               )
           )
           .child(
             h_flex()
+              .flex_none()
               .items_center()
               .gap(5)
               .child(
                 div()
                   .id("mx-insp-run-here")
                   .px(7)
-                  .py(2)
+                  .py(3)
                   .rounded(4)
                   .bg(alpha(h.runHereConfirm ? ORANGE : GREEN, 0.2))
                   .border(1)
                   .border_color(h.runHereConfirm ? ORANGE : GREEN)
-                  .text_size(10)
+                  .text_size(11.5)
                   .font_weight(600)
                   .text_color(WHITE)
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
                     h.runInMatrix(cx);
                   })
-                  .child(h.runHereConfirm ? "Confirm Run" : "▶ Run Here")
+                  .child(h.runHereConfirm ? "Confirm" : "▶ Run")
               )
               .child(
                 div()
                   .id("mx-insp-drop-scope")
                   .px(7)
-                  .py(2)
+                  .py(3)
                   .rounded(4)
                   .bg(alpha(CYAN, 0.16))
                   .border(1)
                   .border_color(alpha(CYAN, 0.5))
-                  .text_size(10)
+                  .text_size(11.5)
                   .font_weight(600)
                   .text_color(CYAN)
                   .cursor_pointer()
@@ -955,17 +1000,17 @@ export class InspectorView extends View {
           .child(
             h_flex()
               .items_center()
-              .gap(5)
+              .gap(6)
               .child(
                 div()
                   .id("mx-out-tab-out")
-                  .px(7)
-                  .py(2)
+                  .px(8)
+                  .py(3)
                   .rounded(4)
                   .bg(outTab === "output" ? alpha(CYAN, 0.2) : INPUT_BG)
                   .border(1)
                   .border_color(outTab === "output" ? CYAN : BORDER_SUBTLE)
-                  .text_size(10)
+                  .text_size(11.5)
                   .font_weight(600)
                   .text_color(outTab === "output" ? WHITE : MUTED)
                   .cursor_pointer()
@@ -980,13 +1025,13 @@ export class InspectorView extends View {
                 el.child(
                   div()
                     .id("mx-out-tab-diff")
-                    .px(7)
-                    .py(2)
+                    .px(8)
+                    .py(3)
                     .rounded(4)
                     .bg(outTab === "diff" ? alpha(AMBER, 0.22) : INPUT_BG)
                     .border(1)
                     .border_color(outTab === "diff" ? AMBER : BORDER_SUBTLE)
-                    .text_size(10)
+                    .text_size(11.5)
                     .font_weight(600)
                     .text_color(outTab === "diff" ? WHITE : AMBER)
                     .cursor_pointer()
@@ -1001,7 +1046,7 @@ export class InspectorView extends View {
           )
           .child(
             div()
-              .text_size(10)
+              .text_size(11.5)
               .text_color(activeErr ? RED : GREEN)
               .child(`exit ${exitCode} · ${durMs}ms · ${formatBytes(totalBytes)}`)
           )
@@ -1028,17 +1073,17 @@ export class InspectorView extends View {
       } else if (errLines.length === 0) {
         liveCard.child(
           div()
-            .px(8)
-            .py(7)
+            .px(9)
+            .py(8)
             .rounded(5)
             .bg(INPUT_BG)
-            .text_size(11)
+            .text_size(12.5)
             .text_color(DIM)
             .child(
               useRun
                 ? `Completed with empty stdout (exit ${exitCode}, ${durMs}ms).`
                 : monScope
-                  ? (monScope.status_text || "No stdout yet — click ▶ Run Here [^R].")
+                  ? safeText(monScope.status_text || "No stdout yet — click ▶ Run Here [^R].")
                   : "Click ▶ Run Here [^R] to run inside Matrix, or drop a Scope node."
             )
         );
@@ -1051,21 +1096,21 @@ export class InspectorView extends View {
       v_flex()
         .w_full()
         .flex_none()
-        .p(11)
-        .rounded(8)
+        .p(12)
+        .rounded(9)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER_SUBTLE)
-        .gap(6)
-        .child(div().text_size(11).font_weight(700).text_color(MUTED).child("GENERATED BASH"))
+        .gap(7)
+        .child(div().text_size(12).font_weight(700).text_color(MUTED).child("GENERATED BASH"))
         .child(
           div()
-            .p(8)
-            .rounded(5)
+            .p(9)
+            .rounded(6)
             .bg(INPUT_BG)
             .border(1)
             .border_color(BORDER_SUBTLE)
-            .text_size(11.5)
+            .text_size(13)
             .text_color(bash ? CYAN : DIM)
             .child(bash ? truncate(bash, 300) : "(double-click canvas or press 'a' to paste bash)")
         )
@@ -1076,14 +1121,14 @@ export class InspectorView extends View {
         v_flex()
           .w_full()
           .flex_none()
-          .p(10)
-          .rounded(8)
+          .p(12)
+          .rounded(9)
           .bg(alpha(ORANGE, 0.14))
           .border(1)
           .border_color(ORANGE)
-          .gap(4)
-          .child(div().text_size(11.5).font_weight(700).text_color(ORANGE).child("Writes disk — preview paused"))
-          .child(div().text_size(11).text_color(FG).child(`Mutating: ${guard.mutating_nodes.join(", ")}`))
+          .gap(5)
+          .child(div().text_size(13).font_weight(700).text_color(ORANGE).child("Writes disk — preview paused"))
+          .child(div().text_size(12.5).text_color(FG).child(`Mutating: ${safeText(guard.mutating_nodes.join(", "))}`))
       );
     }
 
@@ -1091,15 +1136,15 @@ export class InspectorView extends View {
       const pbox = v_flex()
         .w_full()
         .flex_none()
-        .p(10)
-        .rounded(8)
+        .p(12)
+        .rounded(9)
         .bg(alpha(RED, 0.14))
         .border(1)
         .border_color(RED)
-        .gap(4)
-        .child(div().text_size(11.5).font_weight(700).text_color(RED).child(`Diagnostics (${probs.length})`));
+        .gap(5)
+        .child(div().text_size(13).font_weight(700).text_color(RED).child(`Diagnostics (${probs.length})`));
       for (let i = 0; i < Math.min(4, probs.length); i++) {
-        pbox.child(div().text_size(11).text_color(FG).child(truncate(probs[i].message, 90)));
+        pbox.child(div().text_size(12.5).text_color(FG).child(truncate(probs[i].message, 90)));
       }
       items.push(pbox);
     }
@@ -1108,18 +1153,18 @@ export class InspectorView extends View {
       v_flex()
         .w_full()
         .flex_none()
-        .p(10)
-        .rounded(8)
+        .p(12)
+        .rounded(9)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER_SUBTLE)
-        .gap(4)
-        .child(div().text_size(11).font_weight(700).text_color(MUTED).child("BITWIG ERGONOMICS"))
-        .child(div().text_size(10.5).text_color(FG).child("• Double-click canvas / drop wire = Quick-Add"))
-        .child(div().text_size(10.5).text_color(FG).child("• Drop module onto wire = auto-splice in"))
-        .child(div().text_size(10.5).text_color(FG).child("• Right-drag wires = knife cutter ✂"))
-        .child(div().text_size(10.5).text_color(FG).child("• Arrows = nudge · Ctrl+D = duplicate"))
-        .child(div().text_size(10.5).text_color(FG).child("• Wheel / Alt+Wheel / Ctrl+Wheel = pan & zoom"))
+        .gap(5)
+        .child(div().text_size(12).font_weight(700).text_color(MUTED).child("BITWIG ERGONOMICS"))
+        .child(div().text_size(12).text_color(FG).child("• Double-click canvas / drop wire = Quick-Add"))
+        .child(div().text_size(12).text_color(FG).child("• Drop module onto wire = auto-splice in"))
+        .child(div().text_size(12).text_color(FG).child("• Right-drag wires = knife cutter ✂"))
+        .child(div().text_size(12).text_color(FG).child("• Select group + m = mute · Ctrl+D = dup"))
+        .child(div().text_size(12).text_color(FG).child("• Wheel / Alt+Wheel / Ctrl+Wheel = pan & zoom"))
     );
 
     return items;
@@ -1186,10 +1231,10 @@ export class InspectorView extends View {
     const codeBox = v_flex()
       .id("mx-toml-editor")
       .w_full()
-      .h(324)
-      .p(8)
+      .h(360)
+      .p(9)
       .gap(1)
-      .rounded(6)
+      .rounded(7)
       .bg(INPUT_BG)
       .border(1.5)
       .border_color(editing ? CYAN : BORDER)
@@ -1229,15 +1274,15 @@ export class InspectorView extends View {
       codeBox.child(
         h_flex()
           .w_full()
-          .h(17)
-          .gap(7)
+          .h(19)
+          .gap(8)
           .items_center()
           .bg(isCurLine ? alpha(CYAN, 0.08) : "#00000000")
           .child(
             div()
-              .w(22)
+              .w(24)
               .flex_none()
-              .text_size(10)
+              .text_size(11.5)
               .text_color(isCurLine ? CYAN : DIM)
               .child(String(li + 1).padStart(2, " "))
           )
@@ -1246,9 +1291,9 @@ export class InspectorView extends View {
               .flex_1()
               .min_w(0)
               .truncate()
-              .text_size(11)
+              .text_size(12.5)
               .text_color(isCurLine ? WHITE : editing ? FG : MUTED)
-              .child(lineText || " ")
+              .child(safeText(lineText || " "))
           )
       );
     }
@@ -1269,19 +1314,19 @@ export class InspectorView extends View {
             .flex_1()
             .min_w(0)
             .truncate()
-            .text_size(12.5)
+            .text_size(14.5)
             .font_weight(700)
             .text_color(WHITE)
-            .child(`${target.name} (${target.node_type}.toml)`)
+            .child(safeText(`${target.name} (${target.node_type}.toml)`))
         )
         .child(
           div()
             .flex_none()
-            .px(6)
-            .py(2)
+            .px(7)
+            .py(2.5)
             .rounded(4)
             .bg(alpha(badgeCol, 0.18))
-            .text_size(10)
+            .text_size(11.5)
             .font_weight(600)
             .text_color(badgeCol)
             .child(badgeText)
@@ -1297,19 +1342,19 @@ export class InspectorView extends View {
             .flex_1()
             .min_w(0)
             .truncate()
-            .text_size(10)
+            .text_size(11.5)
             .text_color(DIM)
-            .child(pathHint)
+            .child(safeText(pathHint))
         )
         .when(editing, el =>
           el.child(
             div()
               .flex_none()
-              .px(5)
-              .py(1)
-              .rounded(3)
+              .px(6)
+              .py(1.5)
+              .rounded(4)
               .bg(alpha(CYAN, 0.16))
-              .text_size(9.5)
+              .text_size(11)
               .font_weight(600)
               .text_color(CYAN)
               .child("EDITING · ^S save · Esc")
@@ -1323,7 +1368,7 @@ export class InspectorView extends View {
         div()
           .w_full()
           .flex_none()
-          .text_size(10.5)
+          .text_size(12)
           .text_color(DIM)
           .child("Click inside the .toml box to edit directly (arrows, Enter, Tab, ^V paste, wheel scroll, ^S save).")
       );
@@ -1331,20 +1376,20 @@ export class InspectorView extends View {
 
     items.push(
       h_flex()
-        .gap(7)
+        .gap(8)
         .w_full()
         .flex_none()
         .child(
           div()
             .id("mx-toml-save-btn")
             .flex_1()
-            .px(10)
-            .py(7)
-            .rounded(5)
+            .px(11)
+            .py(8)
+            .rounded(6)
             .bg(alpha(editing ? GREEN : CYAN, 0.22))
             .border(1)
             .border_color(editing ? GREEN : CYAN)
-            .text_size(11.5)
+            .text_size(13)
             .font_weight(600)
             .text_color(WHITE)
             .cursor_pointer()
@@ -1357,13 +1402,13 @@ export class InspectorView extends View {
           el.child(
             div()
               .id("mx-toml-reset-btn")
-              .px(10)
-              .py(7)
-              .rounded(5)
+              .px(11)
+              .py(8)
+              .rounded(6)
               .bg(alpha(AMBER, 0.22))
               .border(1)
               .border_color(AMBER)
-              .text_size(11.5)
+              .text_size(13)
               .font_weight(600)
               .text_color(WHITE)
               .cursor_pointer()
@@ -1377,13 +1422,13 @@ export class InspectorView extends View {
           el.child(
             div()
               .id("mx-toml-del-btn")
-              .px(10)
-              .py(7)
-              .rounded(5)
+              .px(11)
+              .py(8)
+              .rounded(6)
               .bg(alpha(RED, 0.2))
               .border(1)
               .border_color(RED)
-              .text_size(11.5)
+              .text_size(13)
               .font_weight(600)
               .text_color(WHITE)
               .cursor_pointer()
@@ -1401,13 +1446,13 @@ export class InspectorView extends View {
           .id("mx-toml-dup-btn")
           .w_full()
           .flex_none()
-          .px(10)
-          .py(6)
-          .rounded(5)
+          .px(11)
+          .py(7)
+          .rounded(6)
           .bg(CARD_BG)
           .border(1)
           .border_color(BORDER)
-          .text_size(11)
+          .text_size(12.5)
           .font_weight(500)
           .text_color(MUTED)
           .cursor_pointer()
@@ -1420,9 +1465,4 @@ export class InspectorView extends View {
 
     return items;
   }
-}
-
-function truncate(s, max) {
-  const str = String(s || "");
-  return str.length > max ? str.slice(0, max - 1) + "…" : str;
 }

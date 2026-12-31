@@ -690,4 +690,56 @@ echo "done"
         assert!(r2.diff_lines.iter().any(|l| l == "+ alpha"));
         assert!(r2.diff_lines.iter().any(|l| l == "+ gamma"));
     }
+
+    #[test]
+    fn tight_flush_placement_does_not_push_and_group_set_bypass_works() {
+        let (mut sess, mut reg) = make_sess("echo hi | grep hi | wc -l", false);
+        let mut probs = Vec::new();
+        let v0 = build_view(&sess, &reg, Vec::new());
+        let n0 = &v0.nodes[0];
+        let n1 = &v0.nodes[1];
+        let n2 = &v0.nodes[2];
+
+        // 1. Place node 1 FLUSH against node 0's right edge (gx = n0.gx + n0.gw, zero gap!) -> node 0 MUST NOT move!
+        let flush_x = n0.gx + n0.gw;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::MoveNode {
+                node_id: n1.id,
+                gx: flush_x,
+                gy: n0.gy,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let m0 = v1.nodes.iter().find(|n| n.id == n0.id).unwrap();
+        let m1 = v1.nodes.iter().find(|n| n.id == n1.id).unwrap();
+        assert_eq!((m0.gx, m0.gy), (n0.gx, n0.gy), "flush placement pushed neighbor!");
+        assert_eq!((m1.gx, m1.gy), (flush_x, n0.gy), "flush node moved unexpectedly!");
+
+        // 2. Group SetBypass mutes multiple selected nodes in one atomic undoable op!
+        let group_ids = vec![n1.id, n2.id];
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetBypass {
+                node_ids: group_ids.clone(),
+                bypassed: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        assert!(v2.nodes.iter().find(|n| n.id == n1.id).unwrap().bypassed);
+        assert!(v2.nodes.iter().find(|n| n.id == n2.id).unwrap().bypassed);
+        assert_eq!(v2.bash, "echo hi");
+
+        // Single undo restores BOTH nodes simultaneously!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        assert!(!v3.nodes.iter().find(|n| n.id == n1.id).unwrap().bypassed);
+        assert!(!v3.nodes.iter().find(|n| n.id == n2.id).unwrap().bypassed);
+    }
 }

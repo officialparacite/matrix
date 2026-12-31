@@ -10,14 +10,19 @@ import { h_flex, v_flex } from "gpui-base";
 import {
   CANVAS_BG, CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
-  GRID_UNIT, EFFECT_META,
+  GRID_UNIT, CARD_TOP_H, CARD_HEADER_H, CARD_FOOTER_H, EFFECT_META,
   sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
-  staticPortsForNode, portScreenPos, wireControlPoints, kindsCompatible, isForbiddenPair,
-  bezierPointAndTangent, arrowTriangle, minimapGeometry, formatBytes,
+  staticPortsForNode, portScreenPos, wireControlPoints, isFlushDocked,
+  kindsCompatible, isForbiddenPair, bezierPointAndTangent, arrowTriangle,
+  minimapGeometry, formatBytes, safeText, truncate,
 } from "./theme.js";
 
-const MM_W = 186;
-const MM_H = 108;
+const MM_W = 204;
+const MM_H = 118;
+const MUTE_GRAY = "#7a8881";
+const MUTE_ACCENT = "#49544f";
+const MUTE_BORDER = "#37423d";
+const MUTE_BG = "#0d110f";
 
 export class CanvasView extends View {
   init(p) {
@@ -30,10 +35,24 @@ export class CanvasView extends View {
     const cam = h.camera;
     const w = Math.max(120, h.canvasSize.w || 960);
     const hPx = Math.max(120, h.canvasSize.h || 560);
-    const nodes = g?.nodes || [];
+    const rawNodes = g?.nodes || [];
     const wires = g?.wires || [];
     const isPanning = h.drag?.kind === "pan";
+    const isDraggingNodes = h.drag?.kind === "node";
     const panCursor = isPanning || h.panReady;
+    const livePos = h.drag?.livePositions || null;
+
+    // Build effective node view with LIVE grid-quantized drag & auto-push neighbor positions
+    // so both cards AND all attached patch cords flex live in real time!
+    const effNodes = [];
+    const nodeMap = new Map();
+    for (let i = 0; i < rawNodes.length; i++) {
+      const n = rawNodes[i];
+      const lp = livePos ? livePos.get(n.id) : null;
+      const eff = lp ? { ...n, gx: lp.gx, gy: lp.gy } : n;
+      effNodes.push(eff);
+      nodeMap.set(eff.id, eff);
+    }
 
     const layers = [];
 
@@ -43,25 +62,27 @@ export class CanvasView extends View {
       for (let i = 0; i < gridEls.length; i++) layers.push(gridEls[i]);
     }
 
-    // 2. Patch cords (uniformly scaled thickness, gravity sag, live flow dots & wire-insert highlights)
-    const nodeMap = new Map();
-    for (let i = 0; i < nodes.length; i++) nodeMap.set(nodes[i].id, nodes[i]);
-
+    // 2. Patch cords (live flexing Bezier cables + flush docking pills + signal glow)
     const wireEls = this.buildWireLayers(wires, nodeMap, w, hPx, cam, h);
     for (let i = 0; i < wireEls.length; i++) layers.push(wireEls[i]);
 
-    // 3. Viewport-culled uniformly scaled module cards
-    for (let i = 0; i < nodes.length; i++) {
-      const n = nodes[i];
+    // 3. Viewport-culled uniformly scaled module cards (lifted dragged cards paint last on top!)
+    const liftedCards = [];
+    for (let i = 0; i < effNodes.length; i++) {
+      const n = effNodes[i];
       const r = nodeScreenRect(n, cam);
-      if (r.x + r.w < -160 || r.x > w + 160 || r.y + r.h < -160 || r.y > hPx + 160) {
+      if (r.x + r.w < -180 || r.x > w + 180 || r.y + r.h < -180 || r.y > hPx + 180) {
         continue;
       }
-      layers.push(this.renderNodeCard(n, r, cam));
+      const dragRole = livePos ? (livePos.get(n.id)?.role || null) : null;
+      const card = this.renderNodeCard(n, r, cam, dragRole);
+      if (dragRole === "drag") liftedCards.push(card);
+      else layers.push(card);
     }
+    for (let i = 0; i < liftedCards.length; i++) layers.push(liftedCards[i]);
 
     // 4. Empty-canvas welcome
-    if (nodes.length === 0) {
+    if (effNodes.length === 0) {
       layers.push(
         div()
           .absolute()
@@ -75,17 +96,17 @@ export class CanvasView extends View {
           .child(
             v_flex()
               .items_center()
-              .gap(8)
-              .px(26)
-              .py(20)
-              .rounded(10)
+              .gap(10)
+              .px(30)
+              .py(24)
+              .rounded(11)
               .bg(alpha("#0f1914", 0.92))
               .border(1)
               .border_color(BORDER)
-              .child(div().text_size(14.5).font_weight(700).text_color(WHITE).child("Empty Matrix Canvas"))
+              .child(div().text_size(17).font_weight(700).text_color(WHITE).child("Empty Matrix Canvas"))
               .child(
                 div()
-                  .text_size(12)
+                  .text_size(13.5)
                   .text_color(MUTED)
                   .child("Double-click canvas for Quick-Add · Drag a primitive above · Drop Scope anywhere to inspect output")
               )
@@ -95,7 +116,7 @@ export class CanvasView extends View {
 
     // 5. Floating live interactive Viewport Minimap (bottom-right)
     if (w >= 340 && hPx >= 200) {
-      layers.push(this.renderMinimap(g, cam, w, hPx));
+      layers.push(this.renderMinimap(effNodes, cam, w, hPx));
     }
 
     // 6. Subtle Hand-Pan indicator pill when Alt/Shift held or panning
@@ -105,13 +126,13 @@ export class CanvasView extends View {
           .absolute()
           .left(14)
           .bottom(14)
-          .px(10)
-          .py(4)
+          .px(12)
+          .py(5)
           .rounded(6)
           .bg(alpha("#0d1a14", 0.92))
           .border(1)
           .border_color(CYAN)
-          .text_size(11)
+          .text_size(12.5)
           .font_weight(600)
           .text_color(CYAN)
           .child(isPanning ? "✋ Panning canvas" : "✋ Drag to pan · Wheel = horizontal")
@@ -129,7 +150,7 @@ export class CanvasView extends View {
       .on_scroll_wheel((ev, cx) => h.onCanvasWheel(ev, cx))
       .children(layers);
 
-    return isPanning ? root.cursor_grabbing() : panCursor ? root.cursor_grab() : root.cursor_default();
+    return (isPanning || isDraggingNodes) ? root.cursor_grabbing() : panCursor ? root.cursor_grab() : root.cursor_default();
   }
 
   buildAdaptiveGrid(w, hPx, cam) {
@@ -182,8 +203,9 @@ export class CanvasView extends View {
     const strokeByColor = new Map();
     const fillByColor = new Map();
     const badges = [];
-    const strokeW = Math.max(0.85, 2.6 * z);
-    const arrowSz = Math.max(2.2, 6.8 * z);
+    const flushBridges = [];
+    const strokeW = Math.max(1.0, 3.0 * z);
+    const arrowSz = Math.max(2.6, 8.0 * z);
 
     for (let i = 0; i < wires.length; i++) {
       const wire = wires[i];
@@ -195,19 +217,45 @@ export class CanvasView extends View {
       const p0 = portScreenPos(fn, wire.from_port, "out", cam);
       const p1 = portScreenPos(tn, wire.to_port, "in", cam);
 
-      const minX = Math.min(p0.x, p1.x) - 80;
-      const maxX = Math.max(p0.x, p1.x) + 80;
-      const minY = Math.min(p0.y, p1.y) - 80;
-      const maxY = Math.max(p0.y, p1.y) + 80;
+      const minX = Math.min(p0.x, p1.x) - 100;
+      const maxX = Math.max(p0.x, p1.x) + 100;
+      const minY = Math.min(p0.y, p1.y) - 100;
+      const maxY = Math.max(p0.y, p1.y) + 100;
       if (maxX < 0 || minX > w || maxY < 0 || minY > hPx) continue;
 
-      const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
       const isKnifeCut = knifeHitIds.includes(wire.id);
       const isInsertTarget = wire.id === insertWireId;
       const selected = selWires.includes(wire.id);
-      const color = sigColor(wire.kind);
+      const mutedWire = Boolean(fn.bypassed || tn.bypassed);
+      const baseColor = sigColor(wire.kind);
+      const color = mutedWire && !selected && !isKnifeCut && !isInsertTarget ? alpha(baseColor, 0.36) : baseColor;
+
+      // Bitwig Flush Docking: when connected cards abut flush (`fn.right == tn.left`),
+      // draw a sleek glowing bridge pill across the shared seam instead of a scrunched Bezier!
+      if (isFlushDocked(fn, tn, p0, p1, z)) {
+        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected ? WHITE : baseColor;
+        const bx = Math.min(p0.x, p1.x);
+        const bw = Math.max(8, Math.abs(p1.x - p0.x));
+        const bh = Math.max(4, Math.round(7.5 * z));
+        const by = Math.round((p0.y + p1.y) / 2 - bh / 2);
+        flushBridges.push(
+          div()
+            .absolute()
+            .left(Math.round(bx))
+            .top(by)
+            .w(Math.round(bw))
+            .h(bh)
+            .rounded_full()
+            .bg(mutedWire && !selected ? alpha(hiCol, 0.4) : hiCol)
+            .border(Math.max(0.75, 1.2 * z))
+            .border_color(selected || isKnifeCut ? WHITE : alpha(WHITE, 0.65))
+        );
+        continue;
+      }
+
+      const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, z);
       const upScope = h.graph?.scopes?.[wire.from_node] || h.graph?.scopes?.[String(wire.from_node)];
-      const hasLiveSignal = Boolean(upScope && upScope.out_lines > 0 && wire.role === "pipe");
+      const hasLiveSignal = Boolean(!mutedWire && upScope && upScope.out_lines > 0 && wire.role === "pipe");
 
       if (isKnifeCut || isInsertTarget || selected) {
         const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : WHITE;
@@ -235,7 +283,7 @@ export class CanvasView extends View {
             .move_to(p0.x, p0.y)
             .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
             .build();
-          if (glow) out.push(window.paint_path(glow, alpha(color, 0.16)).absolute().left(0).top(0).w(w).h(hPx));
+          if (glow) out.push(window.paint_path(glow, alpha(baseColor, 0.16)).absolute().left(0).top(0).w(w).h(hPx));
         }
 
         let sb = strokeByColor.get(color);
@@ -256,22 +304,22 @@ export class CanvasView extends View {
 
       if (wire.split_fanout || wire.badge) {
         const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.34);
-        const bFs = Math.max(2.5, 10 * z);
+        const bFs = Math.max(2.8, 12 * z);
         badges.push(
           div()
             .absolute()
-            .left(Math.round(bp.x - 14 * z))
-            .top(Math.round(bp.y - 10 * z))
-            .px(Math.max(1.5, 5.5 * z))
-            .py(Math.max(0.5, 1 * z))
-            .rounded(Math.max(1.5, 4 * z))
+            .left(Math.round(bp.x - 16 * z))
+            .top(Math.round(bp.y - 12 * z))
+            .px(Math.max(2, 6.5 * z))
+            .py(Math.max(0.5, 1.5 * z))
+            .rounded(Math.max(2, 5 * z))
             .bg("#0b1712")
-            .border(Math.max(0.5, 1 * z))
-            .border_color(alpha(color, 0.72))
+            .border(Math.max(0.5, 1.1 * z))
+            .border_color(alpha(baseColor, 0.72))
             .text_size(bFs)
             .font_weight(600)
-            .text_color(color)
-            .child(wire.badge || "split")
+            .text_color(baseColor)
+            .child(safeText(wire.badge || "split"))
         );
       }
     }
@@ -284,6 +332,7 @@ export class CanvasView extends View {
       const path = fb.build();
       if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));
     }
+    for (let i = 0; i < flushBridges.length; i++) out.push(flushBridges[i]);
     for (let i = 0; i < badges.length; i++) out.push(badges[i]);
     return out;
   }
@@ -301,34 +350,37 @@ export class CanvasView extends View {
     return ok ? "valid" : "dim";
   }
 
-  renderNodeCard(node, rect, cam) {
+  renderNodeCard(node, rect, cam, dragRole = null) {
     const h = this.host;
     const z = cam.zoom;
     const selected = h.sel.nodeIds.includes(node.id);
-    const famCol = familyColor(node.family);
+    const isLifted = dragRole === "drag";
+    const isPushed = dragRole === "push";
+    const rawFamCol = familyColor(node.family);
     const eff = EFFECT_META[node.effect] || EFFECT_META.pure;
     const portsIn = staticPortsForNode(node, "in");
     const portsOut = staticPortsForNode(node, "out");
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
     const isScopeNode = node.node_type === "probe";
     const isBypassed = Boolean(node.bypassed);
+    const famCol = isBypassed ? MUTE_ACCENT : rawFamCol;
 
-    // Pure Bitwig 1:1 uniform vector proportions across 15%–300% zoom!
-    const cardRadius = Math.max(2, 9 * z);
-    const cardBorder = Math.max(0.75, (selected ? 2 : 1.15) * z);
-    const topBarWrapH = 7.5 * z;
-    const topBarH = Math.max(1, 2.8 * z);
-    const topBarPadX = Math.max(2, 10 * z);
-    const topBarPadT = Math.max(1, 4.5 * z);
-    const headerH = 27 * z;
-    const footerH = 20 * z;
-    const dotSize = Math.max(2.6, 11 * z);
-    const dotBorder = Math.max(0.65, 2 * z);
-    const titleFs = Math.max(2.4, 12.5 * z);
-    const summaryFs = Math.max(2, 10 * z);
-    const tagFs = Math.max(2, 9 * z);
-    const portFs = Math.max(2, 10 * z);
-    const footFs = Math.max(2, 9.5 * z);
+    // Pure Bitwig 1:1 uniform vector proportions scaled to CATALYST U = 1.25!
+    const cardRadius = Math.max(2.5, 10.5 * z);
+    const cardBorder = Math.max(0.85, (isLifted ? 2.6 : selected ? 2.2 : isPushed ? 1.8 : 1.25) * z);
+    const topBarWrapH = CARD_TOP_H * z;
+    const topBarH = Math.max(1.2, 3.3 * z);
+    const topBarPadX = Math.max(2.5, 12 * z);
+    const topBarPadT = Math.max(1.2, 5.2 * z);
+    const headerH = CARD_HEADER_H * z;
+    const footerH = CARD_FOOTER_H * z;
+    const dotSize = Math.max(3, 13 * z);
+    const dotBorder = Math.max(0.75, 2.2 * z);
+    const titleFs = Math.max(2.8, 15 * z);
+    const summaryFs = Math.max(2.4, 12 * z);
+    const tagFs = Math.max(2.2, 11 * z);
+    const portFs = Math.max(2.4, 12 * z);
+    const footFs = Math.max(2.4, 11.5 * z);
 
     // Inset rounded top accent pill INSIDE the card — all 4 curved corners remain 100% visible & crisp!
     const insetAccent = div()
@@ -339,13 +391,13 @@ export class CanvasView extends View {
       .pt(topBarPadT)
       .child(div().w_full().h(topBarH).rounded_full().bg(famCol));
 
-    // Header (transparent over CARD_BG so zero square corner bleeding!)
+    // Clean uncluttered Header (Mute/Bypass lives in Inspector; muted cards gray out visually!)
     const header = h_flex()
       .w_full()
       .h(headerH)
       .flex_none()
-      .px(Math.max(2, 8 * z))
-      .gap(Math.max(1.5, 5 * z))
+      .px(Math.max(2.5, 10 * z))
+      .gap(Math.max(2, 6 * z))
       .items_center()
       .justify_between()
       .border_b(Math.max(0.5, 1 * z))
@@ -353,7 +405,7 @@ export class CanvasView extends View {
       .child(
         h_flex()
           .items_center()
-          .gap(Math.max(1.5, 5 * z))
+          .gap(Math.max(2, 6 * z))
           .flex_1()
           .min_w(0)
           .overflow_hidden()
@@ -362,8 +414,8 @@ export class CanvasView extends View {
               .flex_none()
               .text_size(titleFs)
               .font_weight(700)
-              .text_color(WHITE)
-              .child(node.name)
+              .text_color(isBypassed ? MUTE_GRAY : WHITE)
+              .child(safeText(node.name))
           )
           .when(Boolean(node.summary), el =>
             el.child(
@@ -372,8 +424,8 @@ export class CanvasView extends View {
                 .min_w(0)
                 .truncate()
                 .text_size(summaryFs)
-                .text_color(MUTED)
-                .child(node.summary)
+                .text_color(isBypassed ? "#54605a" : MUTED)
+                .child(safeText(node.summary))
             )
           )
       )
@@ -381,47 +433,28 @@ export class CanvasView extends View {
         h_flex()
           .flex_none()
           .items_center()
-          .gap(Math.max(1, 4 * z))
-          .when(!isScopeNode, e2 =>
-            e2.child(
-              div()
-                .id(`mx-byp-${node.id}`)
-                .px(Math.max(1.2, 4 * z))
-                .py(Math.max(0.5, 1 * z))
-                .rounded(Math.max(1, 3 * z))
-                .bg(isBypassed ? alpha(AMBER, 0.28) : "#00000000")
-                .border(Math.max(0.5, 1 * z))
-                .border_color(isBypassed ? AMBER : BORDER_SUBTLE)
-                .text_size(tagFs)
-                .font_weight(700)
-                .text_color(isBypassed ? AMBER : DIM)
-                .cursor_pointer()
-                .on_mouse_down("left", (_ev, cx) => {
-                  cx.stop_propagation();
-                  h.toggleNodeBypass(node.id, cx);
-                })
-                .child("⏻")
-            )
-          )
+          .gap(Math.max(1.5, 4.5 * z))
           .when(isBypassed, e2 =>
             e2.child(
               div()
-                .px(Math.max(1.5, 5 * z))
-                .py(Math.max(0.5, 1 * z))
-                .rounded(Math.max(1, 3 * z))
-                .bg(alpha(AMBER, 0.22))
+                .px(Math.max(2, 6.5 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(MUTE_GRAY, 0.16))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(MUTE_BORDER)
                 .text_size(tagFs)
-                .font_weight(700)
-                .text_color(AMBER)
-                .child("bypassed")
+                .font_weight(600)
+                .text_color(MUTE_GRAY)
+                .child("muted")
             )
           )
           .when(!isBypassed && Boolean(node.pin_label), e2 =>
             e2.child(
               div()
-                .px(Math.max(1.5, 5 * z))
-                .py(Math.max(0.5, 1 * z))
-                .rounded(Math.max(1, 3 * z))
+                .px(Math.max(2, 6 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
                 .bg(alpha(CYAN, 0.18))
                 .border(Math.max(0.5, 1 * z))
                 .border_color(alpha(CYAN, 0.55))
@@ -435,9 +468,9 @@ export class CanvasView extends View {
             e2.child(
               div()
                 .id(`mx-split-${node.id}`)
-                .px(Math.max(1.5, 6 * z))
-                .py(Math.max(0.5, 1 * z))
-                .rounded(Math.max(1, 3 * z))
+                .px(Math.max(2, 7 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
                 .bg(alpha(AMBER, 0.22))
                 .border(Math.max(0.5, 1 * z))
                 .border_color(alpha(AMBER, 0.75))
@@ -455,9 +488,9 @@ export class CanvasView extends View {
           .when(!isBypassed && !node.pin_label && !node.can_split, e2 =>
             e2.child(
               div()
-                .px(Math.max(1.5, 5 * z))
-                .py(Math.max(0.5, 1 * z))
-                .rounded(Math.max(1, 3 * z))
+                .px(Math.max(2, 6 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
                 .bg(alpha(isScopeNode ? CYAN : eff.color, 0.16))
                 .text_size(tagFs)
                 .font_weight(600)
@@ -471,19 +504,19 @@ export class CanvasView extends View {
     const leftPortCol = v_flex()
       .flex_none()
       .h_full()
-      .pl(Math.max(1.5, 6 * z))
-      .pr(Math.max(1, 3.5 * z))
+      .pl(Math.max(2, 7.5 * z))
+      .pr(Math.max(1.5, 4.5 * z))
       .justify_around();
 
     for (let i = 0; i < portsIn.length; i++) {
       const p = portsIn[i];
-      const pCol = sigColor(p.kind);
+      const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
       const wState = this.portWireState(node, p, "in");
       leftPortCol.child(
         h_flex()
           .id(`mx-port-${node.id}-in-${p.id}`)
           .items_center()
-          .gap(Math.max(1, 4.5 * z))
+          .gap(Math.max(1.5, 5.5 * z))
           .cursor_pointer()
           .on_mouse_down("left", (ev, cx) => {
             cx.stop_propagation();
@@ -495,9 +528,17 @@ export class CanvasView extends View {
               div()
                 .text_size(portFs)
                 .font_weight(wState === "valid" ? 700 : 500)
-                .text_color(wState === "dim" ? alpha(DIM, 0.35) : wState === "valid" ? WHITE : p.connected ? WHITE : MUTED)
+                .text_color(
+                  wState === "dim"
+                    ? alpha(DIM, 0.35)
+                    : wState === "valid"
+                      ? WHITE
+                      : isBypassed
+                        ? "#5c6862"
+                        : p.connected ? WHITE : MUTED
+                )
                 .whitespace_nowrap()
-                .child(p.label)
+                .child(safeText(p.label))
             )
           )
       );
@@ -506,20 +547,20 @@ export class CanvasView extends View {
     const rightPortCol = v_flex()
       .flex_none()
       .h_full()
-      .pr(Math.max(1.5, 6 * z))
-      .pl(Math.max(1, 3.5 * z))
+      .pr(Math.max(2, 7.5 * z))
+      .pl(Math.max(1.5, 4.5 * z))
       .items_end()
       .justify_around();
 
     for (let i = 0; i < portsOut.length; i++) {
       const p = portsOut[i];
-      const pCol = sigColor(p.kind);
+      const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
       const wState = this.portWireState(node, p, "out");
       rightPortCol.child(
         h_flex()
           .id(`mx-port-${node.id}-out-${p.id}`)
           .items_center()
-          .gap(Math.max(1, 4.5 * z))
+          .gap(Math.max(1.5, 5.5 * z))
           .cursor_pointer()
           .on_mouse_down("left", (ev, cx) => {
             cx.stop_propagation();
@@ -530,9 +571,17 @@ export class CanvasView extends View {
               div()
                 .text_size(portFs)
                 .font_weight(wState === "valid" ? 700 : 500)
-                .text_color(wState === "dim" ? alpha(DIM, 0.35) : wState === "valid" ? WHITE : p.connected ? WHITE : MUTED)
+                .text_color(
+                  wState === "dim"
+                    ? alpha(DIM, 0.35)
+                    : wState === "valid"
+                      ? WHITE
+                      : isBypassed
+                        ? "#5c6862"
+                        : p.connected ? WHITE : MUTED
+                )
                 .whitespace_nowrap()
-                .child(p.label)
+                .child(safeText(p.label))
             )
           )
           .child(portJack(dotSize, dotBorder, pCol, p.connected, wState))
@@ -541,7 +590,7 @@ export class CanvasView extends View {
 
     const centerBody = isScopeNode
       ? this.renderScopeFaceplate(node, cam, scope)
-      : this.renderCenterControls(node, cam, famCol, scope);
+      : this.renderCenterControls(node, cam, famCol, scope, isBypassed);
 
     const bodyRow = h_flex()
       .flex_1()
@@ -554,27 +603,39 @@ export class CanvasView extends View {
       .when(portsOut.length > 0, el => el.child(rightPortCol));
 
     // Footer status strip with live exit-code telemetry LED + timing!
-    const hasErr = Boolean(scope?.stderr_head?.length) || (scope?.exit_code != null && scope.exit_code !== 0);
-    const ledCol = scope?.pinned
-      ? CYAN
-      : node.effect === "changes"
-        ? ORANGE
-        : hasErr
-          ? RED
-          : scope?.exit_code === 0
+    const hasErr = !isBypassed && (Boolean(scope?.stderr_head?.length) || (scope?.exit_code != null && scope.exit_code !== 0));
+    const ledCol = isBypassed
+      ? MUTE_ACCENT
+      : scope?.pinned
+        ? CYAN
+        : node.effect === "changes"
+          ? ORANGE
+          : hasErr
+            ? RED
+            : scope?.exit_code === 0
+              ? GREEN
+              : DIM;
+    const msText = !isBypassed && scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
+    const statusText = isBypassed
+      ? "muted · pass-through"
+      : (scope?.status_text || node.badge || truncate(node.bash, 30));
+    const statusCol = isBypassed
+      ? "#5c6862"
+      : hasErr
+        ? RED
+        : node.effect === "changes"
+          ? ORANGE
+          : scope?.out_lines > 0
             ? GREEN
             : DIM;
-    const msText = scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
-    const statusText = scope?.status_text || node.badge || truncate(node.bash, 30);
-    const statusCol = hasErr ? RED : node.effect === "changes" ? ORANGE : scope?.out_lines > 0 ? GREEN : DIM;
-    const ledSz = Math.max(2, 6 * z);
+    const ledSz = Math.max(2.5, 7 * z);
 
     const footer = h_flex()
       .w_full()
       .h(footerH)
       .flex_none()
-      .px(Math.max(2, 8 * z))
-      .gap(Math.max(1.5, 5 * z))
+      .px(Math.max(2.5, 10 * z))
+      .gap(Math.max(2, 6 * z))
       .items_center()
       .justify_between()
       .border_t(Math.max(0.5, 1 * z))
@@ -584,7 +645,7 @@ export class CanvasView extends View {
           .flex_1()
           .min_w(0)
           .items_center()
-          .gap(Math.max(1.5, 5 * z))
+          .gap(Math.max(2, 6 * z))
           .child(div().w(ledSz).h(ledSz).flex_none().rounded_full().bg(ledCol))
           .child(
             div()
@@ -593,32 +654,57 @@ export class CanvasView extends View {
               .truncate()
               .text_size(footFs)
               .text_color(statusCol)
-              .child(statusText || node.bash || "")
+              .child(safeText(statusText || node.bash || ""))
           )
       )
       .when(Boolean(msText), el =>
         el.child(
           div()
             .flex_none()
-            .text_size(Math.max(2, 8.5 * z))
+            .text_size(Math.max(2, 10.5 * z))
             .text_color(DIM)
             .child(msText)
         )
       );
 
-    return div()
+    const cardBg = isLifted
+      ? (isBypassed ? "#141a17" : "#1f392c")
+      : selected
+        ? (isBypassed ? "#151b18" : CARD_SEL)
+        : isBypassed
+          ? MUTE_BG
+          : isScopeNode
+            ? "#09130e"
+            : node.is_frame
+              ? alpha("#151123", 0.96)
+              : CARD_BG;
+
+    const cardBorderCol = isLifted
+      ? WHITE
+      : isPushed
+        ? alpha(AMBER, 0.8)
+        : selected
+          ? WHITE
+          : isBypassed
+            ? MUTE_BORDER
+            : isScopeNode
+              ? alpha(CYAN, 0.72)
+              : node.is_frame
+                ? alpha(VIOLET, 0.65)
+                : alpha(famCol, 0.48);
+
+    const card = div()
       .id(`mx-node-${node.id}`)
       .absolute()
       .left(Math.round(rect.x))
       .top(Math.round(rect.y))
-      .w(Math.max(16, Math.round(rect.w)))
-      .h(Math.max(10, Math.round(rect.h)))
+      .w(Math.max(18, Math.round(rect.w)))
+      .h(Math.max(12, Math.round(rect.h)))
       .rounded(cardRadius)
-      .bg(selected ? CARD_SEL : isBypassed ? alpha("#151914", 0.72) : isScopeNode ? "#09130e" : node.is_frame ? alpha("#151123", 0.96) : CARD_BG)
+      .bg(cardBg)
       .border(cardBorder)
-      .border_color(selected ? WHITE : isBypassed ? alpha(AMBER, 0.62) : isScopeNode ? alpha(CYAN, 0.72) : node.is_frame ? alpha(VIOLET, 0.65) : alpha(famCol, 0.48))
+      .border_color(cardBorderCol)
       .overflow_hidden()
-      .cursor_pointer()
       .on_mouse_down("left", (ev, cx) => {
         if (ev?.modifiers?.alt) return;
         cx.stop_propagation();
@@ -632,6 +718,9 @@ export class CanvasView extends View {
           .child(bodyRow)
           .child(footer)
       );
+
+    // Open hand on hover, closed grabbing hand while dragging!
+    return isLifted ? card.cursor_grabbing() : card.cursor_grab();
   }
 
   /**
@@ -640,10 +729,10 @@ export class CanvasView extends View {
   renderScopeFaceplate(node, cam, scope) {
     const h = this.host;
     const z = cam.zoom;
-    const padX = Math.max(2, 7 * z);
-    const padY = Math.max(1.5, 5 * z);
-    const lineFs = Math.max(2, 10 * z);
-    const metaFs = Math.max(2, 8.5 * z);
+    const padX = Math.max(2.5, 8.5 * z);
+    const padY = Math.max(2, 6 * z);
+    const lineFs = Math.max(2.4, 12 * z);
+    const metaFs = Math.max(2.2, 10.5 * z);
     const outLines = scope?.out_head || [];
     const errLines = scope?.stderr_head || [];
     const code = scope?.exit_code;
@@ -663,11 +752,11 @@ export class CanvasView extends View {
       .min_h(0)
       .px(padX)
       .py(padY)
-      .gap(Math.max(0.5, 2 * z))
-      .rounded(Math.max(1.5, 5 * z))
+      .gap(Math.max(0.5, 2.5 * z))
+      .rounded(Math.max(2, 6 * z))
       .bg("#050a07")
       .border(Math.max(0.5, 1 * z))
-      .border_color(alpha(CYAN, 0.32))
+      .border_color(alpha(CYAN, 0.34))
       .overflow_hidden()
       .on_scroll_wheel((ev, cx) => {
         if (maxS <= 0) return;
@@ -688,7 +777,7 @@ export class CanvasView extends View {
         .w_full()
         .justify_between()
         .items_center()
-        .pb(Math.max(0.5, 2 * z))
+        .pb(Math.max(0.5, 2.5 * z))
         .border_b(Math.max(0.5, 0.8 * z))
         .border_color(BORDER_SUBTLE)
         .child(
@@ -716,7 +805,7 @@ export class CanvasView extends View {
             .truncate()
             .text_size(lineFs)
             .text_color(row.err ? RED : FG)
-            .child(truncate(row.text, 42))
+            .child(truncate(row.text, 40))
         );
       }
     } else {
@@ -736,12 +825,12 @@ export class CanvasView extends View {
       .flex_1()
       .min_w(0)
       .h_full()
-      .py(Math.max(1.5, 5 * z))
-      .px(Math.max(1, 3 * z))
+      .py(Math.max(2, 6 * z))
+      .px(Math.max(1.5, 4 * z))
       .child(screen);
   }
 
-  renderCenterControls(node, cam, famCol, scope) {
+  renderCenterControls(node, cam, famCol, scope, isBypassed = false) {
     const h = this.host;
     const z = cam.zoom;
     const ctrls = node.controls || [];
@@ -755,10 +844,10 @@ export class CanvasView extends View {
         .justify_center()
         .child(
           div()
-            .text_size(Math.max(5, 28 * z))
+            .text_size(Math.max(6, (isBypassed ? 18 : 34) * z))
             .font_weight(700)
-            .text_color(famCol)
-            .child(String(node.hero_value))
+            .text_color(isBypassed ? MUTE_GRAY : famCol)
+            .child(isBypassed ? "—" : truncate(node.hero_value, 10))
         );
     }
 
@@ -771,16 +860,16 @@ export class CanvasView extends View {
         .justify_center()
         .child(
           div()
-            .px(Math.max(2, 10 * z))
-            .py(Math.max(1, 4 * z))
-            .rounded(Math.max(1.5, 6 * z))
+            .px(Math.max(2.5, 12 * z))
+            .py(Math.max(1.5, 5 * z))
+            .rounded(Math.max(2, 7 * z))
             .bg(alpha(famCol, 0.14))
             .border(Math.max(0.5, 1 * z))
             .border_color(alpha(famCol, 0.5))
-            .text_size(Math.max(4, 18 * z))
+            .text_size(Math.max(5, 22 * z))
             .font_weight(700)
-            .text_color(famCol)
-            .child(node.name)
+            .text_color(isBypassed ? MUTE_GRAY : famCol)
+            .child(safeText(node.name))
         );
     }
 
@@ -788,18 +877,18 @@ export class CanvasView extends View {
       .flex_1()
       .min_w(0)
       .h_full()
-      .px(Math.max(1.5, 5 * z))
-      .py(Math.max(1, 4 * z))
-      .gap(Math.max(1, 3.5 * z))
+      .px(Math.max(2, 6 * z))
+      .py(Math.max(1.5, 5 * z))
+      .gap(Math.max(1.5, 4.5 * z))
       .justify_center()
       .overflow_hidden();
 
-    const ctrlFs = Math.max(2, 11 * z);
-    const pillFs = Math.max(2, 9.5 * z);
-    const microFs = Math.max(2, 9 * z);
-    const padX = Math.max(1.5, 6.5 * z);
-    const padY = Math.max(1, 3 * z);
-    const rSm = Math.max(1, 4.5 * z);
+    const ctrlFs = Math.max(2.4, 13 * z);
+    const pillFs = Math.max(2.2, 11.5 * z);
+    const microFs = Math.max(2.2, 11 * z);
+    const padX = Math.max(2, 8 * z);
+    const padY = Math.max(1.5, 3.8 * z);
+    const rSm = Math.max(1.5, 5.5 * z);
     const bSm = Math.max(0.5, 1 * z);
 
     let mainPreviewText = null;
@@ -835,11 +924,11 @@ export class CanvasView extends View {
           .rounded(rSm)
           .bg(INPUT_BG)
           .border(bSm)
-          .border_color(mainWired ? alpha(AMBER, 0.72) : BORDER_SUBTLE)
+          .border_color(isBypassed ? MUTE_BORDER : mainWired ? alpha(AMBER, 0.72) : BORDER_SUBTLE)
           .whitespace_nowrap()
           .overflow_hidden()
           .text_size(ctrlFs)
-          .text_color(mainWired ? AMBER : FG)
+          .text_color(isBypassed ? MUTE_GRAY : mainWired ? AMBER : FG)
           .child(truncate(mainPreviewText, 22))
       );
     }
@@ -847,7 +936,7 @@ export class CanvasView extends View {
     // Live interactive switches & steppers stay active at ANY zoom (Bitwig rule!)
     const inlineCtrls = ctrls.filter(c => c.widget === "switch" || c.widget === "stepper");
     if (inlineCtrls.length > 0) {
-      const row = h_flex().gap(Math.max(1, 4 * z)).items_center().overflow_hidden();
+      const row = h_flex().gap(Math.max(1.5, 5 * z)).items_center().overflow_hidden();
       for (let i = 0; i < Math.min(2, inlineCtrls.length); i++) {
         const c = inlineCtrls[i];
         if (c.widget === "switch") {
@@ -855,22 +944,22 @@ export class CanvasView extends View {
           row.child(
             div()
               .id(`mx-sw-${node.id}-${c.field}`)
-              .px(Math.max(1.5, 6 * z))
-              .py(Math.max(0.5, 2.2 * z))
-              .rounded(Math.max(1, 4 * z))
+              .px(Math.max(2, 7.5 * z))
+              .py(Math.max(0.8, 2.8 * z))
+              .rounded(Math.max(1.5, 4.5 * z))
               .bg(on ? alpha(famCol, 0.25) : INPUT_BG)
               .border(bSm)
               .border_color(on ? famCol : BORDER)
               .text_size(pillFs)
               .font_weight(on ? 600 : 400)
-              .text_color(on ? WHITE : MUTED)
+              .text_color(isBypassed ? MUTE_GRAY : on ? WHITE : MUTED)
               .whitespace_nowrap()
               .cursor_pointer()
               .on_mouse_down("left", (_ev, cx) => {
                 cx.stop_propagation();
                 h.setNodeField(node.id, c.field, !on, cx);
               })
-              .child(c.label)
+              .child(safeText(c.label))
           );
         } else if (c.widget === "stepper") {
           const cur = Number(c.value ?? 5);
@@ -880,13 +969,13 @@ export class CanvasView extends View {
             h_flex()
               .id(`mx-step-${node.id}-${c.field}`)
               .items_center()
-              .gap(Math.max(1, 4.5 * z))
-              .px(Math.max(1.5, 5.5 * z))
-              .py(Math.max(0.5, 2.2 * z))
+              .gap(Math.max(1.5, 5.5 * z))
+              .px(Math.max(2, 7 * z))
+              .py(Math.max(0.8, 2.8 * z))
               .rounded(rSm)
               .bg(INPUT_BG)
               .border(bSm)
-              .border_color(BORDER_HI)
+              .border_color(isBypassed ? MUTE_BORDER : BORDER_HI)
               .on_scroll_wheel((ev, cx) => {
                 cx.stop_propagation();
                 const dy = Number(ev?.delta?.y ?? 0);
@@ -897,7 +986,7 @@ export class CanvasView extends View {
               .child(
                 div()
                   .id(`mx-step-dec-${node.id}-${c.field}`)
-                  .px(Math.max(1, 3.5 * z))
+                  .px(Math.max(1.5, 4.5 * z))
                   .text_size(ctrlFs)
                   .text_color(MUTED)
                   .cursor_pointer()
@@ -907,11 +996,11 @@ export class CanvasView extends View {
                   })
                   .child("−")
               )
-              .child(div().text_size(ctrlFs).font_weight(700).text_color(WHITE).child(String(cur)))
+              .child(div().text_size(ctrlFs).font_weight(700).text_color(isBypassed ? MUTE_GRAY : WHITE).child(String(cur)))
               .child(
                 div()
                   .id(`mx-step-inc-${node.id}-${c.field}`)
-                  .px(Math.max(1, 3.5 * z))
+                  .px(Math.max(1.5, 4.5 * z))
                   .text_size(ctrlFs)
                   .text_color(MUTED)
                   .cursor_pointer()
@@ -928,15 +1017,15 @@ export class CanvasView extends View {
     }
 
     // Inline Bitwig-style Micro-Visualizer strip (live 1-line stdout or stderr peek right on the faceplate!)
-    const microErr = scope?.stderr_head?.[0];
-    const microOut = scope?.out_head?.[0];
+    const microErr = !isBypassed && scope?.stderr_head?.[0];
+    const microOut = !isBypassed && scope?.out_head?.[0];
     if (microErr || microOut) {
       inner.child(
         div()
           .w_full()
-          .px(Math.max(1.5, 5 * z))
-          .py(Math.max(0.5, 2 * z))
-          .rounded(Math.max(1, 3.5 * z))
+          .px(Math.max(2, 6 * z))
+          .py(Math.max(0.8, 2.5 * z))
+          .rounded(Math.max(1.5, 4.5 * z))
           .bg(microErr ? alpha(RED, 0.12) : "#050b08")
           .border(bSm)
           .border_color(microErr ? alpha(RED, 0.45) : alpha(GREEN, 0.25))
@@ -951,10 +1040,9 @@ export class CanvasView extends View {
     return inner;
   }
 
-  renderMinimap(graph, cam, canvasW, canvasH) {
+  renderMinimap(nodes, cam, canvasW, canvasH) {
     const h = this.host;
-    const mm = minimapGeometry(graph, cam, { w: canvasW, h: canvasH }, MM_W, MM_H);
-    const nodes = graph?.nodes || [];
+    const mm = minimapGeometry({ nodes }, cam, { w: canvasW, h: canvasH }, MM_W, MM_H);
     const items = [];
 
     for (let i = 0; i < nodes.length; i++) {
@@ -963,6 +1051,7 @@ export class CanvasView extends View {
       const p0 = mm.toMm(wr.x, wr.y);
       const p1 = mm.toMm(wr.x + wr.w, wr.y + wr.h);
       const sel = h.sel.nodeIds.includes(n.id);
+      const col = n.bypassed ? MUTE_ACCENT : familyColor(n.family);
       items.push(
         div()
           .absolute()
@@ -971,7 +1060,7 @@ export class CanvasView extends View {
           .w(Math.max(5, Math.round(p1.x - p0.x)))
           .h(Math.max(3, Math.round(p1.y - p0.y)))
           .rounded(2)
-          .bg(alpha(familyColor(n.family), sel ? 0.95 : 0.68))
+          .bg(alpha(col, sel ? 0.95 : 0.68))
           .when(sel, el => el.border(1).border_color(WHITE))
       );
     }
@@ -1039,9 +1128,4 @@ function portJack(size, borderW, col, connected, wireState) {
     .bg(connected ? col : "#060b08")
     .border(borderW)
     .border_color(col);
-}
-
-function truncate(s, max) {
-  const str = String(s || "");
-  return str.length > max ? str.slice(0, max - 1) + "…" : str;
 }
