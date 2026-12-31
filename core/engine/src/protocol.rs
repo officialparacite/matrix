@@ -30,6 +30,7 @@ pub enum PortKind {
     Status,
     Stderr,
     Trigger,
+    Any,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -169,6 +170,14 @@ pub enum MatrixCommand {
         node_ids: Vec<u32>,
         bypassed: bool,
     },
+    SetSolo {
+        #[serde(default)]
+        node_id: Option<u32>,
+    },
+    PromotePreCord {
+        node_id: u32,
+        var_name: String,
+    },
     RunInMatrix {
         #[serde(default)]
         force: bool,
@@ -277,6 +286,10 @@ pub struct NodeView {
     pub can_split: bool,
     #[serde(default)]
     pub bypassed: bool,
+    #[serde(default)]
+    pub soloed: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pre_cords: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -308,6 +321,12 @@ pub struct WireView {
     pub split_fanout: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
+    #[serde(default)]
+    pub active: bool,
+    #[serde(default)]
+    pub gated: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub adapter_label: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -372,6 +391,10 @@ pub struct NodeScope {
     pub duration_ms: Option<u64>,
     pub status_text: String,
     pub pinned: bool,
+    #[serde(default)]
+    pub lifecycle: String,
+    #[serde(default)]
+    pub scope_mode: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -435,6 +458,8 @@ pub struct GraphView {
     pub scratch: Option<ScratchInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunResult>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub solo_node_id: Option<u32>,
     pub can_undo: bool,
     pub can_redo: bool,
 }

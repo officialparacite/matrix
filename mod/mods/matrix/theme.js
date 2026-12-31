@@ -39,6 +39,7 @@ export const SIG_COLORS = {
   status: GREEN,
   stderr: RED,
   trigger: SKY,
+  any: WHITE,
 };
 
 export const FAMILY_COLORS = {
@@ -286,8 +287,10 @@ export function portScreenPos(node, portId, side, cam) {
 }
 
 export function kindsCompatible(outKind, inKind) {
+  if (outKind === "any" || inKind === "any") return true;
   if (outKind === inKind) return true;
-  if (outKind === "stream" && inKind === "value") return true;
+  if (outKind === "stream" && (inKind === "value" || inKind === "list")) return true;
+  if (outKind === "value" && inKind === "stream") return true;
   if (outKind === "status" && inKind === "trigger") return true;
   if (outKind === "stderr" && inKind === "stream") return true;
   return false;

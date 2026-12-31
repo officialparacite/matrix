@@ -52,6 +52,9 @@ pub struct GraphState {
     /// Nodes whose fields were edited locally (eligible for byte-span patch if `!dirty_topology`).
     #[serde(default)]
     pub dirty_nodes: Vec<u32>,
+    /// Optional Soloed node ID (`s`): previews/runs only the ancestor subgraph up to this node.
+    #[serde(default)]
+    pub solo_node_id: Option<u32>,
 }
 
 impl GraphState {
@@ -64,7 +67,50 @@ impl GraphState {
             original_source: None,
             dirty_topology: false,
             dirty_nodes: Vec::new(),
+            solo_node_id: None,
         }
+    }
+
+    /// Return the node IDs in the ancestor subgraph feeding `target_id` (inclusive).
+    pub fn ancestors_of(&self, target_id: u32) -> HashSet<u32> {
+        let mut set = HashSet::new();
+        let mut q = VecDeque::new();
+        if self.node(target_id).is_some() {
+            set.insert(target_id);
+            q.push_back(target_id);
+        }
+        while let Some(cur) = q.pop_front() {
+            for w in &self.wires {
+                if w.to_node == cur && set.insert(w.from_node) {
+                    q.push_back(w.from_node);
+                }
+            }
+        }
+        set
+    }
+
+    /// Emit clean standalone Bash for ONLY the subgraph terminating at `target_id` (used for `Solo`!).
+    pub fn emit_bash_up_to(&self, target_id: u32, reg: &NodeRegistry) -> String {
+        let keep = self.ancestors_of(target_id);
+        if keep.is_empty() {
+            return String::new();
+        }
+        let sub = GraphState {
+            next_node_id: self.next_node_id,
+            next_wire_id: self.next_wire_id,
+            nodes: self.nodes.iter().filter(|n| keep.contains(&n.id)).cloned().collect(),
+            wires: self
+                .wires
+                .iter()
+                .filter(|w| keep.contains(&w.from_node) && keep.contains(&w.to_node))
+                .cloned()
+                .collect(),
+            original_source: None,
+            dirty_topology: true,
+            dirty_nodes: Vec::new(),
+            solo_node_id: None,
+        };
+        sub.emit_bash(reg)
     }
 
     pub fn alloc_node_id(&mut self) -> u32 {
@@ -123,11 +169,22 @@ impl GraphState {
         out
     }
 
-    /// Number of outgoing stream wires from `(node_id, port)`.
+    /// True when `nid` is a terminal Scope (`probe`) tap with no downstream stream wire.
+    pub fn is_leaf_probe(&self, nid: u32) -> bool {
+        self.node(nid).map(|n| n.node_type == "probe").unwrap_or(false)
+            && !self.wires.iter().any(|w| w.from_node == nid && w.role == WireRole::Pipe)
+    }
+
+    /// Number of outgoing stream wires from `(node_id, port)` (ignoring transparent leaf Scope taps).
     pub fn out_stream_degree(&self, node_id: u32, port: &str) -> usize {
         self.wires
             .iter()
-            .filter(|w| w.from_node == node_id && w.from_port == port && w.role == WireRole::Pipe)
+            .filter(|w| {
+                w.from_node == node_id
+                    && w.from_port == port
+                    && w.role == WireRole::Pipe
+                    && !self.is_leaf_probe(w.to_node)
+            })
             .count()
     }
 
@@ -427,6 +484,23 @@ impl<'a> BashEmitter<'a> {
                 .unwrap_or(false);
             if !skip_stage {
                 let mut cmd = self.render_single_node(cur);
+                // Implicit auto-adapter: value (`set-var`) -> stream pipe emits `printf '%s\n' "$VAR"`!
+                let pipes_into_stream = self
+                    .graph
+                    .wires
+                    .iter()
+                    .any(|w| w.from_node == cur && w.role == WireRole::Pipe);
+                if pipes_into_stream
+                    && self.graph.node(cur).map(|n| n.node_type == "set-var").unwrap_or(false)
+                {
+                    let vname = self
+                        .graph
+                        .node(cur)
+                        .and_then(|n| n.fields.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("VAR");
+                    cmd = format!("{{ {cmd}; printf '%s\\n' \"${vname}\"; }}");
+                }
                 if first {
                     if let Some(in_var) = stdin_redir {
                         cmd = attach_stdin_redir(&cmd, in_var);
@@ -436,13 +510,14 @@ impl<'a> BashEmitter<'a> {
                 pipe_parts.push(cmd);
             }
 
-            let mut pipe_outs: Vec<GraphWire> = self
-                .graph
-                .wires
-                .iter()
-                .filter(|w| w.from_node == cur && w.role == WireRole::Pipe)
-                .cloned()
-                .collect();
+            let mut pipe_outs: Vec<GraphWire> = Vec::new();
+            for w in self.graph.wires.iter().filter(|w| w.from_node == cur && w.role == WireRole::Pipe) {
+                if self.graph.is_leaf_probe(w.to_node) {
+                    self.consumed.insert(w.to_node);
+                } else {
+                    pipe_outs.push(w.clone());
+                }
+            }
             pipe_outs.sort_by_key(|w| {
                 self.graph
                     .node(w.to_node)
@@ -478,7 +553,7 @@ impl<'a> BashEmitter<'a> {
 
         let mut stmt = pipe_parts.join(" | ");
 
-        // Follow outgoing Trigger (`&&` / `||`) wires from the tail node `cur`
+        // Follow outgoing Trigger (`&&` / `||`) wires from the tail node `cur` (ignoring Scope taps)
         let mut triggers: Vec<GraphWire> = self
             .graph
             .wires
@@ -486,6 +561,7 @@ impl<'a> BashEmitter<'a> {
             .filter(|w| {
                 w.from_node == cur
                     && matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail)
+                    && !self.graph.node(w.to_node).map(|n| n.node_type == "probe").unwrap_or(false)
             })
             .cloned()
             .collect();

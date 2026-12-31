@@ -3,15 +3,15 @@ id = "probe"
 name = "Scope"
 family = "io"
 effect = "pure"
-summary = "Live output oscilloscope"
-words = ["scope", "probe", "oscilloscope", "inspect", "output", "debug", "watch", "preview", "view", "monitor", "io"]
+summary = "Universal signal oscilloscope"
+words = ["scope", "probe", "oscilloscope", "inspect", "output", "debug", "watch", "preview", "view", "monitor", "io", "signal", "status", "latch"]
 
 [ports]
 in = [
-  { id = "in", kind = "stream", help = "stream to inspect live (passes straight through)" },
+  { id = "in", kind = "any", help = "any signal (stream, value, exit, stderr) to inspect live" },
 ]
 out = [
-  { id = "out", kind = "stream", help = "identical stream forwarded with zero bash overhead" },
+  { id = "out", kind = "any", help = "identical signal forwarded with zero bash overhead" },
   { id = "status", kind = "status", help = "upstream exit status" },
 ]
 
@@ -23,4 +23,4 @@ display = "scope"
 badge = "live scope"
 
 [exit]
-0 = { means = "stream ok", failed = false }
+0 = { means = "signal ok", failed = false }

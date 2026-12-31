@@ -147,10 +147,10 @@ export default class MatrixView extends View {
         ["^r", "run here"],
         ["escape", mode === "block" ? "done -> prompt" : "save & close"],
         ["ctrl-enter", mode === "block" ? "send & run" : "write .sh"],
+        ["m", "mute"],
+        ["s", "solo"],
         ["/", "search"],
         ["ctrl+wheel", "zoom"],
-        ["alt+drag", "pan"],
-        ["^d", "dup"],
         ["^z", "undo"],
       ],
     };
@@ -327,6 +327,10 @@ export default class MatrixView extends View {
       return;
     }
     if (msg.action === "cmd" && msg.payload) {
+      if (msg.payload.op === "open_session" && msg.payload.session_id) {
+        this.sessionId = String(msg.payload.session_id);
+        this.sel = { nodeIds: [], wireIds: [] };
+      }
       await this.dispatchCmdAwait(msg.payload, cx);
       if (msg.fit) {
         this.fitView();
@@ -498,6 +502,14 @@ export default class MatrixView extends View {
     this.dispatchCmd({ op: "toggle_bypass", node_id: nodeId }, cx);
   }
 
+  toggleNodeSolo(nodeId, cx) {
+    this.dispatchCmd({ op: "set_solo", node_id: nodeId ?? null }, cx);
+  }
+
+  promotePreCord(nodeId, varName, cx) {
+    this.dispatchCmd({ op: "promote_pre_cord", node_id: nodeId, var_name: varName }, cx);
+  }
+
   setNodesBypass(nodeIds, bypassed, cx) {
     if (!Array.isArray(nodeIds) || nodeIds.length === 0) return;
     this.dispatchCmd({ op: "set_bypass", node_ids: nodeIds, bypassed: Boolean(bypassed) }, cx);
@@ -523,7 +535,7 @@ export default class MatrixView extends View {
   }
 
   runInMatrix(cx) {
-    const hasMutating = Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
+    const hasMutating = this.graph?.solo_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
     if (hasMutating && !this.runHereConfirm) {
       this.runHereConfirm = true;
       this.statusMsg = {
@@ -1959,6 +1971,16 @@ export default class MatrixView extends View {
       if (key === "m" && this.sel.nodeIds.length > 0) {
         this.toggleSelectionMute(cx);
         return;
+      }
+      if (key === "s") {
+        if (this.sel.nodeIds.length === 1) {
+          this.toggleNodeSolo(this.sel.nodeIds[0], cx);
+          return;
+        }
+        if (this.graph?.solo_node_id != null) {
+          this.toggleNodeSolo(null, cx);
+          return;
+        }
       }
       if (key === "left" || key === "right" || key === "up" || key === "down") {
         if (this.sel.nodeIds.length > 0) {

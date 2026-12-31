@@ -855,4 +855,97 @@ echo "done"
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn solo_universal_scope_branch_ghosting_auto_adapters_and_precords() {
+        // 1. Solo (`s`): isolates mid-pipeline `grep`, gates downstream `wc -l`, runs ONLY up to `grep`!
+        let (mut sess, mut reg) = make_sess("printf 'alpha\\nbeta\\ngamma\\n' | grep -i beta | wc -l", false);
+        let mut probs = Vec::new();
+        let v0 = build_view(&sess, &reg, Vec::new());
+        let grep_id = v0.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let wc_id = v0.nodes.iter().find(|n| n.node_type == "count-lines").unwrap().id;
+
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetSolo { node_id: Some(grep_id) }, &mut probs).unwrap();
+        let v1 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v1.solo_node_id, Some(grep_id));
+        assert!(v1.nodes.iter().find(|n| n.id == grep_id).unwrap().soloed);
+        assert_eq!(v1.scopes.get(&wc_id).unwrap().lifecycle, "gated");
+
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v2.last_run.as_ref().unwrap().stdout_lines, vec!["beta"]);
+
+        // 2. Universal Scope connected to `status` (exit) port auto-morphs into logic-analyzer `status` mode!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetSolo { node_id: None }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "probe".into(), gx: 30, gy: 16 }, &mut probs).unwrap();
+        let probe_id = sess.graph.nodes.last().unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::Connect {
+                from_node: grep_id,
+                from_port: "status".into(),
+                to_node: probe_id,
+                to_port: "in".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        let psc = v3.scopes.get(&probe_id).expect("status probe scope");
+        assert_eq!(psc.scope_mode, "status");
+        assert!(psc.status_text.contains("PULSE OK"), "got {}", psc.status_text);
+        assert!(!v3.bash.contains("cat") && !v3.bash.contains("mktemp"), "probe tap must stay zero-overhead: {}", v3.bash);
+
+        // 2b. Value -> Stream implicit auto-adapter (`set-var` piped into `keep-lines` emits `printf`!)
+        let (mut sess_ad, mut reg_ad) = make_sess("", false);
+        apply_in_memory(&mut sess_ad, &mut reg_ad, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 4, gy: 4 }, &mut probs).unwrap();
+        let var_id = sess_ad.graph.nodes[0].id;
+        apply_in_memory(&mut sess_ad, &mut reg_ad, MatrixCommand::SetField { node_id: var_id, field: "name".into(), value: Value::String("MSG".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess_ad, &mut reg_ad, MatrixCommand::SetField { node_id: var_id, field: "value".into(), value: Value::String("hello-matrix".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess_ad, &mut reg_ad, MatrixCommand::DropNodeOnCanvas { node_type: "keep-lines".into(), gx: 24, gy: 4 }, &mut probs).unwrap();
+        let g2_id = sess_ad.graph.nodes[1].id;
+        apply_in_memory(&mut sess_ad, &mut reg_ad, MatrixCommand::SetField { node_id: g2_id, field: "pattern".into(), value: Value::String("matrix".into()) }, &mut probs).unwrap();
+        apply_in_memory(
+            &mut sess_ad,
+            &mut reg_ad,
+            MatrixCommand::Connect {
+                from_node: var_id,
+                from_port: "value".into(),
+                to_node: g2_id,
+                to_port: "in".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let vad = build_view(&sess_ad, &reg_ad, Vec::new());
+        assert!(vad.bash.contains("printf '%s\\n' \"$MSG\""), "value->stream adapter bash={}", vad.bash);
+        assert_eq!(vad.wires[0].adapter_label.as_deref(), Some("printf"));
+
+        // 3. Branch ghosting (`||` untaken path gets `lifecycle == "gated"`)!
+        let (sess_br, reg_br) = make_sess("echo ok || echo fallback", false);
+        let vb = build_view(&sess_br, &reg_br, Vec::new());
+        let gated_cnt = vb.scopes.values().filter(|s| s.lifecycle == "gated").count();
+        assert!(gated_cnt >= 1, "expected untaken || fallback node to be gated: {:?}", vb.scopes);
+
+        // 4. Pre-Cord detection & one-click `PromotePreCord` spawns a real `var=` node!
+        let (mut sess_pc, mut reg_pc) = make_sess("echo \"$DEPLOY_ENV\"", false);
+        let vpc0 = build_view(&sess_pc, &reg_pc, Vec::new());
+        let echo_node = &vpc0.nodes[0];
+        assert!(echo_node.pre_cords.contains(&"$DEPLOY_ENV".to_string()), "pre_cords={:?}", echo_node.pre_cords);
+        apply_in_memory(
+            &mut sess_pc,
+            &mut reg_pc,
+            MatrixCommand::PromotePreCord {
+                node_id: echo_node.id,
+                var_name: "$DEPLOY_ENV".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let vpc1 = build_view(&sess_pc, &reg_pc, Vec::new());
+        assert!(vpc1.nodes.iter().any(|n| n.node_type == "set-var"), "PromotePreCord must create set-var");
+        let echo_after = vpc1.nodes.iter().find(|n| n.id == echo_node.id).unwrap();
+        assert!(!echo_after.pre_cords.contains(&"$DEPLOY_ENV".to_string()), "promoted var should clear pre-cord stub");
+    }
 }

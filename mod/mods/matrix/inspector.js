@@ -329,20 +329,26 @@ export class InspectorView extends View {
         .gap(7)
         .child(
           h_flex()
+            .w_full()
             .justify_between()
             .items_center()
+            .gap(8)
             .child(
               h_flex()
+                .flex_1()
+                .min_w(0)
+                .overflow_hidden()
                 .items_center()
                 .gap(8)
-                .child(div().w(10).h(10).rounded_full().bg(byp ? DIM : famCol))
-                .child(div().text_size(16).font_weight(700).text_color(byp ? MUTED : WHITE).child(safeText(node.name)))
+                .child(div().w(10).h(10).flex_none().rounded_full().bg(byp ? DIM : famCol))
+                .child(div().flex_none().text_size(16).font_weight(700).text_color(byp ? MUTED : WHITE).child(safeText(node.name)))
                 .when(Boolean(node.summary), el =>
-                  el.child(div().text_size(12.5).text_color(MUTED).child(safeText(node.summary)))
+                  el.child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(MUTED).child(safeText(node.summary)))
                 )
             )
             .child(
               div()
+                .flex_none()
                 .px(7)
                 .py(2.5)
                 .rounded(4)
@@ -538,19 +544,39 @@ export class InspectorView extends View {
       items.push(box);
     }
 
-    const actions = h_flex().gap(8).w_full().flex_none();
+    const actions = h_flex().gap(7).w_full().flex_none();
+    const isSoloed = Boolean(node.soloed);
+    actions.child(
+      div()
+        .id("mx-insp-solo-btn")
+        .flex_1()
+        .px(9)
+        .py(8)
+        .rounded(6)
+        .bg(isSoloed ? alpha(CYAN, 0.26) : CARD_BG)
+        .border(1)
+        .border_color(isSoloed ? CYAN : BORDER)
+        .text_size(12.5)
+        .font_weight(600)
+        .text_color(isSoloed ? CYAN : FG)
+        .cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => {
+          h.toggleNodeSolo(node.id, cx);
+        })
+        .child(isSoloed ? "◉ Soloed [s]" : "◉ Solo [s]")
+    );
     if (node.node_type !== "probe") {
       actions.child(
         div()
           .id("mx-insp-byp-btn")
           .flex_1()
-          .px(11)
+          .px(9)
           .py(8)
           .rounded(6)
           .bg(byp ? alpha(AMBER, 0.26) : CARD_BG)
           .border(1)
           .border_color(byp ? AMBER : BORDER)
-          .text_size(13)
+          .text_size(12.5)
           .font_weight(600)
           .text_color(byp ? AMBER : FG)
           .cursor_pointer()
@@ -564,14 +590,13 @@ export class InspectorView extends View {
       actions.child(
         div()
           .id("mx-insp-split-btn")
-          .flex_1()
-          .px(11)
+          .px(9)
           .py(8)
           .rounded(6)
           .bg(alpha(AMBER, 0.22))
           .border(1)
           .border_color(AMBER)
-          .text_size(13)
+          .text_size(12.5)
           .font_weight(600)
           .text_color(WHITE)
           .cursor_pointer()
@@ -584,23 +609,60 @@ export class InspectorView extends View {
     actions.child(
       div()
         .id("mx-insp-del-btn")
-        .flex_1()
-        .px(11)
+        .px(9)
         .py(8)
         .rounded(6)
         .bg(alpha(RED, 0.18))
         .border(1)
         .border_color(alpha(RED, 0.7))
-        .text_size(13)
+        .text_size(12.5)
         .font_weight(500)
         .text_color(WHITE)
         .cursor_pointer()
         .on_mouse_down("left", (_e, cx) => {
           h.deleteSelection(cx);
         })
-        .child("Remove [Del]")
+        .child("Del")
     );
     items.push(actions);
+
+    if (Array.isArray(node.pre_cords) && node.pre_cords.length > 0) {
+      const pcRow = h_flex().gap(6).flex_wrap();
+      for (let i = 0; i < node.pre_cords.length; i++) {
+        const v = node.pre_cords[i];
+        pcRow.child(
+          div()
+            .id(`mx-insp-pc-${node.id}-${i}`)
+            .px(9)
+            .py(4)
+            .rounded(5)
+            .bg(alpha(AMBER, 0.16))
+            .border(1)
+            .border_color(alpha(AMBER, 0.6))
+            .text_size(12)
+            .font_weight(600)
+            .text_color(AMBER)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.promotePreCord(node.id, v, cx);
+            })
+            .child(safeText(`+ ${v}`))
+        );
+      }
+      items.push(
+        v_flex()
+          .w_full()
+          .flex_none()
+          .p(11)
+          .rounded(9)
+          .bg(CARD_BG)
+          .border(1)
+          .border_color(alpha(AMBER, 0.42))
+          .gap(6)
+          .child(div().text_size(11.5).font_weight(700).text_color(AMBER).child("PRE-CORDS (PROMOTE TO VAR NODE)"))
+          .child(pcRow)
+      );
+    }
 
     if (node.node_type === "script") {
       items.push(this.renderSaveAsNodeBox([], node.id));
@@ -1044,8 +1106,9 @@ export class InspectorView extends View {
 
     const items = [];
 
-    // Prefer explicit `Run Here` result (`last_run`) when present, else best live preview Scope/sink!
-    let monitorNode = nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
+    // Prefer Soloed node when Solo (`s`) is active, else explicit `Run Here`, else best live Scope/sink!
+    const soloNode = g?.solo_node_id != null ? nodes.find(n => n.id === g.solo_node_id) : null;
+    let monitorNode = soloNode || nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
     if (!monitorNode) {
       let bestX = -Infinity;
       for (let i = 0; i < nodes.length; i++) {
@@ -1060,7 +1123,7 @@ export class InspectorView extends View {
       }
     }
     const monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
-    const useRun = Boolean(lastRun);
+    const useRun = Boolean(lastRun && (!soloNode || (lastRun.rev || 0) >= (g?.rev || 0)));
     const outTab = h.liveOutTab || "output";
     const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
     const activeErr = useRun
@@ -1143,6 +1206,50 @@ export class InspectorView extends View {
               )
           )
       );
+
+    if (soloNode) {
+      liveCard.child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(6)
+          .px(8)
+          .py(5)
+          .rounded(5)
+          .bg(alpha(CYAN, 0.14))
+          .border(1)
+          .border_color(alpha(CYAN, 0.55))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11.5)
+              .font_weight(600)
+              .text_color(CYAN)
+              .child(safeText(`◉ SOLO: ${soloNode.name} (downstream paused)`))
+          )
+          .child(
+            div()
+              .id("mx-insp-clear-solo")
+              .flex_none()
+              .px(7)
+              .py(2)
+              .rounded(4)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(CYAN)
+              .text_size(11)
+              .font_weight(600)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                h.toggleNodeSolo(null, cx);
+              })
+              .child("Clear [s]")
+          )
+      );
+    }
 
     if (useRun) {
       liveCard.child(

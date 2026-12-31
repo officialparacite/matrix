@@ -297,28 +297,34 @@ pub fn evaluate_live_preview(
     let mut scopes: HashMap<u32, NodeScope> = HashMap::new();
     let mut data_out: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut exit_codes: HashMap<u32, i32> = HashMap::new();
+    let solo_allowed: Option<HashSet<u32>> = graph.solo_node_id.map(|sid| graph.ancestors_of(sid));
+    let mut gated_nodes: HashSet<u32> = HashSet::new();
 
     // 1. Seed pinned terminal block snapshot if present (instant zero-exec!)
     if let (Some(pid), Some(sp)) = (pinned_node_id, spool_path) {
-        if let Some((bytes, lines)) = read_bounded_spool(sp) {
-            let out_bytes = bytes.len();
-            scopes.insert(
-                pid,
-                NodeScope {
-                    in_lines: 0,
-                    out_lines: lines,
-                    out_bytes,
-                    in_head: Vec::new(),
-                    out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
-                    stderr_head: Vec::new(),
-                    exit_code: Some(0),
-                    duration_ms: Some(0),
-                    status_text: format!("pinned ({lines} lines)"),
-                    pinned: true,
-                },
-            );
-            data_out.insert(pid, bytes);
-            exit_codes.insert(pid, 0);
+        if solo_allowed.as_ref().map(|s| s.contains(&pid)).unwrap_or(true) {
+            if let Some((bytes, lines)) = read_bounded_spool(sp) {
+                let out_bytes = bytes.len();
+                scopes.insert(
+                    pid,
+                    NodeScope {
+                        in_lines: 0,
+                        out_lines: lines,
+                        out_bytes,
+                        in_head: Vec::new(),
+                        out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
+                        stderr_head: Vec::new(),
+                        exit_code: Some(0),
+                        duration_ms: Some(0),
+                        status_text: format!("pinned ({lines} lines)"),
+                        pinned: true,
+                        lifecycle: "done_ok".into(),
+                        scope_mode: "stream".into(),
+                    },
+                );
+                data_out.insert(pid, bytes);
+                exit_codes.insert(pid, 0);
+            }
         }
     }
 
@@ -335,7 +341,78 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case 0: Bypassed module (`⏻`) — bridges stdin -> stdout cleanly without running!
+            // Solo isolation: anything outside the Soloed ancestor subgraph is cleanly gated!
+            if let Some(ref allowed) = solo_allowed {
+                if !allowed.contains(&n.id) {
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: 0,
+                            out_lines: 0,
+                            out_bytes: 0,
+                            in_head: Vec::new(),
+                            out_head: Vec::new(),
+                            stderr_head: Vec::new(),
+                            exit_code: None,
+                            duration_ms: None,
+                            status_text: "paused (solo active)".into(),
+                            pinned: false,
+                            lifecycle: "gated".into(),
+                            scope_mode: "idle".into(),
+                        },
+                    );
+                    evaluated.insert(n.id);
+                    progressed = true;
+                    continue;
+                }
+            }
+
+            // Check incoming TriggerOk (`&&`) / TriggerFail (`||`) gate directly into this node!
+            if let Some(tw) = graph
+                .wires
+                .iter()
+                .find(|w| w.to_node == n.id && matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail))
+            {
+                if n.node_type != "and-then" && n.node_type != "or-else" && n.node_type != "probe" {
+                    if !evaluated.contains(&tw.from_node) {
+                        continue;
+                    }
+                    let up_gated = gated_nodes.contains(&tw.from_node);
+                    let up_code = exit_codes.get(&tw.from_node).copied().unwrap_or(0);
+                    let should_run = !up_gated
+                        && ((tw.role == WireRole::TriggerOk && up_code == 0)
+                            || (tw.role == WireRole::TriggerFail && up_code != 0));
+                    if !should_run {
+                        gated_nodes.insert(n.id);
+                        scopes.insert(
+                            n.id,
+                            NodeScope {
+                                in_lines: 0,
+                                out_lines: 0,
+                                out_bytes: 0,
+                                in_head: Vec::new(),
+                                out_head: Vec::new(),
+                                stderr_head: Vec::new(),
+                                exit_code: None,
+                                duration_ms: None,
+                                status_text: if tw.role == WireRole::TriggerFail {
+                                    "skipped (upstream exit 0)".into()
+                                } else {
+                                    format!("halted (upstream exit {up_code})")
+                                },
+                                pinned: false,
+                                lifecycle: "gated".into(),
+                                scope_mode: "idle".into(),
+                            },
+                        );
+                        evaluated.insert(n.id);
+                        progressed = true;
+                        continue;
+                    }
+                }
+            }
+
+            // Special Case 0: Bypassed / Muted module (`m`) — bridges stdin -> stdout cleanly without running!
             if n.bypassed {
                 let in_wire = graph
                     .wires
@@ -364,8 +441,10 @@ pub fn evaluate_live_preview(
                         stderr_head: Vec::new(),
                         exit_code: up_code,
                         duration_ms: Some(0),
-                        status_text: "bypassed (pass-through)".to_string(),
+                        status_text: "muted (pass-through)".to_string(),
                         pinned: false,
+                        lifecycle: "muted".into(),
+                        scope_mode: "stream".into(),
                     },
                 );
                 data_out.insert(n.id, in_bytes);
@@ -377,12 +456,9 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case A: Transparent `probe` (Oscilloscope) — zero-fork pass-through!
+            // Special Case A: Universal Auto-Morphing `probe` (Oscilloscope) — inspects ANY signal wire!
             if n.node_type == "probe" {
-                let in_wire = graph
-                    .wires
-                    .iter()
-                    .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
+                let in_wire = graph.wires.iter().find(|w| w.to_node == n.id);
                 let Some(iw) = in_wire else {
                     scopes.insert(
                         n.id,
@@ -395,40 +471,133 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
-                            status_text: "wire any stdout here".to_string(),
+                            status_text: "wire any signal here".to_string(),
                             pinned: false,
+                            lifecycle: "idle".into(),
+                            scope_mode: "idle".into(),
                         },
                     );
                     evaluated.insert(n.id);
                     progressed = true;
                     continue;
                 };
-                let Some(in_bytes) = data_out.get(&iw.from_node).cloned() else {
+                if !evaluated.contains(&iw.from_node) {
                     continue;
-                };
+                }
                 let up_scope = scopes.get(&iw.from_node).cloned();
                 let up_code = exit_codes.get(&iw.from_node).copied().or(Some(0));
-                let lines = count_lines(&in_bytes);
-                let out_b = in_bytes.len();
-                let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
-                let err_head = up_scope.as_ref().map(|s| s.stderr_head.clone()).unwrap_or_default();
+                let up_node = graph.node(iw.from_node);
                 let ms = up_scope.as_ref().and_then(|s| s.duration_ms);
-                scopes.insert(
-                    n.id,
-                    NodeScope {
-                        in_lines: lines,
-                        out_lines: lines,
-                        out_bytes: out_b,
-                        in_head: head.clone(),
-                        out_head: head,
-                        stderr_head: err_head,
-                        exit_code: up_code,
-                        duration_ms: ms,
-                        status_text: format!("{lines} ln · {}", format_bytes(out_b)),
-                        pinned: false,
-                    },
-                );
-                data_out.insert(n.id, in_bytes);
+                let err_head = up_scope.as_ref().map(|s| s.stderr_head.clone()).unwrap_or_default();
+
+                // Auto-morph oscilloscope display mode based on incoming signal packet type!
+                if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+                    let ln = err_head.len();
+                    let err_bytes: usize = err_head.iter().map(|s| s.len() + 1).sum();
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: ln,
+                            out_lines: ln,
+                            out_bytes: err_bytes,
+                            in_head: err_head.clone(),
+                            out_head: err_head.clone(),
+                            stderr_head: err_head,
+                            exit_code: up_code,
+                            duration_ms: ms,
+                            status_text: format!("stderr · {ln} ln"),
+                            pinned: false,
+                            lifecycle: if ln > 0 { "done_err" } else { "done_ok" }.into(),
+                            scope_mode: "stderr".into(),
+                        },
+                    );
+                    data_out.insert(n.id, Vec::new());
+                } else if matches!(iw.role, WireRole::TriggerOk | WireRole::TriggerFail) || iw.from_port == "status" {
+                    let c = up_code.unwrap_or(0);
+                    let pulse_line = if c == 0 {
+                        format!("● PULSE OK · exit 0{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
+                    } else {
+                        format!("✕ FAULT · exit {c}{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
+                    };
+                    let src_name = up_node.map(|u| u.node_type.as_str()).unwrap_or("node");
+                    let head = vec![
+                        pulse_line,
+                        format!("source: {src_name} ({})", up_scope.as_ref().map(|s| s.status_text.as_str()).unwrap_or("done")),
+                    ];
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: 1,
+                            out_lines: head.len(),
+                            out_bytes: 0,
+                            in_head: head.clone(),
+                            out_head: head,
+                            stderr_head: Vec::new(),
+                            exit_code: Some(c),
+                            duration_ms: ms,
+                            status_text: if c == 0 { "PULSE OK (0)".into() } else { format!("FAULT ({c})") },
+                            pinned: false,
+                            lifecycle: if c == 0 { "done_ok" } else { "done_err" }.into(),
+                            scope_mode: "status".into(),
+                        },
+                    );
+                    data_out.insert(n.id, Vec::new());
+                } else if iw.role == WireRole::Capture || iw.role == WireRole::List || up_node.map(|u| u.node_type == "set-var").unwrap_or(false) {
+                    let in_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
+                    let raw_head = up_scope
+                        .as_ref()
+                        .map(|s| s.out_head.clone())
+                        .filter(|h| !h.is_empty())
+                        .unwrap_or_else(|| head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES));
+                    let lines = raw_head.len();
+                    let out_b = in_bytes.len();
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: lines,
+                            out_lines: lines,
+                            out_bytes: out_b,
+                            in_head: raw_head.clone(),
+                            out_head: raw_head,
+                            stderr_head: err_head,
+                            exit_code: up_code,
+                            duration_ms: ms,
+                            status_text: format!("LATCH · {lines} val"),
+                            pinned: false,
+                            lifecycle: if up_code == Some(0) { "done_ok" } else { "done_err" }.into(),
+                            scope_mode: "value".into(),
+                        },
+                    );
+                    data_out.insert(n.id, in_bytes);
+                } else {
+                    let in_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
+                    let lines = count_lines(&in_bytes);
+                    let out_b = in_bytes.len();
+                    let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: lines,
+                            out_lines: lines,
+                            out_bytes: out_b,
+                            in_head: head.clone(),
+                            out_head: head,
+                            stderr_head: err_head.clone(),
+                            exit_code: up_code,
+                            duration_ms: ms,
+                            status_text: format!("{lines} ln · {}", format_bytes(out_b)),
+                            pinned: false,
+                            lifecycle: if up_code.unwrap_or(0) != 0 || !err_head.is_empty() {
+                                "done_err"
+                            } else {
+                                "done_ok"
+                            }
+                            .into(),
+                            scope_mode: "stream".into(),
+                        },
+                    );
+                    data_out.insert(n.id, in_bytes);
+                }
                 if let Some(c) = up_code {
                     exit_codes.insert(n.id, c);
                 }
@@ -437,7 +606,7 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case B: Logic gates (`&&` / `||`) reflect live short-circuit telemetry
+            // Special Case B: Logic gates (`&&` / `||`) reflect live short-circuit telemetry + branch ghosting!
             if n.node_type == "and-then" || n.node_type == "or-else" {
                 let first_w = graph.wires.iter().find(|w| w.to_node == n.id && w.to_port == "first");
                 let sec_port = if n.node_type == "and-then" { "then" } else { "else" };
@@ -461,6 +630,14 @@ pub fn evaluate_live_preview(
                         c1
                     }
                 } else {
+                    // Ghost the untaken branch node so users immediately see why it did not fire!
+                    if let Some(sw) = sec_w {
+                        gated_nodes.insert(sw.from_node);
+                        if let Some(sc) = scopes.get_mut(&sw.from_node) {
+                            sc.lifecycle = "gated".into();
+                            sc.status_text = format!("skipped ({sec_port} not taken)");
+                        }
+                    }
                     c1
                 };
                 let lines = count_lines(&combined);
@@ -482,6 +659,8 @@ pub fn evaluate_live_preview(
                             format!("short-circuited (exit {c1})")
                         },
                         pinned: false,
+                        lifecycle: if final_code == 0 { "done_ok" } else { "done_err" }.into(),
+                        scope_mode: "status".into(),
                     },
                 );
                 data_out.insert(n.id, combined);
@@ -527,6 +706,8 @@ pub fn evaluate_live_preview(
                         duration_ms: Some(0),
                         status_text: format!("${vname} set"),
                         pinned: false,
+                        lifecycle: "done_ok".into(),
+                        scope_mode: "value".into(),
                     },
                 );
                 data_out.insert(n.id, bytes);
@@ -572,6 +753,8 @@ pub fn evaluate_live_preview(
                                 duration_ms: Some(0),
                                 status_text: format!("pinned ({lines} lines)"),
                                 pinned: true,
+                                lifecycle: "done_ok".into(),
+                                scope_mode: "stream".into(),
                             },
                         );
                         data_out.insert(n.id, bytes);
@@ -605,6 +788,8 @@ pub fn evaluate_live_preview(
                             duration_ms: None,
                             status_text: "live · enable 'allow live preview' or press ^R".to_string(),
                             pinned: false,
+                            lifecycle: "gated".into(),
+                            scope_mode: "idle".into(),
                         },
                     );
                     evaluated.insert(n.id);
@@ -617,6 +802,7 @@ pub fn evaluate_live_preview(
                         Ok((out_bytes, err_bytes, code_rc, ms)) => {
                             let out_lines = count_lines(&out_bytes);
                             let out_len = out_bytes.len();
+                            let err_head = head_lines(&err_bytes, MAX_STDERR_HEAD_LINES);
                             scopes.insert(
                                 n.id,
                                 NodeScope {
@@ -625,11 +811,13 @@ pub fn evaluate_live_preview(
                                     out_bytes: out_len,
                                     in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
                                     out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
-                                    stderr_head: head_lines(&err_bytes, MAX_STDERR_HEAD_LINES),
+                                    stderr_head: err_head.clone(),
                                     exit_code: Some(code_rc),
                                     duration_ms: Some(ms),
                                     status_text: format!("live · exit {code_rc}"),
                                     pinned: false,
+                                    lifecycle: if code_rc == 0 && err_head.is_empty() { "done_ok" } else { "done_err" }.into(),
+                                    scope_mode: "stream".into(),
                                 },
                             );
                             data_out.insert(n.id, out_bytes);
@@ -649,6 +837,8 @@ pub fn evaluate_live_preview(
                                     duration_ms: None,
                                     status_text: msg,
                                     pinned: false,
+                                    lifecycle: "done_err".into(),
+                                    scope_mode: "stderr".into(),
                                 },
                             );
                             exit_codes.insert(n.id, 1);
@@ -659,6 +849,24 @@ pub fn evaluate_live_preview(
                 progressed = true;
                 continue;
             }
+
+            let is_pure_cmd_node = n.node_type == "command"
+                && n.fields
+                    .get("raw")
+                    .and_then(|v| v.as_str())
+                    .map(|s| {
+                        let t = s.trim();
+                        (t.starts_with("printf ")
+                            || t.starts_with("echo ")
+                            || t == "echo"
+                            || t.starts_with("seq ")
+                            || t == "true"
+                            || t == "false")
+                            && !t.contains("$(")
+                            && !t.contains('`')
+                            && is_safe_pure_bash(t)
+                    })
+                    .unwrap_or(false);
 
             // Check incoming Pipe wire (if any)
             let in_wire = graph
@@ -679,8 +887,9 @@ pub fn evaluate_live_preview(
                 let is_safe_root = matches!(
                     n.node_type.as_str(),
                     "read-file" | "print" | "find-files" | "if-cond" | "for-each"
-                ) || (!spec_has_stream_in
-                    && reg.get(&n.node_type).map(|r| r.spec.effect) == Some(NodeEffect::Pure));
+                ) || is_pure_cmd_node
+                    || (!spec_has_stream_in
+                        && reg.get(&n.node_type).map(|r| r.spec.effect) == Some(NodeEffect::Pure));
                 if !is_safe_root {
                     continue;
                 }
@@ -696,7 +905,7 @@ pub fn evaluate_live_preview(
             let allow_read_root = in_wire.is_none()
                 && effect == NodeEffect::Reads
                 && matches!(n.node_type.as_str(), "read-file" | "find-files");
-            let can_run = effect == NodeEffect::Pure || pure_override || allow_read_root;
+            let can_run = effect == NodeEffect::Pure || pure_override || allow_read_root || is_pure_cmd_node;
 
             let in_lines = count_lines(&in_bytes);
             if !can_run {
@@ -718,6 +927,8 @@ pub fn evaluate_live_preview(
                             _ => "script · mark pure or press Run".to_string(),
                         },
                         pinned: false,
+                        lifecycle: "gated".into(),
+                        scope_mode: "idle".into(),
                     },
                 );
                 evaluated.insert(n.id);
@@ -760,6 +971,8 @@ pub fn evaluate_live_preview(
                         duration_ms: None,
                         status_text: "blocked unsafe preview · runs on Run".to_string(),
                         pinned: false,
+                        lifecycle: "gated".into(),
+                        scope_mode: "idle".into(),
                     },
                 );
                 evaluated.insert(n.id);
@@ -792,11 +1005,13 @@ pub fn evaluate_live_preview(
                             out_bytes: out_len,
                             in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
                             out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
-                            stderr_head: err_head,
+                            stderr_head: err_head.clone(),
                             exit_code: Some(code),
                             duration_ms: Some(ms),
                             status_text,
                             pinned: false,
+                            lifecycle: if code == 0 && err_head.is_empty() { "done_ok" } else { "done_err" }.into(),
+                            scope_mode: "stream".into(),
                         },
                     );
                     data_out.insert(n.id, out_bytes);
@@ -816,6 +1031,8 @@ pub fn evaluate_live_preview(
                             duration_ms: None,
                             status_text: msg,
                             pinned: false,
+                            lifecycle: "done_err".into(),
+                            scope_mode: "stderr".into(),
                         },
                     );
                     exit_codes.insert(n.id, 1);
@@ -826,6 +1043,28 @@ pub fn evaluate_live_preview(
         }
         if !progressed {
             break;
+        }
+    }
+    // Ensure any connected Scope (`probe`) waiting on an un-previewed upstream still renders cleanly
+    for n in &graph.nodes {
+        if n.node_type == "probe" && !scopes.contains_key(&n.id) {
+            scopes.insert(
+                n.id,
+                NodeScope {
+                    in_lines: 0,
+                    out_lines: 0,
+                    out_bytes: 0,
+                    in_head: Vec::new(),
+                    out_head: Vec::new(),
+                    stderr_head: Vec::new(),
+                    exit_code: None,
+                    duration_ms: None,
+                    status_text: "waiting · press ^R to inspect".into(),
+                    pinned: false,
+                    lifecycle: "idle".into(),
+                    scope_mode: "idle".into(),
+                },
+            );
         }
     }
     scopes

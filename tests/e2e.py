@@ -441,6 +441,86 @@ def test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp):
     print("[PASS] Scope oscilloscope, flush placement, group mute, wire-insert, auto-push, nudge, duplicate & Run-in-Matrix diff")
 
 
+def test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp):
+    # Milestone A: Terminal Block Sub-Grid (`drop_terminal_block` -> PINNED/LIVE, cwd wrap, scope_mode, Split)
+    sid_a = f"e2e-subgrid-{os.getpid()}"
+    spool_p = os.path.join(tmp, "pinned.txt")
+    with open(spool_p, "w") as f:
+        f.write("alpha\nbeta\ngamma\n")
+    other_dir = os.path.join(tmp, "subproj")
+    os.makedirs(other_dir, exist_ok=True)
+    with open(os.path.join(other_dir, "live.txt"), "w") as f:
+        f.write("gamma_live\ndelta_live\n")
+
+    v = run_cmd(sid_a, {"op": "open_session", "session_id": sid_a, "mode": "scratch", "cwd": tmp})
+    v = run_cmd(sid_a, {
+        "op": "drop_terminal_block",
+        "block_id": 77,
+        "cmd": "cat live.txt | grep -i gamma",
+        "cwd": other_dir,
+        "spool_path": spool_p,
+        "gx": 4,
+        "gy": 4,
+    })
+    bn = next(n for n in v["nodes"] if n["node_type"] == "block")
+    assert bn["source_mode"] == "pinned" and bn["has_spool"] is True, bn
+    assert v["scopes"][str(bn["id"])]["out_lines"] == 3, v["scopes"]
+    v = run_cmd(sid_a, {"op": "set_field", "node_id": bn["id"], "field": "source_mode", "value": "live"})
+    assert v["scopes"][str(bn["id"])]["out_head"] == ["gamma_live"], v["scopes"]
+    v = run_cmd(sid_a, {"op": "set_field", "node_id": bn["id"], "field": "wrap_cwd", "value": True})
+    assert "cd " in v["bash"] and "subproj" in v["bash"], v["bash"]
+    v = run_cmd(sid_a, {"op": "set_field", "node_id": bn["id"], "field": "wrap_cwd", "value": False})
+    v = run_cmd(sid_a, {"op": "set_field", "node_id": bn["id"], "field": "scope_mode", "value": "group"})
+    assert v["bash"] == "{ cat live.txt | grep -i gamma; }", v["bash"]
+    v = run_cmd(sid_a, {"op": "split_script", "node_id": bn["id"]})
+    ntypes = [n["node_type"] for n in v["nodes"]]
+    assert "read-file" in ntypes and "keep-lines" in ntypes, ntypes
+    run_cmd(sid_a, {"op": "close_session"})
+
+    # Milestone B: Solo (`s`), Universal Scope (`status` mode), Branch Ghosting (`||`), Pre-Cord Promotion
+    sid_b = f"e2e-solo-{os.getpid()}"
+    v = run_cmd(sid_b, {
+        "op": "open_session",
+        "session_id": sid_b,
+        "mode": "scratch",
+        "cwd": tmp,
+        "cmd": "printf 'alpha\\nbeta\\ngamma\\n' | grep -i beta | wc -l",
+        "start_collapsed": False,
+    })
+    grep_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "keep-lines")
+    wc_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "count-lines")
+    v = run_cmd(sid_b, {"op": "set_solo", "node_id": grep_id})
+    assert v["solo_node_id"] == grep_id and v["scopes"][str(wc_id)]["lifecycle"] == "gated", v
+    v = run_cmd(sid_b, {"op": "run_in_matrix", "force": False})
+    assert v["last_run"]["stdout_lines"] == ["beta"], v["last_run"]
+    v = run_cmd(sid_b, {"op": "set_solo", "node_id": None})
+    v = run_cmd(sid_b, {"op": "drop_node_on_canvas", "node_type": "probe", "gx": 32, "gy": 16})
+    probe_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "probe")
+    v = run_cmd(sid_b, {"op": "connect", "from_node": grep_id, "from_port": "status", "to_node": probe_id, "to_port": "in"})
+    psc = v["scopes"][str(probe_id)]
+    assert psc["scope_mode"] == "status" and "PULSE OK" in psc["status_text"], psc
+    assert "cat" not in v["bash"] and "mktemp" not in v["bash"], v["bash"]
+    run_cmd(sid_b, {"op": "close_session"})
+
+    sid_c = f"e2e-precord-{os.getpid()}"
+    v = run_cmd(sid_c, {
+        "op": "open_session",
+        "session_id": sid_c,
+        "mode": "scratch",
+        "cwd": tmp,
+        "cmd": 'echo "$DEPLOY_ENV" || echo fallback',
+        "start_collapsed": False,
+    })
+    assert any(sc.get("lifecycle") == "gated" for sc in v["scopes"].values()), v["scopes"]
+    echo_n = next(n for n in v["nodes"] if "$DEPLOY_ENV" in n.get("pre_cords", []))
+    v = run_cmd(sid_c, {"op": "promote_pre_cord", "node_id": echo_n["id"], "var_name": "$DEPLOY_ENV"})
+    assert any(n["node_type"] == "set-var" for n in v["nodes"]), v["nodes"]
+    echo_after = next(n for n in v["nodes"] if n["id"] == echo_n["id"])
+    assert "$DEPLOY_ENV" not in echo_after.get("pre_cords", []), echo_after
+    run_cmd(sid_c, {"op": "close_session"})
+    print("[PASS] Milestones A & B (Block Sub-Grid PINNED/LIVE/cd/Split, Solo, Universal Scope, Branch Ghosting, Pre-Cords)")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -451,6 +531,7 @@ def main():
         test_logic_nodes_and_negative_coords(tmp)
         test_huge_script_and_factory_reset(tmp)
         test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp)
+        test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

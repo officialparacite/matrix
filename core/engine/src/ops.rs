@@ -610,6 +610,9 @@ pub fn apply_in_memory(
                 let nid = node_ids[0];
                 bridge_and_detach_node(&mut sess.graph, nid);
                 sess.graph.nodes.retain(|n| n.id != nid);
+                if sess.graph.solo_node_id == Some(nid) {
+                    sess.graph.solo_node_id = None;
+                }
                 if sess.pinned_node_id == Some(nid) {
                     sess.pinned_node_id = None;
                 }
@@ -624,6 +627,11 @@ pub fn apply_in_memory(
             sess.graph
                 .wires
                 .retain(|w| !wset.contains(&w.id) && !nset.contains(&w.from_node) && !nset.contains(&w.to_node));
+            if let Some(sid) = sess.graph.solo_node_id {
+                if nset.contains(&sid) {
+                    sess.graph.solo_node_id = None;
+                }
+            }
             if let Some(pid) = sess.pinned_node_id {
                 if nset.contains(&pid) {
                     sess.pinned_node_id = None;
@@ -680,14 +688,76 @@ pub fn apply_in_memory(
             sess.graph.dirty_topology = true;
         }
 
+        MatrixCommand::SetSolo { node_id } => {
+            let next = match node_id {
+                Some(nid) if sess.graph.solo_node_id == Some(nid) => None,
+                Some(nid) if sess.graph.node(nid).is_some() => Some(nid),
+                _ => None,
+            };
+            if sess.graph.solo_node_id != next {
+                sess.push_undo();
+                sess.graph.solo_node_id = next;
+            }
+        }
+
+        MatrixCommand::PromotePreCord { node_id, var_name } => {
+            let Some(target) = sess.graph.node(node_id).cloned() else {
+                return Err(format!("node {node_id} not found"));
+            };
+            let clean = var_name
+                .trim()
+                .trim_start_matches('$')
+                .trim_start_matches('{')
+                .trim_end_matches('}')
+                .to_string();
+            if clean.is_empty() {
+                return Ok(());
+            }
+            let ident = if clean.chars().all(|c| c.is_ascii_digit()) {
+                format!("ARG{clean}")
+            } else {
+                clean
+            };
+            sess.push_undo();
+            let nid = sess.graph.alloc_node_id();
+            let mut fields = reg.default_fields("set-var");
+            fields.insert("name".into(), Value::String(ident.clone()));
+            fields.insert(
+                "value".into(),
+                Value::String(if var_name.starts_with('$') && var_name[1..].chars().all(|c| c.is_ascii_digit()) {
+                    format!("\"{var_name}\"")
+                } else {
+                    String::new()
+                }),
+            );
+            fields.insert("exported".into(), Value::Bool(false));
+            sess.graph.nodes.push(GraphNode {
+                id: nid,
+                node_type: "set-var".into(),
+                gx: (target.gx - 18).clamp(-10000, 10000),
+                gy: target.gy,
+                fields,
+                span: None,
+                bypassed: false,
+            });
+            resolve_collisions(&mut sess.graph, &[nid], reg);
+            sess.graph.dirty_topology = true;
+        }
+
         MatrixCommand::RunInMatrix { force } => {
+            let active_set = sess.graph.solo_node_id.map(|sid| sess.graph.ancestors_of(sid));
             let mut risky: Vec<String> = Vec::new();
             for n in &sess.graph.nodes {
                 if n.bypassed {
                     continue;
                 }
+                if let Some(ref set) = active_set {
+                    if !set.contains(&n.id) {
+                        continue;
+                    }
+                }
                 if let Some(r) = reg.get(&n.node_type) {
-                    let is_pure_script = n.node_type == "script"
+                    let is_pure_script = (n.node_type == "script" || n.node_type == "block")
                         && n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
                     if !is_pure_script && matches!(r.spec.effect, NodeEffect::Changes | NodeEffect::Interactive) {
                         risky.push(r.spec.name.clone());
@@ -703,7 +773,11 @@ pub fn apply_in_memory(
                 });
                 return Ok(());
             }
-            let bash = sess.graph.emit_bash(reg);
+            let bash = if let Some(sid) = sess.graph.solo_node_id {
+                sess.graph.emit_bash_up_to(sid, reg)
+            } else {
+                sess.graph.emit_bash(reg)
+            };
             let res = run_full_graph_in_matrix(&bash, &sess.cwd, sess.last_run.as_ref(), sess.rev + 1);
             sess.last_run = Some(res);
         }
@@ -1228,7 +1302,7 @@ fn add_wire_checked(
 
 fn infer_wire_role(
     graph: &GraphState,
-    _from_node: u32,
+    from_node: u32,
     from_port: &str,
     to_node: u32,
     to_port: &str,
@@ -1243,6 +1317,29 @@ fn infer_wire_role(
         }
         if tn.node_type == "or-else" {
             return (PortKind::Status, WireRole::TriggerFail);
+        }
+        // Universal Scope (`probe`) adapts wire kind/role to whatever source port plugs into it!
+        if tn.node_type == "probe" {
+            if from_port == "status" {
+                return (PortKind::Status, WireRole::TriggerOk);
+            }
+            if let Some(fn_node) = graph.node(from_node) {
+                if fn_node.node_type == "set-var" {
+                    return (PortKind::Value, WireRole::Capture);
+                }
+                if let Some(r) = reg.get(&fn_node.node_type) {
+                    if let Some(p) = r.spec.ports.outputs.iter().find(|p| p.id == from_port) {
+                        return match p.kind {
+                            PortKind::Value => (PortKind::Value, WireRole::Capture),
+                            PortKind::List => (PortKind::List, WireRole::List),
+                            PortKind::Status | PortKind::Trigger => (PortKind::Status, WireRole::TriggerOk),
+                            PortKind::Stderr => (PortKind::Stderr, WireRole::Stderr),
+                            _ => (PortKind::Stream, WireRole::Pipe),
+                        };
+                    }
+                }
+            }
+            return (PortKind::Stream, WireRole::Pipe);
         }
     }
     if from_port == "status" || to_port == "trigger" {
@@ -1524,6 +1621,18 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
             let (gw, gh) = node_grid_size(&n.node_type, reg);
 
             let node_bash = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+            let defined_vars: HashSet<String> = sess
+                .graph
+                .nodes
+                .iter()
+                .filter(|x| x.node_type == "set-var")
+                .filter_map(|x| x.fields.get("name").and_then(|v| v.as_str()).map(|s| s.to_string()))
+                .collect();
+            let pre_cords = if n.node_type == "set-var" || n.node_type == "probe" {
+                Vec::new()
+            } else {
+                extract_pre_cords(&node_bash, &defined_vars)
+            };
             NodeView {
                 id: n.id,
                 node_type: n.node_type.clone(),
@@ -1545,6 +1654,8 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 is_frame,
                 can_split,
                 bypassed: n.bypassed,
+                soloed: sess.graph.solo_node_id == Some(n.id),
+                pre_cords,
                 block_cwd,
                 source_mode,
                 scope_mode,
@@ -1565,10 +1676,45 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
         .iter()
         .map(|w| {
             let split_fanout = w.role == WireRole::Pipe && sess.graph.out_stream_degree(w.from_node, &w.from_port) >= 2;
-            let badge = scopes
-                .get(&w.from_node)
-                .filter(|sc| sc.out_lines > 0 && w.role == WireRole::Pipe)
-                .map(|sc| format!("{}", sc.out_lines));
+            let from_sc = scopes.get(&w.from_node);
+            let to_sc = scopes.get(&w.to_node);
+            let gated = to_sc.map(|s| s.lifecycle == "gated").unwrap_or(false)
+                || from_sc.map(|s| s.lifecycle == "gated").unwrap_or(false);
+            let active = !gated
+                && from_sc
+                    .map(|sc| match w.role {
+                        WireRole::Pipe | WireRole::List => sc.out_lines > 0,
+                        WireRole::TriggerOk => sc.exit_code == Some(0),
+                        WireRole::TriggerFail => sc.exit_code.map(|c| c != 0).unwrap_or(false),
+                        WireRole::Stderr | WireRole::StderrMerge => !sc.stderr_head.is_empty(),
+                        WireRole::Capture => !sc.out_head.is_empty(),
+                    })
+                    .unwrap_or(false);
+            let badge = if gated {
+                None
+            } else {
+                from_sc.and_then(|sc| match w.role {
+                    WireRole::Pipe | WireRole::List if sc.out_lines > 0 => Some(format!("{}", sc.out_lines)),
+                    WireRole::TriggerOk | WireRole::TriggerFail => sc.exit_code.map(|c| if c == 0 { "0 ✓".into() } else { format!("{c} ✕") }),
+                    WireRole::Stderr if !sc.stderr_head.is_empty() => Some(format!("!{}", sc.stderr_head.len())),
+                    _ => None,
+                })
+            };
+            let from_is_var = sess.graph.node(w.from_node).map(|n| n.node_type == "set-var").unwrap_or(false);
+            let to_is_probe = sess.graph.node(w.to_node).map(|n| n.node_type == "probe").unwrap_or(false);
+            let adapter_label = if to_is_probe {
+                None
+            } else if w.role == WireRole::Capture && !from_is_var {
+                Some("$(…)".into())
+            } else if w.role == WireRole::Pipe && from_is_var {
+                Some("printf".into())
+            } else if w.role == WireRole::Stderr && w.to_port == "in" {
+                Some("2>&1".into())
+            } else if w.role == WireRole::List {
+                Some("lines".into())
+            } else {
+                None
+            };
             WireView {
                 id: w.id,
                 from_node: w.from_node,
@@ -1579,6 +1725,9 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 role: w.role,
                 split_fanout,
                 badge,
+                active,
+                gated,
+                adapter_label,
             }
         })
         .collect();
@@ -1610,9 +1759,66 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
         guard_rail,
         scratch: sess.scratch.clone(),
         last_run: sess.last_run.clone(),
+        solo_node_id: sess.graph.solo_node_id,
         can_undo: !sess.undo.is_empty(),
         can_redo: !sess.redo.is_empty(),
     }
+}
+
+/// Extract up to 3 unwired `$VAR` / `${VAR}` / `$1` references for Bitwig-style Pre-Cord stubs!
+fn extract_pre_cords(bash: &str, defined: &HashSet<String>) -> Vec<String> {
+    let bytes = bash.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < bytes.len() && out.len() < 3 {
+        if bytes[i] == b'$' && i + 1 < bytes.len() {
+            let next = bytes[i + 1];
+            if next == b'(' {
+                i += 2;
+                continue;
+            }
+            let (raw_name, end_idx) = if next == b'{' {
+                let mut j = i + 2;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                if j > i + 2 && j < bytes.len() && (bytes[j] == b'}' || bytes[j] == b':' || bytes[j] == b'-') {
+                    (&bash[i + 2..j], j + 1)
+                } else {
+                    ("", i + 2)
+                }
+            } else if next.is_ascii_digit() && next != b'0' {
+                (&bash[i + 1..i + 2], i + 2)
+            } else if next.is_ascii_alphabetic() || next == b'_' {
+                let mut j = i + 1;
+                while j < bytes.len() && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                    j += 1;
+                }
+                (&bash[i + 1..j], j)
+            } else {
+                ("", i + 1)
+            };
+            i = end_idx;
+            if raw_name.is_empty() || defined.contains(raw_name) {
+                continue;
+            }
+            if matches!(
+                raw_name,
+                "HOME" | "USER" | "PATH" | "SHELL" | "TERM" | "IFS" | "f" | "line"
+            ) || raw_name.starts_with("_m")
+                || raw_name.starts_with("_v")
+            {
+                continue;
+            }
+            let stub = format!("${raw_name}");
+            if !out.contains(&stub) {
+                out.push(stub);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
 }
 
 fn compute_badge(
