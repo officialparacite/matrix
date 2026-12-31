@@ -1098,19 +1098,191 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
     }
     let cmd_name = word_literal(&args[0])?;
 
-    // Structured matchers for primitives with key/value flags (`head -n N`, `sed 's/a/b/g'`, `find dir [-type f] -name pat`)
-    if cmd_name == "head" && args.len() == 3 {
+    // Structured matchers for primitives with key/value flags (`head`, `tail`, `sed`, `awk`, `jq`, `cut`, `fzf`, `curl`, `find`)
+    if (cmd_name == "head" || cmd_name == "tail") && args.len() == 3 {
         if word_literal(&args[1]).as_deref() == Some("-n") {
             if let Some(n_str) = word_literal(&args[2]) {
                 if let Ok(n) = n_str.parse::<i64>() {
-                    let mut fields = reg.default_fields("take-lines");
+                    let ntype = if cmd_name == "head" { "take-lines" } else { "tail-lines" };
+                    let mut fields = reg.default_fields(ntype);
                     fields.insert("count".into(), Value::Number(n.into()));
                     return Some(MatchedCall {
-                        node_type: "take-lines".into(),
+                        node_type: ntype.into(),
                         fields,
                         wired_fields: Vec::new(),
                     });
                 }
+            }
+        }
+    }
+    if cmd_name == "awk" && (args.len() == 2 || args.len() == 4) {
+        if args.len() == 2 {
+            if let Some(prog) = word_literal(&args[1]) {
+                let mut fields = reg.default_fields("awk");
+                fields.insert("program".into(), Value::String(prog));
+                fields.insert("sep".into(), Value::String(String::new()));
+                return Some(MatchedCall {
+                    node_type: "awk".into(),
+                    fields,
+                    wired_fields: Vec::new(),
+                });
+            }
+        } else if args.len() == 4 && word_literal(&args[1]).as_deref() == Some("-F") {
+            if let (Some(sep), Some(prog)) = (word_literal(&args[2]), word_literal(&args[3])) {
+                let mut fields = reg.default_fields("awk");
+                fields.insert("sep".into(), Value::String(sep));
+                fields.insert("program".into(), Value::String(prog));
+                return Some(MatchedCall {
+                    node_type: "awk".into(),
+                    fields,
+                    wired_fields: Vec::new(),
+                });
+            }
+        }
+    }
+    if cmd_name == "jq" && args.len() >= 2 && args.len() <= 4 {
+        let mut raw = false;
+        let mut compact = false;
+        let mut filter = None;
+        let mut ok_jq = true;
+        for a in &args[1..] {
+            let Some(lit) = word_literal(a) else {
+                ok_jq = false;
+                break;
+            };
+            if lit == "-r" || lit == "--raw-output" {
+                raw = true;
+            } else if lit == "-c" || lit == "--compact-output" {
+                compact = true;
+            } else if lit == "-rc" || lit == "-cr" {
+                raw = true;
+                compact = true;
+            } else if !lit.starts_with('-') && filter.is_none() {
+                filter = Some(lit);
+            } else {
+                ok_jq = false;
+                break;
+            }
+        }
+        if ok_jq {
+            if let Some(flt) = filter {
+                let mut fields = reg.default_fields("jq");
+                fields.insert("filter".into(), Value::String(flt));
+                fields.insert("raw".into(), Value::Bool(raw));
+                fields.insert("compact".into(), Value::Bool(compact));
+                return Some(MatchedCall {
+                    node_type: "jq".into(),
+                    fields,
+                    wired_fields: Vec::new(),
+                });
+            }
+        }
+    }
+    if cmd_name == "cut" && args.len() == 5
+        && word_literal(&args[1]).as_deref() == Some("-d")
+        && word_literal(&args[3]).as_deref() == Some("-f")
+    {
+        if let (Some(d), Some(f)) = (word_literal(&args[2]), word_literal(&args[4])) {
+            let mut fields = reg.default_fields("cut-cols");
+            fields.insert("delim".into(), Value::String(d));
+            fields.insert("fields".into(), Value::String(f));
+            return Some(MatchedCall {
+                node_type: "cut-cols".into(),
+                fields,
+                wired_fields: Vec::new(),
+            });
+        }
+    }
+    if cmd_name == "fzf" {
+        let mut multi = false;
+        let mut prompt = String::new();
+        let mut preview_cmd = String::new();
+        let mut ok_fzf = true;
+        let mut idx = 1;
+        while idx < args.len() {
+            let Some(lit) = word_literal(&args[idx]) else {
+                ok_fzf = false;
+                break;
+            };
+            if lit == "-m" || lit == "--multi" {
+                multi = true;
+                idx += 1;
+            } else if lit == "--prompt" && idx + 1 < args.len() {
+                if let Some(v) = word_literal(&args[idx + 1]) {
+                    prompt = v;
+                    idx += 2;
+                } else {
+                    ok_fzf = false;
+                    break;
+                }
+            } else if lit == "--preview" && idx + 1 < args.len() {
+                if let Some(v) = word_literal(&args[idx + 1]) {
+                    preview_cmd = v;
+                    idx += 2;
+                } else {
+                    ok_fzf = false;
+                    break;
+                }
+            } else {
+                ok_fzf = false;
+                break;
+            }
+        }
+        if ok_fzf {
+            let mut fields = reg.default_fields("fzf");
+            fields.insert("multi".into(), Value::Bool(multi));
+            fields.insert("prompt".into(), Value::String(prompt));
+            fields.insert("preview_cmd".into(), Value::String(preview_cmd));
+            return Some(MatchedCall {
+                node_type: "fzf".into(),
+                fields,
+                wired_fields: Vec::new(),
+            });
+        }
+    }
+    if cmd_name == "curl" && args.len() >= 2 && args.len() <= 5 {
+        let mut silent = false;
+        let mut method = "GET".to_string();
+        let mut url = None;
+        let mut ok_curl = true;
+        let mut idx = 1;
+        while idx < args.len() {
+            let Some(lit) = word_literal(&args[idx]) else {
+                ok_curl = false;
+                break;
+            };
+            if lit == "-sS" || lit == "-s" {
+                silent = true;
+                idx += 1;
+            } else if lit == "-X" && idx + 1 < args.len() {
+                if let Some(m) = word_literal(&args[idx + 1]) {
+                    if matches!(m.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
+                        method = m;
+                        idx += 2;
+                        continue;
+                    }
+                }
+                ok_curl = false;
+                break;
+            } else if !lit.starts_with('-') && url.is_none() {
+                url = Some(lit);
+                idx += 1;
+            } else {
+                ok_curl = false;
+                break;
+            }
+        }
+        if ok_curl {
+            if let Some(u) = url {
+                let mut fields = reg.default_fields("curl");
+                fields.insert("silent".into(), Value::Bool(silent));
+                fields.insert("method".into(), Value::String(method));
+                fields.insert("url".into(), Value::String(u));
+                return Some(MatchedCall {
+                    node_type: "curl".into(),
+                    fields,
+                    wired_fields: Vec::new(),
+                });
             }
         }
     }

@@ -737,6 +737,11 @@ export default class MatrixView extends View {
     this.dispatchCmd({ op: "set_field", node_id: nodeId, field, value }, cx);
   }
 
+  setNodeFields(nodeId, fields, cx) {
+    if (!fields || typeof fields !== "object") return;
+    this.dispatchCmd({ op: "set_fields", node_id: nodeId, fields }, cx);
+  }
+
   deleteSelection(cx) {
     if (this.sel.nodeIds.length === 0 && this.sel.wireIds.length === 0) return;
     const node_ids = [...this.sel.nodeIds];
@@ -1444,8 +1449,8 @@ export default class MatrixView extends View {
       d.sy = sp.y;
       if (d.moved && sp.y >= 0 && sp.x >= 0) {
         this.autoPanNearEdge(sp, cx);
-        const gwU = d.paletteNode.node_type === "probe" ? 22 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" ? 18 : 16;
-        const ghU = d.paletteNode.node_type === "probe" ? 13 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" ? 10 : 9;
+        const gwU = d.paletteNode.node_type === "probe" ? 22 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" || d.paletteNode.node_type === "awk" || d.paletteNode.node_type === "jq" ? 18 : 16;
+        const ghU = d.paletteNode.node_type === "probe" ? 13 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" || d.paletteNode.node_type === "awk" || d.paletteNode.node_type === "jq" ? 10 : 9;
         const suppressWire = Boolean(ev?.modifiers?.shift);
         const pIn = d.paletteNode.ports_in_info?.length ? d.paletteNode.ports_in_info : (d.paletteNode.ports_in || []);
         const pOut = d.paletteNode.ports_out_info?.length ? d.paletteNode.ports_out_info : (d.paletteNode.ports_out || []);

@@ -1,0 +1,69 @@
+version = 1
+id = "jq"
+name = "jq"
+family = "text"
+effect = "pure"
+summary = "Query & transform JSON"
+words = ["jq", "json", "api", "query", "parse", "keys", "filter", "text"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "JSON stream on stdin" },
+]
+out = [
+  { id = "out", kind = "stream", help = "filtered JSON or raw values" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "jq {raw} {compact} {filter}"
+
+[ui]
+badge = "jq filter"
+
+[[ui.control]]
+field = "filter"
+label = "filter"
+widget = "code"
+default = "."
+help = "jq expression (e.g. .[] | .name)"
+
+[[ui.control]]
+field = "raw"
+label = "raw (-r)"
+widget = "switch"
+flag = "-r"
+default = true
+help = "output raw strings without JSON quotes"
+
+[[ui.control]]
+field = "compact"
+label = "compact (-c)"
+widget = "switch"
+flag = "-c"
+default = false
+help = "compact one-line JSON output"
+
+[[ui.recipe]]
+label = "Pretty"
+fields = { filter = ".", raw = false, compact = false }
+
+[[ui.recipe]]
+label = "Keys"
+fields = { filter = "keys[]", raw = true, compact = false }
+
+[[ui.recipe]]
+label = "Items .[]"
+fields = { filter = ".[]", raw = false, compact = true }
+
+[[ui.recipe]]
+label = "Pick .name"
+fields = { filter = ".[] | .name", raw = true, compact = false }
+
+[[ui.recipe]]
+label = "Count"
+fields = { filter = "length", raw = true, compact = false }
+
+[exit]
+0 = { means = "jq ok", failed = false }
+1 = { means = "jq error", failed = true }

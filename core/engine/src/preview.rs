@@ -275,7 +275,7 @@ fn evaluate_effect_receipts(
         let effect = spec.map(|s| s.effect).unwrap_or(NodeEffect::Unknown);
         let node_name = spec.map(|s| s.name.clone()).unwrap_or_else(|| n.node_type.clone());
 
-        if n.node_type == "save-copy" {
+        if n.node_type == "save-copy" || n.node_type == "write-file" {
             let raw_file = n.fields.get("file").and_then(|v| v.as_str()).unwrap_or("out.txt");
             let target = expand_preview_vars(raw_file, var_env);
             let append = n.fields.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -347,6 +347,30 @@ fn evaluate_effect_receipts(
                 detail_lines,
                 diff_added,
                 diff_removed,
+                executed: false,
+            });
+            continue;
+        }
+
+        if n.node_type == "curl" {
+            let method = n.fields.get("method").and_then(|v| v.as_str()).unwrap_or("GET").trim();
+            let raw_url = n.fields.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            let url = expand_preview_vars(raw_url, var_env);
+            let raw_cmd = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+            let expanded_cmd = expand_preview_vars(&raw_cmd, var_env);
+            let summary = format!("Would send HTTP {method} → {url}");
+            if let Some(sc) = scopes.get_mut(&n.id) {
+                sc.status_text = summary.clone();
+            }
+            receipts.push(EffectReceipt {
+                node_id: n.id,
+                node_name,
+                action: "NET".into(),
+                target: url,
+                summary,
+                detail_lines: vec![format!("$ {expanded_cmd}")],
+                diff_added: 0,
+                diff_removed: 0,
                 executed: false,
             });
             continue;
@@ -1345,6 +1369,77 @@ pub fn evaluate_live_preview(
                             exit_codes.insert(n.id, 1);
                         }
                     }
+                }
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
+            }
+
+            // Special Case E: Interactive TUI picker (`fzf`) — never hangs in headless preview!
+            // Forwards the user's selected `mock_pick` line (default line 1) so downstream stays 100% live!
+            if n.node_type == "fzf" {
+                let in_wire = graph
+                    .wires
+                    .iter()
+                    .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
+                let in_bytes = if let Some(iw) = in_wire {
+                    let Some(b) = data_out.get(&iw.from_node).cloned() else {
+                        continue;
+                    };
+                    b
+                } else {
+                    Vec::new()
+                };
+                let choices = head_lines(&in_bytes, 60);
+                let in_lines = count_lines(&in_bytes);
+                if choices.is_empty() {
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: 0,
+                            out_lines: 0,
+                            out_bytes: 0,
+                            in_head: Vec::new(),
+                            out_head: Vec::new(),
+                            stderr_head: Vec::new(),
+                            exit_code: None,
+                            duration_ms: Some(0),
+                            status_text: "wire choices · real fzf on ^R".into(),
+                            pinned: false,
+                            lifecycle: "idle".into(),
+                            scope_mode: "stream".into(),
+                        },
+                    );
+                    data_out.insert(n.id, Vec::new());
+                } else {
+                    let mock_idx = n
+                        .fields
+                        .get("mock_pick")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0) as usize;
+                    let idx = mock_idx.min(choices.len() - 1);
+                    let chosen = choices[idx].clone();
+                    let out_bytes = format!("{chosen}\n").into_bytes();
+                    let out_len = out_bytes.len();
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines,
+                            out_lines: 1,
+                            out_bytes: out_len,
+                            in_head: choices.clone(),
+                            out_head: vec![chosen],
+                            stderr_head: Vec::new(),
+                            exit_code: Some(0),
+                            duration_ms: Some(0),
+                            status_text: format!("mock #{}/{} · real fzf on ^R", idx + 1, choices.len()),
+                            pinned: false,
+                            lifecycle: "done_ok".into(),
+                            scope_mode: "stream".into(),
+                        },
+                    );
+                    data_out.insert(n.id, out_bytes);
+                    exit_codes.insert(n.id, 0);
                 }
                 evaluated.insert(n.id);
                 progressed = true;

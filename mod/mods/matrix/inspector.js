@@ -544,6 +544,90 @@ export class InspectorView extends View {
       items.push(box);
     }
 
+    // Interactive `fzf` Mock-Selection Picker (keeps entire downstream pipeline live in preview!)
+    if (node.node_type === "fzf" && scope?.in_head?.length > 0) {
+      const choices = scope.in_head;
+      const curPick = Math.min(node.mock_pick || 0, Math.max(0, choices.length - 1));
+      const pickBox = v_flex()
+        .w_full()
+        .flex_none()
+        .p(10)
+        .rounded(8)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(alpha(VIOLET, 0.55))
+        .gap(5)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .child(div().text_size(12).font_weight(700).text_color(VIOLET).child("MOCK PREVIEW PICK"))
+            .child(div().text_size(11).text_color(DIM).child(`#${curPick + 1} of ${choices.length} · real fzf on ^R`))
+        );
+      for (let i = 0; i < Math.min(8, choices.length); i++) {
+        const active = i === curPick;
+        pickBox.child(
+          h_flex()
+            .id(`mx-fzf-pick-${node.id}-${i}`)
+            .w_full()
+            .px(8)
+            .py(4)
+            .rounded(5)
+            .gap(6)
+            .items_center()
+            .bg(active ? alpha(VIOLET, 0.24) : INPUT_BG)
+            .border(1)
+            .border_color(active ? VIOLET : BORDER_SUBTLE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.setNodeField(node.id, "mock_pick", i, cx);
+            })
+            .child(div().flex_none().text_size(11).font_weight(700).text_color(active ? VIOLET : DIM).child(active ? "●" : `${i + 1}.`))
+            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(active ? WHITE : FG).child(safeText(choices[i])))
+        );
+      }
+      items.push(pickBox);
+    }
+
+    // Declarative Beginner Quick-Recipes from `[[ui.recipe]]` (e.g. awk & jq presets!)
+    if (Array.isArray(node.recipes) && node.recipes.length > 0) {
+      const recRow = h_flex().w_full().gap(6).flex_wrap();
+      for (let i = 0; i < node.recipes.length; i++) {
+        const rc = node.recipes[i];
+        recRow.child(
+          div()
+            .id(`mx-rcp-${node.id}-${i}`)
+            .px(8)
+            .py(4)
+            .rounded(5)
+            .bg(alpha(famCol, 0.14))
+            .border(1)
+            .border_color(alpha(famCol, 0.5))
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(FG)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.setNodeFields(node.id, rc.fields, cx);
+            })
+            .child(safeText(rc.label))
+        );
+      }
+      items.push(
+        v_flex()
+          .w_full()
+          .flex_none()
+          .p(10)
+          .rounded(8)
+          .bg(CARD_BG)
+          .border(1)
+          .border_color(BORDER_SUBTLE)
+          .gap(6)
+          .child(div().text_size(11.5).font_weight(700).text_color(MUTED).child("QUICK RECIPES"))
+          .child(recRow)
+      );
+    }
+
     // Universal Extra Flags escape hatch + on-demand `<cmd> --help` clickable flag chips
     if (node.supports_extra_flags) {
       const edFlags = Boolean(
@@ -896,8 +980,10 @@ export class InspectorView extends View {
     if (c.widget === "switch") {
       const on = Boolean(c.value);
       return h_flex()
+        .w_full()
         .justify_between()
         .items_center()
+        .gap(8)
         .px(11)
         .py(8)
         .rounded(7)
@@ -906,12 +992,15 @@ export class InspectorView extends View {
         .border_color(BORDER_SUBTLE)
         .child(
           v_flex()
-            .child(div().text_size(13.5).font_weight(500).text_color(FG).child(safeText(c.label)))
-            .child(div().text_size(12).text_color(DIM).child(safeText(c.help || "")))
+            .flex_1()
+            .min_w(0)
+            .child(div().w_full().truncate().text_size(13.5).font_weight(500).text_color(FG).child(safeText(c.label)))
+            .child(div().w_full().truncate().text_size(12).text_color(DIM).child(safeText(c.help || "")))
         )
         .child(
           div()
             .id(`mx-isw-${node.id}-${c.field}`)
+            .flex_none()
             .px(12)
             .py(5)
             .rounded(5)
@@ -1042,7 +1131,7 @@ export class InspectorView extends View {
       h.textEdit.nodeId === node.id &&
       h.textEdit.field === c.field &&
       Boolean(h.textEdit.state);
-    const isMulti = (node.node_type === "script" || node.node_type === "block") && c.field === "code";
+    const isMulti = ((node.node_type === "script" || node.node_type === "block") && c.field === "code") || c.widget === "code";
     const rawVal = String(c.value ?? "");
     const displayVal = rawVal || "(click to type)";
 

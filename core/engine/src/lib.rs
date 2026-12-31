@@ -1291,4 +1291,100 @@ echo "done"
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn checkpoint2_power_pack_awk_jq_fzf_mock_write_file_curl_tail_cut() {
+        let tmp = format!("/tmp/matrix-cp2-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let existing_out = format!("{tmp}/picked.txt");
+        std::fs::write(&existing_out, "src/old.rs\n").unwrap();
+
+        let mut probs = Vec::new();
+
+        // 1. `awk` code faceplate + atomic `SetFields` recipe + live preview + bidirectional shfmt parse!
+        let (mut s_awk, mut r_awk) = make_sess("", false);
+        s_awk.cwd = tmp.clone();
+        apply_in_memory(&mut s_awk, &mut r_awk, MatrixCommand::DropNodeOnCanvas { node_type: "print".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_awk, &mut r_awk, MatrixCommand::SetField { node_id: 1, field: "text".into(), value: Value::String("10,a\n20,b\n30,c".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_awk, &mut r_awk, MatrixCommand::DropNodeOnCanvas { node_type: "awk".into(), gx: 22, gy: 2 }, &mut probs).unwrap();
+        let mut rcp = std::collections::HashMap::new();
+        rcp.insert("sep".into(), Value::String(",".into()));
+        rcp.insert("program".into(), Value::String("{ s += $1 } END { print s }".into()));
+        apply_in_memory(&mut s_awk, &mut r_awk, MatrixCommand::SetFields { node_id: 2, fields: rcp }, &mut probs).unwrap();
+        apply_in_memory(&mut s_awk, &mut r_awk, MatrixCommand::Connect { from_node: 1, from_port: "out".into(), to_node: 2, to_port: "in".into() }, &mut probs).unwrap();
+        let v_awk = build_view(&s_awk, &r_awk, Vec::new());
+        assert!(v_awk.bash.contains("awk -F , '{ s += $1 } END { print s }'"), "bash={}", v_awk.bash);
+        assert_eq!(v_awk.scopes.get(&2).unwrap().out_head, vec!["60"]);
+        let awk_nv = v_awk.nodes.iter().find(|n| n.id == 2).unwrap();
+        assert!(!awk_nv.recipes.is_empty(), "awk should expose beginner recipes");
+
+        // Bidirectional shfmt parse recognizes `awk`, `jq`, `tail`, `cut`, `fzf`, `curl`!
+        let parsed = crate::shfmt::parse_bash_to_graph(
+            "cat a.json | jq -r '.[] | .name' | awk -F : '{ print $1 }' | tail -n 5 | cut -d , -f 1 | fzf -m --prompt 'Pick> '",
+            &r_awk,
+            false,
+        )
+        .unwrap();
+        let ptypes: Vec<&str> = parsed.nodes.iter().map(|n| n.node_type.as_str()).collect();
+        assert_eq!(ptypes, vec!["read-file", "jq", "awk", "tail-lines", "cut-cols", "fzf"]);
+
+        // 2. `jq` live preview over JSON stream!
+        let (mut s_jq, mut r_jq) = make_sess("", false);
+        apply_in_memory(&mut s_jq, &mut r_jq, MatrixCommand::DropNodeOnCanvas { node_type: "print".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_jq, &mut r_jq, MatrixCommand::SetField { node_id: 1, field: "text".into(), value: Value::String("[{\"name\":\"alpha\"},{\"name\":\"beta\"}]".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_jq, &mut r_jq, MatrixCommand::DropNodeOnCanvas { node_type: "jq".into(), gx: 22, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_jq, &mut r_jq, MatrixCommand::SetField { node_id: 2, field: "filter".into(), value: Value::String(".[] | .name".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_jq, &mut r_jq, MatrixCommand::Connect { from_node: 1, from_port: "out".into(), to_node: 2, to_port: "in".into() }, &mut probs).unwrap();
+        let v_jq = build_view(&s_jq, &r_jq, Vec::new());
+        assert_eq!(v_jq.scopes.get(&2).unwrap().out_head, vec!["alpha", "beta"]);
+
+        // 3. `fzf` mock-selection passthrough (`rg-fzf` style!) -> `cut` -> `write-file` (`>` redirect + pre-run diff!) + `curl` `[NET]`
+        let (mut s_fzf, mut r_fzf) = make_sess("", false);
+        s_fzf.cwd = tmp.clone();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::DropNodeOnCanvas { node_type: "print".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 1, field: "text".into(), value: Value::String("src/a.rs:10:err\nsrc/b.rs:25:warn".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::DropNodeOnCanvas { node_type: "fzf".into(), gx: 22, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::Connect { from_node: 1, from_port: "out".into(), to_node: 2, to_port: "in".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::DropNodeOnCanvas { node_type: "cut-cols".into(), gx: 42, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::Connect { from_node: 2, from_port: "out".into(), to_node: 3, to_port: "in".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::DropNodeOnCanvas { node_type: "write-file".into(), gx: 62, gy: 2 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 4, field: "file".into(), value: Value::String("picked.txt".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::Connect { from_node: 3, from_port: "out".into(), to_node: 4, to_port: "in".into() }, &mut probs).unwrap();
+
+        let vf0 = build_view(&s_fzf, &r_fzf, Vec::new());
+        // Idiomatic Unix `>` redirect (NOT `| write-file`) and ZERO mock junk in bash!
+        assert!(vf0.bash.contains("fzf --prompt 'Pick> ' | cut -d : -f 1 > picked.txt"), "bash={}", vf0.bash);
+        assert_eq!(vf0.scopes.get(&3).unwrap().out_head, vec!["src/a.rs"]);
+        let w0 = vf0.effects.iter().find(|e| e.node_id == 4).unwrap();
+        assert_eq!(w0.action, "WRITE");
+        assert!(w0.detail_lines.iter().any(|l| l == "+ src/a.rs") && w0.detail_lines.iter().any(|l| l == "- src/old.rs"));
+
+        // Switch mock pick to index 1 -> downstream `cut` AND `write-file` pre-run diff BOTH update live!
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 2, field: "mock_pick".into(), value: Value::Number(1.into()) }, &mut probs).unwrap();
+        let vf1 = build_view(&s_fzf, &r_fzf, Vec::new());
+        assert_eq!(vf1.scopes.get(&3).unwrap().out_head, vec!["src/b.rs"]);
+        let w1 = vf1.effects.iter().find(|e| e.node_id == 4).unwrap();
+        assert!(w1.detail_lines.iter().any(|l| l == "+ src/b.rs"));
+
+        // Append mode switches `>` to `>>` cleanly!
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 4, field: "append".into(), value: Value::Bool(true) }, &mut probs).unwrap();
+        let vf_app = build_view(&s_fzf, &r_fzf, Vec::new());
+        assert!(vf_app.bash.contains("cut -d : -f 1 >> picked.txt"), "bash={}", vf_app.bash);
+
+        // 4. `curl` dry-run `[NET]` receipt expands `$HOST` without firing real HTTP!
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 2, gy: 16 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 5, field: "name".into(), value: Value::String("HOST".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 5, field: "value".into(), value: Value::String("api.local".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::DropNodeOnCanvas { node_type: "curl".into(), gx: 22, gy: 16 }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 6, field: "method".into(), value: Value::String("POST".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut s_fzf, &mut r_fzf, MatrixCommand::SetField { node_id: 6, field: "url".into(), value: Value::String("https://$HOST/hook".into()) }, &mut probs).unwrap();
+        let vc = build_view(&s_fzf, &r_fzf, Vec::new());
+        assert!(vc.bash.contains("curl -sS -X POST \"https://$HOST/hook\""), "bash={}", vc.bash);
+        let net_ef = vc.effects.iter().find(|e| e.node_id == 6).expect("curl NET receipt");
+        assert_eq!(net_ef.action, "NET");
+        assert!(net_ef.summary.contains("POST") && net_ef.summary.contains("https://api.local/hook"), "summary={}", net_ef.summary);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

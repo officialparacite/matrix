@@ -1206,6 +1206,157 @@ export class CanvasView extends View {
             .child(ok ? "● true (exit 0)" : "✕ false (exit 1)")
         );
       }
+    } else if (node.node_type === "awk" || node.node_type === "jq") {
+      const codeField = node.node_type === "awk" ? "program" : "filter";
+      const codeCtrl = ctrls.find(c => c.field === codeField);
+      const rawCode = String(codeCtrl?.value ?? (node.node_type === "awk" ? "{ print $1 }" : "."));
+      const codeLines = rawCode.split("\n").slice(0, 2);
+      const isCodeEd = Boolean(
+        h.textEdit &&
+        h.textEdit.kind === "field" &&
+        h.textEdit.inline &&
+        h.textEdit.nodeId === node.id &&
+        h.textEdit.field === codeField &&
+        h.textEdit.state
+      );
+      if (isCodeEd) {
+        inner.child(
+          div()
+            .id(`mx-inline-${node.id}-${codeField}`)
+            .w_full()
+            .h(Math.max(16, Math.round(28 * z)))
+            .px(padX)
+            .flex()
+            .items_center()
+            .rounded(rSm)
+            .bg("#050c08")
+            .border(Math.max(1, 1.6 * z))
+            .border_color(CYAN)
+            .cursor_text()
+            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+            .child(Input.new(h.textEdit.state).w_full().h_full().text_size(ctrlFs).text_color(WHITE))
+        );
+      } else {
+        const codeBox = v_flex()
+          .id(`mx-inline-${node.id}-${codeField}`)
+          .w_full()
+          .px(padX)
+          .py(Math.max(1.5, 4 * z))
+          .rounded(rSm)
+          .bg("#050c08")
+          .border(bSm)
+          .border_color(isBypassed ? MUTE_BORDER : alpha(famCol, 0.55))
+          .gap(Math.max(0.5, 1.5 * z))
+          .overflow_hidden();
+        if (canInlineEdit) {
+          codeBox.cursor_text().on_mouse_down("left", (ev, cx) => {
+            if (ev?.modifiers?.alt) return;
+            cx.stop_propagation();
+            h.beginInlineFieldEdit(node, codeField, cx);
+          });
+        }
+        for (let ci = 0; ci < codeLines.length; ci++) {
+          codeBox.child(
+            div()
+              .w_full()
+              .truncate()
+              .text_size(microFs)
+              .font_weight(600)
+              .text_color(isBypassed ? MUTE_GRAY : CYAN)
+              .child(truncate(codeLines[ci] || " ", 24))
+          );
+        }
+        inner.child(codeBox);
+      }
+      if (node.node_type === "awk") {
+        const sc = ctrls.find(c => c.field === "sep");
+        const sv = sc?.wired ? "← wired" : String(sc?.value ?? "");
+        inner.child(
+          h_flex()
+            .w_full()
+            .items_center()
+            .gap(Math.max(2, 4 * z))
+            .child(div().flex_none().text_size(microFs).text_color(DIM).child("-F"))
+            .child(inlineBox("sep", sv || "(space)", Boolean(sc?.wired), 12, true))
+        );
+      }
+    } else if (node.node_type === "fzf") {
+      const pc = ctrls.find(c => c.field === "prompt");
+      const pv = pc?.wired ? "← wired" : String(pc?.value ?? "Pick> ");
+      inner.child(inlineBox("prompt", pv || "Pick> ", Boolean(pc?.wired), 18, false));
+      const picked = !isBypassed && scope?.out_head?.[0];
+      const totalC = scope?.in_head?.length || 0;
+      const pickIdx = (node.mock_pick || 0) + 1;
+      inner.child(
+        div()
+          .w_full()
+          .px(Math.max(2, 6 * z))
+          .py(Math.max(0.8, 2.5 * z))
+          .rounded(rSm)
+          .bg(alpha(VIOLET, 0.16))
+          .border(bSm)
+          .border_color(alpha(VIOLET, 0.55))
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .text_size(microFs)
+          .font_weight(600)
+          .text_color(VIOLET)
+          .child(
+            picked
+              ? truncate(`◈ #${Math.min(pickIdx, Math.max(1, totalC))}/${totalC}: ${picked}`, 24)
+              : "◈ interactive TUI"
+          )
+      );
+    } else if (node.node_type === "curl") {
+      const mc = ctrls.find(c => c.field === "method");
+      const uc = ctrls.find(c => c.field === "url");
+      const mVal = String(mc?.value ?? "GET");
+      const mOpts = Array.isArray(mc?.options) && mc.options.length ? mc.options : ["GET", "POST", "PUT", "DELETE"];
+      const uVal = uc?.wired ? "← wired" : String(uc?.value ?? "https://...");
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(
+            div()
+              .id(`mx-curl-m-${node.id}`)
+              .flex_none()
+              .px(Math.max(2.5, 6 * z))
+              .py(padY)
+              .rounded(rSm)
+              .bg(alpha(ORANGE, 0.22))
+              .border(bSm)
+              .border_color(ORANGE)
+              .text_size(microFs)
+              .font_weight(700)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (ev, cx) => {
+                if (ev?.modifiers?.alt || isBypassed) return;
+                cx.stop_propagation();
+                const idx = mOpts.indexOf(mVal);
+                h.setNodeField(node.id, "method", mOpts[(idx + 1) % mOpts.length], cx);
+              })
+              .child(safeText(mVal))
+          )
+          .child(inlineBox("url", uVal, Boolean(uc?.wired), 15, true))
+      );
+    } else if (node.node_type === "cut-cols") {
+      const dc = ctrls.find(c => c.field === "delim");
+      const fc = ctrls.find(c => c.field === "fields");
+      const dv = dc?.wired ? "← wired" : String(dc?.value ?? ":");
+      const fv = fc?.wired ? "← wired" : String(fc?.value ?? "1");
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(div().flex_none().text_size(microFs).text_color(DIM).child("-d"))
+          .child(inlineBox("delim", dv, Boolean(dc?.wired), 6, true))
+          .child(div().flex_none().text_size(microFs).text_color(DIM).child("-f"))
+          .child(inlineBox("fields", fv, Boolean(fc?.wired), 6, true))
+      );
     } else if (node.node_type === "if-cond") {
       const cc = ctrls.find(c => c.field === "cond");
       const cond = String(cc?.value ?? "") || "[ ... ]";
@@ -1346,7 +1497,7 @@ export class CanvasView extends View {
       );
     }
     const microErr = !isBypassed && scope?.stderr_head?.[0];
-    const microOut = !isBypassed && scope?.out_head?.[0];
+    const microOut = !isBypassed && node.node_type !== "fzf" && scope?.out_head?.[0];
     if (microErr || microOut) {
       inner.child(
         div()

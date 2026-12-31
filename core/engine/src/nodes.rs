@@ -16,12 +16,18 @@ const FACTORY_TOMLS: &[(&str, &str)] = &[
     ("read-file", include_str!("../../../nodes/sources/read-file.toml")),
     ("print", include_str!("../../../nodes/sources/print.toml")),
     ("save-copy", include_str!("../../../nodes/files/save-copy.toml")),
+    ("fzf", include_str!("../../../nodes/io/fzf.toml")),
+    ("curl", include_str!("../../../nodes/io/curl.toml")),
     ("probe", include_str!("../../../nodes/sources/probe.toml")),
     // Text
     ("keep-lines", include_str!("../../../nodes/filters/keep-lines.toml")),
     ("replace-text", include_str!("../../../nodes/filters/replace-text.toml")),
+    ("awk", include_str!("../../../nodes/text/awk.toml")),
+    ("jq", include_str!("../../../nodes/text/jq.toml")),
+    ("cut-cols", include_str!("../../../nodes/filters/cut-cols.toml")),
     ("sort-lines", include_str!("../../../nodes/filters/sort-lines.toml")),
     ("take-lines", include_str!("../../../nodes/filters/take-lines.toml")),
+    ("tail-lines", include_str!("../../../nodes/filters/tail-lines.toml")),
     ("count-lines", include_str!("../../../nodes/math/count-lines.toml")),
     // Variables
     ("set-var", include_str!("../../../nodes/variables/set-var.toml")),
@@ -36,6 +42,7 @@ const FACTORY_TOMLS: &[(&str, &str)] = &[
     ("while-lines", include_str!("../../../nodes/flow/while-lines.toml")),
     // Files
     ("find-files", include_str!("../../../nodes/files/find-files.toml")),
+    ("write-file", include_str!("../../../nodes/files/write-file.toml")),
     ("make-dir", include_str!("../../../nodes/files/make-dir.toml")),
     // Shell
     ("script", include_str!("../../../nodes/structure/script.toml")),
@@ -156,6 +163,13 @@ pub struct ControlSpec {
     pub help: String,
 }
 
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct RecipeSpec {
+    pub label: String,
+    #[serde(default)]
+    pub fields: HashMap<String, toml::Value>,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct UiSpec {
     #[serde(default)]
@@ -166,6 +180,8 @@ pub struct UiSpec {
     pub frame: bool,
     #[serde(default, rename = "control")]
     pub controls: Vec<ControlSpec>,
+    #[serde(default, rename = "recipe")]
+    pub recipes: Vec<RecipeSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -365,6 +381,7 @@ impl NodeRegistry {
                 | "if-cond"
                 | "for-each"
                 | "while-lines"
+                | "write-file"
         ) {
             return false;
         }
@@ -379,10 +396,16 @@ impl NodeRegistry {
             "read-file" => Some("cat"),
             "print" => Some("echo"),
             "save-copy" => Some("tee"),
+            "fzf" => Some("fzf"),
+            "curl" => Some("curl"),
             "keep-lines" => Some("grep"),
             "replace-text" => Some("sed"),
+            "awk" => Some("awk"),
+            "jq" => Some("jq"),
+            "cut-cols" => Some("cut"),
             "sort-lines" => Some("sort"),
             "take-lines" => Some("head"),
+            "tail-lines" => Some("tail"),
             "count-lines" => Some("wc"),
             "find-files" => Some("find"),
             "make-dir" => Some("mkdir"),
@@ -596,6 +619,107 @@ impl NodeRegistry {
             }
             parts.push(format!("-name {pat}"));
             return parts.join(" ");
+        }
+        if node_type == "awk" && !reg.is_factory_override {
+            let prog = fields
+                .get("program")
+                .and_then(|v| v.as_str())
+                .unwrap_or("{ print $1 }");
+            let sep = wired_args
+                .get("sep")
+                .cloned()
+                .unwrap_or_else(|| {
+                    let s = fields.get("sep").and_then(|v| v.as_str()).unwrap_or("");
+                    if s.is_empty() { String::new() } else { quote_arg(s) }
+                });
+            let extra = extra_flags_str(fields);
+            let mut parts = vec!["awk".to_string()];
+            if !extra.is_empty() {
+                parts.push(extra);
+            }
+            if !sep.is_empty() {
+                parts.push(format!("-F {sep}"));
+            }
+            parts.push(quote_arg(prog));
+            return parts.join(" ");
+        }
+        if node_type == "fzf" && !reg.is_factory_override {
+            let multi = fields.get("multi").and_then(|v| v.as_bool()).unwrap_or(false);
+            let prompt = wired_args
+                .get("prompt")
+                .cloned()
+                .unwrap_or_else(|| {
+                    let p = fields.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
+                    if p.is_empty() { String::new() } else { quote_arg(p) }
+                });
+            let preview_cmd = fields
+                .get("preview_cmd")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim();
+            let extra = extra_flags_str(fields);
+            let mut parts = vec!["fzf".to_string()];
+            if !extra.is_empty() {
+                parts.push(extra);
+            }
+            if multi {
+                parts.push("-m".to_string());
+            }
+            if !prompt.is_empty() {
+                parts.push(format!("--prompt {prompt}"));
+            }
+            if !preview_cmd.is_empty() {
+                parts.push(format!("--preview {}", quote_arg(preview_cmd)));
+            }
+            return parts.join(" ");
+        }
+        if node_type == "curl" && !reg.is_factory_override {
+            let silent = fields.get("silent").and_then(|v| v.as_bool()).unwrap_or(true);
+            let method = fields
+                .get("method")
+                .and_then(|v| v.as_str())
+                .unwrap_or("GET")
+                .trim();
+            let url = wired_args
+                .get("url")
+                .cloned()
+                .unwrap_or_else(|| {
+                    let u = fields.get("url").and_then(|v| v.as_str()).unwrap_or("https://httpbin.org/get").trim();
+                    if u.contains('$') {
+                        format!("\"{}\"", u.replace('"', "\\\""))
+                    } else {
+                        quote_arg(u)
+                    }
+                });
+            let extra = extra_flags_str(fields);
+            let mut parts = vec!["curl".to_string()];
+            if !extra.is_empty() {
+                parts.push(extra);
+            }
+            if silent {
+                parts.push("-sS".to_string());
+            }
+            if matches!(method, "POST" | "PUT" | "DELETE") {
+                parts.push(format!("-X {method}"));
+            }
+            parts.push(url);
+            return parts.join(" ");
+        }
+        if node_type == "write-file" && !reg.is_factory_override {
+            let append = fields.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+            let file = wired_args
+                .get("file")
+                .cloned()
+                .unwrap_or_else(|| {
+                    let f = fields.get("file").and_then(|v| v.as_str()).unwrap_or("out.txt").trim();
+                    if f.contains('$') {
+                        format!("\"{}\"", f.replace('"', "\\\""))
+                    } else {
+                        quote_arg(f)
+                    }
+                });
+            let op = if append { ">>" } else { ">" };
+            return format!(": {op} {file}");
         }
 
         // External confined script = "./foo.sh"
@@ -951,6 +1075,10 @@ fn collapse_spaces(s: &str) -> String {
         }
     }
     out.trim_end().to_string()
+}
+
+pub fn toml_to_json_pub(v: &toml::Value) -> Value {
+    toml_to_json(v)
 }
 
 fn toml_to_json(v: &toml::Value) -> Value {

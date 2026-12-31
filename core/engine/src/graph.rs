@@ -550,42 +550,55 @@ impl<'a> BashEmitter<'a> {
                 .map(|n| n.node_type == "probe" || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
-                let mut cmd = self.render_single_node(cur);
-                // Implicit auto-adapter: value (`set-var`) -> stream/list pipe emits `printf '%s\n' "$VAR"`!
-                let pipes_into_stream = self
+                let is_write_file = self
                     .graph
-                    .wires
-                    .iter()
-                    .any(|w| w.from_node == cur && matches!(w.role, WireRole::Pipe | WireRole::List));
-                if pipes_into_stream
-                    && self.graph.node(cur).map(|n| n.node_type == "set-var").unwrap_or(false)
-                {
-                    let vname = self
-                        .var_names
-                        .get(&cur)
-                        .cloned()
-                        .unwrap_or_else(|| {
-                            self.graph
-                                .node(cur)
-                                .and_then(|n| n.fields.get("name"))
-                                .and_then(|v| v.as_str())
-                                .unwrap_or("VAR")
-                                .to_string()
-                        });
-                    if self.var_names.contains_key(&cur) {
-                        // Already hoisted above in `prefix_stmts` -> emit clean `printf` without duplicating assignment!
-                        cmd = format!("printf '%s\\n' \"${vname}\"");
-                    } else {
-                        cmd = format!("{{ {cmd}; printf '%s\\n' \"${vname}\"; }}");
-                    }
-                }
-                if first {
-                    if let Some(in_var) = stdin_redir {
-                        cmd = attach_stdin_redir(&cmd, in_var);
-                    }
+                    .node(cur)
+                    .map(|n| n.node_type == "write-file")
+                    .unwrap_or(false);
+                if is_write_file && stdin_redir.is_some() {
+                    // Fan-out branch into `write-file`: `cat < "$_m1" > out.txt`
+                    let (op, file_expr) = self.write_file_redir(cur);
+                    let in_var = stdin_redir.unwrap();
+                    pipe_parts.push(format!("cat < \"${in_var}\" {op} {file_expr}"));
                     first = false;
+                } else {
+                    let mut cmd = self.render_single_node(cur);
+                    // Implicit auto-adapter: value (`set-var`) -> stream/list pipe emits `printf '%s\n' "$VAR"`!
+                    let pipes_into_stream = self
+                        .graph
+                        .wires
+                        .iter()
+                        .any(|w| w.from_node == cur && matches!(w.role, WireRole::Pipe | WireRole::List));
+                    if pipes_into_stream
+                        && self.graph.node(cur).map(|n| n.node_type == "set-var").unwrap_or(false)
+                    {
+                        let vname = self
+                            .var_names
+                            .get(&cur)
+                            .cloned()
+                            .unwrap_or_else(|| {
+                                self.graph
+                                    .node(cur)
+                                    .and_then(|n| n.fields.get("name"))
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("VAR")
+                                    .to_string()
+                            });
+                        if self.var_names.contains_key(&cur) {
+                            // Already hoisted above in `prefix_stmts` -> emit clean `printf` without duplicating assignment!
+                            cmd = format!("printf '%s\\n' \"${vname}\"");
+                        } else {
+                            cmd = format!("{{ {cmd}; printf '%s\\n' \"${vname}\"; }}");
+                        }
+                    }
+                    if first {
+                        if let Some(in_var) = stdin_redir {
+                            cmd = attach_stdin_redir(&cmd, in_var);
+                        }
+                        first = false;
+                    }
+                    pipe_parts.push(cmd);
                 }
-                pipe_parts.push(cmd);
             }
 
             let mut pipe_outs: Vec<GraphWire> = Vec::new();
@@ -604,7 +617,20 @@ impl<'a> BashEmitter<'a> {
             });
 
             if pipe_outs.len() == 1 {
-                cur = pipe_outs[0].to_node;
+                let next_id = pipe_outs[0].to_node;
+                if let Some(nn) = self.graph.node(next_id) {
+                    if nn.node_type == "write-file" && !nn.bypassed && !pipe_parts.is_empty() {
+                        // True Unix redirection: `cmd1 | cmd2 > out.txt` (or `>> out.txt`)!
+                        self.consumed.insert(next_id);
+                        let (op, file_expr) = self.write_file_redir(next_id);
+                        if let Some(last) = pipe_parts.last_mut() {
+                            *last = format!("{last} {op} {file_expr}");
+                        }
+                        cur = next_id;
+                        break;
+                    }
+                }
+                cur = next_id;
                 continue;
             }
 
@@ -687,6 +713,35 @@ impl<'a> BashEmitter<'a> {
         }
 
         stmt
+    }
+
+    fn write_file_redir(&mut self, nid: u32) -> (&'static str, String) {
+        let Some(n) = self.graph.node(nid) else {
+            return (">", "out.txt".to_string());
+        };
+        let append = n.fields.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
+        let op = if append { ">>" } else { ">" };
+        if let Some(cw) = self
+            .graph
+            .wires
+            .iter()
+            .find(|w| w.to_node == nid && w.role == WireRole::Capture && w.to_port == "arg:file")
+            .cloned()
+        {
+            if let Some(vname) = self.var_names.get(&cw.from_node).cloned() {
+                return (op, format!("\"${vname}\""));
+            }
+            let root = self.chain_root(cw.from_node);
+            let inner = self.emit_chain_until(root, Some(cw.from_node), None);
+            return (op, format!("\"$({inner})\""));
+        }
+        let raw = n.fields.get("file").and_then(|v| v.as_str()).unwrap_or("out.txt").trim();
+        let file_expr = if raw.contains('$') {
+            format!("\"{}\"", raw.replace('"', "\\\""))
+        } else {
+            crate::quoting::quote_arg(if raw.is_empty() { "out.txt" } else { raw })
+        };
+        (op, file_expr)
     }
 }
 

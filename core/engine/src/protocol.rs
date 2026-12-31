@@ -186,6 +186,10 @@ pub enum MatrixCommand {
         field: String,
         value: Value,
     },
+    SetFields {
+        node_id: u32,
+        fields: HashMap<String, Value>,
+    },
     ToggleBypass {
         node_id: u32,
     },
@@ -286,6 +290,12 @@ pub struct ControlView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RecipeView {
+    pub label: String,
+    pub fields: HashMap<String, Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeView {
     pub id: u32,
     pub node_type: String,
@@ -329,6 +339,10 @@ pub struct NodeView {
     pub supports_extra_flags: bool,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extra_flags: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub recipes: Vec<RecipeView>,
+    #[serde(default)]
+    pub mock_pick: usize,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]

@@ -438,24 +438,27 @@ export class PaletteView extends View {
       ? node.ports_out_info
       : (node.ports_out || []).map(k => ({ kind: k, label: k }));
 
-    const inCol = v_flex().gap(3).justify_center().min_w(0);
+    const densePorts = ins.length >= 3 || outs.length >= 3;
+    const pGap = densePorts ? 1 : 3;
+    const pFs = densePorts ? 10.5 : 11.5;
+    const inCol = v_flex().gap(pGap).justify_center().min_w(0);
     for (let i = 0; i < Math.min(3, ins.length); i++) {
       inCol.child(
         h_flex()
           .items_center()
           .gap(5)
           .child(miniJack(sigColor(ins[i].kind)))
-          .child(div().text_size(11.5).text_color(MUTED).whitespace_nowrap().child(truncate(ins[i].label, 8)))
+          .child(div().text_size(pFs).text_color(MUTED).whitespace_nowrap().child(truncate(ins[i].label, 8)))
       );
     }
 
-    const outCol = v_flex().gap(3).justify_center().items_end().min_w(0);
+    const outCol = v_flex().gap(pGap).justify_center().items_end().min_w(0);
     for (let i = 0; i < Math.min(3, outs.length); i++) {
       outCol.child(
         h_flex()
           .items_center()
           .gap(5)
-          .child(div().text_size(11.5).text_color(MUTED).whitespace_nowrap().child(truncate(outs[i].label, 8)))
+          .child(div().text_size(pFs).text_color(MUTED).whitespace_nowrap().child(truncate(outs[i].label, 8)))
           .child(miniJack(sigColor(outs[i].kind)))
       );
     }
@@ -540,8 +543,9 @@ export class PaletteView extends View {
       .child(
         div()
           .w_full()
+          .flex_none()
           .px(10)
-          .pt(3)
+          .pt(2.5)
           .text_size(11.5)
           .text_color(MUTED)
           .whitespace_nowrap()
@@ -551,10 +555,11 @@ export class PaletteView extends View {
       .child(
         h_flex()
           .flex_1()
+          .min_h(0)
           .w_full()
           .mx(7)
-          .mb(6)
-          .mt(3)
+          .mb(5)
+          .mt(2.5)
           .px(7)
           .rounded(6)
           .bg(INPUT_BG)
@@ -563,6 +568,7 @@ export class PaletteView extends View {
           .items_center()
           .justify_between()
           .gap(6)
+          .overflow_hidden()
           .child(inCol)
           .child(outCol)
       );

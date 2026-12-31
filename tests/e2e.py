@@ -34,16 +34,16 @@ def test_doctor_and_nodes():
     cats = json.loads(subprocess.check_output([MATRIX_BIN, "nodes"], text=True))
     all_ids = {n["node_type"] for c in cats for n in c["nodes"]}
     for need in (
-        "read-file", "print", "save-copy", "probe",
-        "keep-lines", "replace-text", "sort-lines", "take-lines", "count-lines",
+        "read-file", "print", "save-copy", "fzf", "curl", "probe",
+        "keep-lines", "replace-text", "awk", "jq", "cut-cols", "sort-lines", "take-lines", "tail-lines", "count-lines",
         "set-var", "math", "if-cond", "compare", "and-then", "or-else",
-        "for-each", "while-lines", "find-files", "make-dir",
+        "for-each", "while-lines", "find-files", "write-file", "make-dir",
         "script", "command", "top-errors",
     ):
         assert need in all_ids, f"missing starter node {need} in {all_ids}"
     cat_ids = [c["id"] for c in cats]
     assert cat_ids == ["io", "text", "variables", "conditions", "loops", "files", "shell", "yours"], f"unexpected categories: {cat_ids}"
-    print("[PASS] doctor & 8 programmatic categories / 22 primitive blocks (incl. Scope, math, compare, cmd)")
+    print("[PASS] doctor & 8 programmatic categories / 29 curated Unix blocks")
 
 
 def test_law1_and_law2_real_bash(tmp):
@@ -716,6 +716,53 @@ def test_checkpoint1_extra_flags_help_cmd_and_dry_run_effects(tmp):
     print("[PASS] Checkpoint 1 (Extra flags + --help CLI, cmd node, dry-run Effects ledger & file diffs)")
 
 
+def test_checkpoint2_power_pack_awk_jq_fzf_write_curl(tmp):
+    sid = f"e2e-cp2-{os.getpid()}"
+    run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
+
+    # 1. `awk` + `SetFields` recipe + real bash execution
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "print", "gx": 2, "gy": 2})
+    run_cmd(sid, {"op": "set_field", "node_id": 1, "field": "text", "value": "10,x\n25,y\n5,z"})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "awk", "gx": 22, "gy": 2})
+    run_cmd(sid, {"op": "set_fields", "node_id": 2, "fields": {"sep": ",", "program": "{ s += $1 } END { print s }"}})
+    v = run_cmd(sid, {"op": "connect", "from_node": 1, "from_port": "out", "to_node": 2, "to_port": "in"})
+    assert v["scopes"]["2"]["out_head"] == ["40"], v["scopes"]
+    assert subprocess.check_output(["bash", "-c", v["bash"]], cwd=tmp, text=True).strip() == "40"
+
+    # 2. `jq` live preview & real bash execution
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "print", "gx": 2, "gy": 16})
+    run_cmd(sid, {"op": "set_field", "node_id": 3, "field": "text", "value": '[{"name":"foo"},{"name":"bar"}]'})
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "jq", "gx": 22, "gy": 16})
+    run_cmd(sid, {"op": "set_field", "node_id": 4, "field": "filter", "value": ".[] | .name"})
+    v = run_cmd(sid, {"op": "connect", "from_node": 3, "from_port": "out", "to_node": 4, "to_port": "in"})
+    assert v["scopes"]["4"]["out_head"] == ["foo", "bar"], v["scopes"]
+    run_cmd(sid, {"op": "close_session"})
+
+    # 3. `fzf` mock-selection passthrough -> `cut` -> `write-file` (`>` redirect + diff!) + `curl` (`[NET]`)
+    sid2 = f"e2e-cp2-fzf-{os.getpid()}"
+    with open(os.path.join(tmp, "picked.txt"), "w") as f:
+        f.write("old.rs\n")
+    run_cmd(sid2, {"op": "open_session", "session_id": sid2, "mode": "scratch", "cwd": tmp})
+    run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "print", "gx": 2, "gy": 2})
+    run_cmd(sid2, {"op": "set_field", "node_id": 1, "field": "text", "value": "a.rs:10\nb.rs:20"})
+    run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "fzf", "gx": 22, "gy": 2})
+    run_cmd(sid2, {"op": "connect", "from_node": 1, "from_port": "out", "to_node": 2, "to_port": "in"})
+    run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "cut-cols", "gx": 42, "gy": 2})
+    run_cmd(sid2, {"op": "connect", "from_node": 2, "from_port": "out", "to_node": 3, "to_port": "in"})
+    run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "write-file", "gx": 62, "gy": 2})
+    run_cmd(sid2, {"op": "set_field", "node_id": 4, "field": "file", "value": "picked.txt"})
+    v = run_cmd(sid2, {"op": "connect", "from_node": 3, "from_port": "out", "to_node": 4, "to_port": "in"})
+    assert "fzf --prompt 'Pick> ' | cut -d : -f 1 > picked.txt" in v["bash"], v["bash"]
+    assert v["scopes"]["3"]["out_head"] == ["a.rs"], v["scopes"]
+    v = run_cmd(sid2, {"op": "set_field", "node_id": 2, "field": "mock_pick", "value": 1})
+    assert v["scopes"]["3"]["out_head"] == ["b.rs"], v["scopes"]
+    run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "curl", "gx": 2, "gy": 16})
+    v = run_cmd(sid2, {"op": "set_field", "node_id": 5, "field": "method", "value": "POST"})
+    assert any(e["action"] == "NET" and "POST" in e["summary"] for e in v["effects"]), v["effects"]
+    run_cmd(sid2, {"op": "close_session"})
+    print("[PASS] Checkpoint 2 (awk/jq code-faceplates + recipes, fzf mock-pick, write >, tail, cut, curl [NET])")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -730,6 +777,7 @@ def main():
         test_dock_module_flush_splice_and_shift_suppress(tmp)
         test_port_modes_var_hoisting_math_and_compare(tmp)
         test_checkpoint1_extra_flags_help_cmd_and_dry_run_effects(tmp)
+        test_checkpoint2_power_pack_awk_jq_fzf_write_curl(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

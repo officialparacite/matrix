@@ -4,7 +4,7 @@
 //! wire-only vs marquee deletion, middle-node auto-bridge, progressive Script
 //! split/collapse, Save-as-node, Undo/Redo) executes deterministically here in Rust.
 use crate::graph::{GraphNode, GraphState, GraphWire};
-use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, write_user_node_toml, NodeRegistry};
+use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, toml_to_json_pub, write_user_node_toml, NodeRegistry};
 use crate::preview::{evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, sanitize_slug, split_extra_flags};
@@ -768,6 +768,24 @@ pub fn apply_in_memory(
             }
         }
 
+        MatrixCommand::SetFields { node_id, fields } => {
+            if sess.graph.node(node_id).is_none() {
+                return Err(format!("node {node_id} not found"));
+            }
+            if fields.is_empty() {
+                return Ok(());
+            }
+            sess.push_undo();
+            if let Some(n) = sess.graph.node_mut(node_id) {
+                for (k, v) in fields {
+                    n.fields.insert(k, v);
+                }
+                if !sess.graph.dirty_nodes.contains(&node_id) {
+                    sess.graph.dirty_nodes.push(node_id);
+                }
+            }
+        }
+
         MatrixCommand::ToggleBypass { node_id } => {
             if sess.graph.node(node_id).is_none() {
                 return Err(format!("node {node_id} not found"));
@@ -1306,7 +1324,7 @@ fn node_grid_size(node_type: &str, reg: &NodeRegistry) -> (i32, i32) {
         return (22, 13);
     }
     let is_frame = reg.get(node_type).map(|r| r.spec.ui.frame).unwrap_or(false);
-    if is_frame || node_type == "script" {
+    if is_frame || matches!(node_type, "script" | "awk" | "jq") {
         (18, 10)
     } else {
         (16, 9)
@@ -2068,6 +2086,27 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string();
+            let recipes: Vec<RecipeView> = spec
+                .map(|sp| {
+                    sp.ui
+                        .recipes
+                        .iter()
+                        .map(|rc| RecipeView {
+                            label: rc.label.clone(),
+                            fields: rc
+                                .fields
+                                .iter()
+                                .map(|(k, v)| (k.clone(), toml_to_json_pub(v)))
+                                .collect(),
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let mock_pick = n
+                .fields
+                .get("mock_pick")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0) as usize;
             NodeView {
                 id: n.id,
                 node_type: n.node_type.clone(),
@@ -2098,6 +2137,8 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 has_spool,
                 supports_extra_flags,
                 extra_flags,
+                recipes,
+                mock_pick,
                 is_user_node: item.map(|r| r.is_user).unwrap_or(false),
                 can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
@@ -2213,7 +2254,30 @@ fn extract_pre_cords(bash: &str, defined: &HashSet<String>) -> Vec<String> {
     let bytes = bash.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
+    let mut in_sgl = false;
+    let mut in_dbl = false;
     while i < bytes.len() && out.len() < 3 {
+        if in_sgl {
+            if bytes[i] == b'\'' {
+                in_sgl = false;
+            }
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'"' {
+            in_dbl = !in_dbl;
+            i += 1;
+            continue;
+        }
+        if !in_dbl && bytes[i] == b'\'' {
+            in_sgl = true;
+            i += 1;
+            continue;
+        }
         if bytes[i] == b'$' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             if next == b'(' {
