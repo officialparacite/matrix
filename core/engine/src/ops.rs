@@ -5,7 +5,7 @@
 //! split/collapse, Save-as-node, Undo/Redo) executes deterministically here in Rust.
 use crate::graph::{GraphNode, GraphState, GraphWire};
 use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, write_user_node_toml, NodeRegistry};
-use crate::preview::evaluate_live_preview;
+use crate::preview::{evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, sanitize_slug};
 use crate::session::{delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData};
@@ -70,6 +70,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             gy: 1,
                             fields,
                             span: Some((0, raw_bash.len())),
+                            bypassed: false,
                         });
                         g
                     }
@@ -97,6 +98,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 undo: Vec::new(),
                 redo: Vec::new(),
                 scratch: None,
+                last_run: None,
             };
             let bash = sess.graph.emit_bash(&reg);
             if !bash.trim().is_empty() {
@@ -153,6 +155,7 @@ pub fn apply_in_memory(
                 gy: gy.clamp(-10000, 10000),
                 fields: reg.default_fields(&node_type),
                 span: None,
+                bypassed: false,
             });
             resolve_collisions(&mut sess.graph, &[nid], reg);
             sess.graph.dirty_topology = true;
@@ -203,6 +206,7 @@ pub fn apply_in_memory(
                 gy,
                 fields: reg.default_fields(&node_type),
                 span: None,
+                bypassed: false,
             });
 
             let new_in = default_in_port(&node_type, reg);
@@ -319,6 +323,7 @@ pub fn apply_in_memory(
                 gy,
                 fields: reg.default_fields(&node_type),
                 span: None,
+                bypassed: false,
             });
             // Split wire `from -> to` into `from -> new -> to`
             sess.graph.wires.retain(|w| w.id != wire_id);
@@ -395,6 +400,7 @@ pub fn apply_in_memory(
                     gy: (n.gy + 12).clamp(-10000, 10000),
                     fields: n.fields.clone(),
                     span: None,
+                    bypassed: n.bypassed,
                 });
             }
             let internal_wires: Vec<GraphWire> = sess
@@ -598,6 +604,45 @@ pub fn apply_in_memory(
             }
         }
 
+        MatrixCommand::ToggleBypass { node_id } => {
+            if sess.graph.node(node_id).is_none() {
+                return Err(format!("node {node_id} not found"));
+            }
+            sess.push_undo();
+            if let Some(n) = sess.graph.node_mut(node_id) {
+                n.bypassed = !n.bypassed;
+            }
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::RunInMatrix { force } => {
+            let mut risky: Vec<String> = Vec::new();
+            for n in &sess.graph.nodes {
+                if n.bypassed {
+                    continue;
+                }
+                if let Some(r) = reg.get(&n.node_type) {
+                    let is_pure_script = n.node_type == "script"
+                        && n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
+                    if !is_pure_script && matches!(r.spec.effect, NodeEffect::Changes | NodeEffect::Interactive) {
+                        risky.push(r.spec.name.clone());
+                    }
+                }
+            }
+            if !risky.is_empty() && !force {
+                problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: format!("Writes disk ({}) — click 'Confirm Run' (or press ^R again) to run in Matrix.", risky.join(", ")),
+                    node_id: None,
+                    help: Some("Safety check for mutating nodes".into()),
+                });
+                return Ok(());
+            }
+            let bash = sess.graph.emit_bash(reg);
+            let res = run_full_graph_in_matrix(&bash, &sess.cwd, sess.last_run.as_ref(), sess.rev + 1);
+            sess.last_run = Some(res);
+        }
+
         MatrixCommand::SplitScript { node_id } => {
             let Some(n) = sess.graph.node(node_id).cloned() else {
                 return Err(format!("node {node_id} not found"));
@@ -637,6 +682,7 @@ pub fn apply_in_memory(
                     gy: sn.gy,
                     fields: sn.fields,
                     span: None,
+                    bypassed: false,
                 });
             }
             for sw in sub.wires {
@@ -738,6 +784,7 @@ pub fn apply_in_memory(
                 gy: min_y.clamp(-10000, 10000),
                 fields,
                 span: None,
+                bypassed: false,
             });
             for iw in ext_in {
                 let wid = sess.graph.alloc_wire_id();
@@ -817,6 +864,7 @@ pub fn apply_in_memory(
                     gy: pn.gy - 2 + base_y,
                     fields: pn.fields,
                     span: None,
+                    bypassed: false,
                 });
             }
             for pw in parsed.wires {
@@ -1189,7 +1237,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
             let family = spec.map(|s| s.family.clone()).unwrap_or_else(|| "shell".into());
             let is_frame = spec.map(|s| s.ui.frame).unwrap_or(false);
 
-            if matches!(effect, NodeEffect::Changes) {
+            if !n.bypassed && matches!(effect, NodeEffect::Changes) {
                 mutating_nodes.push(name.clone());
                 if let Some(f) = n.fields.get("file").and_then(|v| v.as_str()) {
                     if !f.is_empty() {
@@ -1341,6 +1389,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 pin_label,
                 is_frame,
                 can_split,
+                bypassed: n.bypassed,
                 is_user_node: item.map(|r| r.is_user).unwrap_or(false),
                 can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
@@ -1400,6 +1449,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
         problems,
         guard_rail,
         scratch: sess.scratch.clone(),
+        last_run: sess.last_run.clone(),
         can_undo: !sess.undo.is_empty(),
         can_redo: !sess.redo.is_empty(),
     }

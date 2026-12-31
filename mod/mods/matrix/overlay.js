@@ -77,18 +77,21 @@ export class OverlayView extends View {
       }
     }
 
-    // 2. Right-drag red laser knife cutter (cuts all crossed wires in one stroke!)
+    // 2. Right-drag curved polyline laser knife cutter (cuts all crossed wires in one stroke!)
     if (drag?.kind === "knife" && drag.moved) {
-      const glow = PathBuilder.stroke(6)
-        .move_to(drag.startX, drag.startY)
-        .line_to(drag.sx, drag.sy)
-        .build();
+      const trail = drag.trail && drag.trail.length >= 2
+        ? drag.trail
+        : [{ x: drag.startX, y: drag.startY }, { x: drag.sx, y: drag.sy }];
+      const glowPb = PathBuilder.stroke(6).move_to(trail[0].x, trail[0].y);
+      const bladePb = PathBuilder.stroke(2.2).move_to(trail[0].x, trail[0].y);
+      for (let i = 1; i < trail.length; i++) {
+        glowPb.line_to(trail[i].x, trail[i].y);
+        bladePb.line_to(trail[i].x, trail[i].y);
+      }
+      const glow = glowPb.build();
       if (glow) layers.push(window.paint_path(glow, alpha(RED, 0.28)).absolute().left(0).top(0).w(w).h(hPx));
 
-      const blade = PathBuilder.stroke(2.2)
-        .move_to(drag.startX, drag.startY)
-        .line_to(drag.sx, drag.sy)
-        .build();
+      const blade = bladePb.build();
       if (blade) layers.push(window.paint_path(blade, RED).absolute().left(0).top(0).w(w).h(hPx));
 
       const nHit = (drag.hitWireIds || []).length;
@@ -265,6 +268,39 @@ export class OverlayView extends View {
           .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
           .build();
         if (preview) layers.push(window.paint_path(preview, alpha(col, 0.85)).absolute().left(0).top(0).w(w).h(hPx));
+      }
+    }
+
+    // 5b. Live Auto-Push Neighbor Shift Preview ghosts BEFORE MouseUp!
+    if ((drag?.kind === "palette" || drag?.kind === "node") && drag.moved && Array.isArray(drag.pushPreviews) && drag.pushPreviews.length > 0) {
+      const z = h.camera.zoom;
+      for (let i = 0; i < Math.min(8, drag.pushPreviews.length); i++) {
+        const sh = drag.pushPreviews[i];
+        const pos = worldToScreen(sh.nextGx * GRID_UNIT, sh.nextGy * GRID_UNIT, h.camera);
+        const sw = Math.round(sh.gw * GRID_UNIT * z);
+        const shPx = Math.round(sh.gh * GRID_UNIT * z);
+        layers.push(
+          div()
+            .absolute()
+            .left(Math.round(pos.x))
+            .top(Math.round(pos.y))
+            .w(Math.max(16, sw))
+            .h(Math.max(10, shPx))
+            .rounded(Math.max(2, 9 * z))
+            .bg(alpha(AMBER, 0.1))
+            .border(1.5)
+            .border_color(alpha(AMBER, 0.65))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+              div()
+                .text_size(Math.max(2.5, 10 * z))
+                .font_weight(600)
+                .text_color(AMBER)
+                .child(`→ ${sh.node.name}`)
+            )
+        );
       }
     }
 

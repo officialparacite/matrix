@@ -3,16 +3,23 @@
 //   - Self-documenting port descriptions + Live Scopes
 //   - Modal confirmation trigger for deleting custom `.toml` nodes
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, ScrollHandle, Scrollbar } from "gpui-base";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, PINK,
-  EFFECT_META, sigColor, familyColor, alpha, formatBytes,
+  EFFECT_META, sigColor, familyColor, alpha, clamp, formatBytes,
 } from "./theme.js";
 
 export class InspectorView extends View {
   init(p) {
     this.host = p.host;
+    this.scroller = ScrollHandle.new();
+    this.seenScrollSeq = -1;
+  }
+
+  close() {
+    try { this.scroller?.release(); } catch (_) {}
+    this.scroller = null;
   }
 
   render() {
@@ -35,29 +42,57 @@ export class InspectorView extends View {
       .child(this.tabPill("inspector", "Inspector", tab === "inspector"))
       .child(this.tabPill("config", "Node Config (.toml)", tab === "config"));
 
+    let items;
+    if (tab === "config") {
+      items = this.renderConfigTab(selNodes[0] || null);
+    } else if (selWires.length > 0 && selNodes.length === 0) {
+      items = this.renderWireInspector(selWires);
+    } else if (selNodes.length > 1) {
+      items = this.renderMultiSelection(selNodes, selWires);
+    } else if (selNodes.length === 1) {
+      items = this.renderNodeInspector(selNodes[0]);
+    } else {
+      items = this.renderGraphOverview();
+    }
+
+    if (this.seenScrollSeq !== h.inspScrollSeq) {
+      this.seenScrollSeq = h.inspScrollSeq;
+      if (h.inspScrollTarget != null && items.length > 0) {
+        const idx = h.inspScrollTarget === "bottom"
+          ? items.length - 1
+          : clamp(Number(h.inspScrollTarget) || 0, 0, items.length - 1);
+        try { this.scroller?.scroll_to_item(idx); } catch (_) {}
+      }
+    }
+
     const body = v_flex()
-      .id("mx-insp-body")
+      .relative()
       .flex_1()
       .w_full()
-      .p(12)
-      .gap(11)
-      .overflow_hidden();
-
-    if (tab === "config") {
-      body.child(this.renderConfigTab(selNodes[0] || null));
-    } else if (selWires.length > 0 && selNodes.length === 0) {
-      body.child(this.renderWireInspector(selWires));
-    } else if (selNodes.length > 1) {
-      body.child(this.renderMultiSelection(selNodes, selWires));
-    } else if (selNodes.length === 1) {
-      body.child(this.renderNodeInspector(selNodes[0]));
-    } else {
-      body.child(this.renderGraphOverview());
-    }
+      .min_h(0)
+      .child(
+        v_flex()
+          .id("mx-insp-body")
+          .size_full()
+          .min_h(0)
+          .p(12)
+          .pr(16)
+          .gap(10)
+          .overflow_y_scroll()
+          .track_scroll(this.scroller)
+          .children(items)
+      )
+      .child(
+        Scrollbar.vertical("mx-insp-body")
+          .mode("always")
+          .absolute()
+          .inset_0()
+      );
 
     return v_flex()
       .id("mx-inspector")
       .size_full()
+      .min_h(0)
       .bg(PANEL_BG)
       .child(tabBar)
       .child(body);
@@ -90,6 +125,8 @@ export class InspectorView extends View {
     const col = sigColor(wire.kind);
 
     const card = v_flex()
+      .w_full()
+      .flex_none()
       .p(12)
       .rounded(8)
       .bg(CARD_BG)
@@ -132,105 +169,103 @@ export class InspectorView extends View {
       );
     }
 
-    return v_flex()
-      .w_full()
-      .gap(12)
-      .child(card)
-      .child(
-        div()
-          .id("mx-wire-del-btn")
-          .px(12)
-          .py(8)
-          .rounded(6)
-          .bg(alpha(RED, 0.2))
-          .border(1)
-          .border_color(RED)
-          .text_size(12)
-          .font_weight(600)
-          .text_color(WHITE)
-          .cursor_pointer()
-          .on_mouse_down("left", (_e, cx) => {
-            h.deleteSelection(cx);
-          })
-          .child(wires.length === 1 ? "Disconnect wire [Del]" : `Disconnect ${wires.length} wires [Del]`)
-      )
-      .child(
-        div()
-          .text_size(11)
-          .text_color(DIM)
-          .child("Nodes stay untouched. Hold Ctrl + drag an input jack to unplug & re-route any single wire.")
-      );
+    return [
+      card,
+      div()
+        .id("mx-wire-del-btn")
+        .w_full()
+        .flex_none()
+        .px(12)
+        .py(8)
+        .rounded(6)
+        .bg(alpha(RED, 0.2))
+        .border(1)
+        .border_color(RED)
+        .text_size(12)
+        .font_weight(600)
+        .text_color(WHITE)
+        .cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => {
+          h.deleteSelection(cx);
+        })
+        .child(wires.length === 1 ? "Disconnect wire [Del]" : `Disconnect ${wires.length} wires [Del]`),
+      div()
+        .w_full()
+        .flex_none()
+        .text_size(11)
+        .text_color(DIM)
+        .child("Nodes stay untouched. Hold Ctrl + drag an input jack to unplug & re-route any single wire."),
+    ];
   }
 
   renderMultiSelection(selNodes, selWires) {
     const h = this.host;
-    return v_flex()
-      .w_full()
-      .gap(12)
-      .child(
-        v_flex()
-          .p(12)
-          .rounded(8)
-          .bg(CARD_BG)
-          .border(1)
-          .border_color(BORDER)
-          .gap(6)
-          .child(
-            div()
-              .text_size(13)
-              .font_weight(700)
-              .text_color(WHITE)
-              .child(`${selNodes.length} nodes · ${selWires.length} wires selected`)
-          )
-          .child(
-            div()
-              .text_size(11.5)
-              .text_color(MUTED)
-              .child(selNodes.map(n => n.name).join(" → "))
-          )
-      )
-      .child(
-        h_flex()
-          .gap(8)
-          .child(
-            div()
-              .id("mx-collapse-btn")
-              .flex_1()
-              .px(10)
-              .py(7)
-              .rounded(5)
-              .bg(alpha(AMBER, 0.2))
-              .border(1)
-              .border_color(AMBER)
-              .text_size(11.5)
-              .font_weight(600)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                h.dispatchCmd({ op: "collapse_to_script", node_ids: selNodes.map(n => n.id) }, cx);
-              })
-              .child("Collapse → Script")
-          )
-          .child(
-            div()
-              .id("mx-multi-del-btn")
-              .px(10)
-              .py(7)
-              .rounded(5)
-              .bg(alpha(RED, 0.2))
-              .border(1)
-              .border_color(RED)
-              .text_size(11.5)
-              .font_weight(600)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                h.deleteSelection(cx);
-              })
-              .child("Delete [Del]")
-          )
-      )
-      .child(this.renderSaveAsNodeBox(selNodes.map(n => n.id), null));
+    return [
+      v_flex()
+        .w_full()
+        .flex_none()
+        .p(12)
+        .rounded(8)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(BORDER)
+        .gap(6)
+        .child(
+          div()
+            .text_size(13)
+            .font_weight(700)
+            .text_color(WHITE)
+            .child(`${selNodes.length} nodes · ${selWires.length} wires selected`)
+        )
+        .child(
+          div()
+            .text_size(11.5)
+            .text_color(MUTED)
+            .child(selNodes.map(n => n.name).join(" → "))
+        ),
+      h_flex()
+        .w_full()
+        .flex_none()
+        .gap(8)
+        .child(
+          div()
+            .id("mx-collapse-btn")
+            .flex_1()
+            .px(10)
+            .py(7)
+            .rounded(5)
+            .bg(alpha(AMBER, 0.2))
+            .border(1)
+            .border_color(AMBER)
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(WHITE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.dispatchCmd({ op: "collapse_to_script", node_ids: selNodes.map(n => n.id) }, cx);
+            })
+            .child("Collapse → Script")
+        )
+        .child(
+          div()
+            .id("mx-multi-del-btn")
+            .px(10)
+            .py(7)
+            .rounded(5)
+            .bg(alpha(RED, 0.2))
+            .border(1)
+            .border_color(RED)
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(WHITE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.deleteSelection(cx);
+            })
+            .child("Delete [Del]")
+        ),
+      this.renderSaveAsNodeBox(selNodes.map(n => n.id), null),
+    ];
   }
 
   renderNodeInspector(node) {
@@ -240,11 +275,13 @@ export class InspectorView extends View {
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
     const ctrls = node.controls || [];
 
-    const col = v_flex().w_full().gap(10);
+    const items = [];
 
     // Header card with plain-English tag explanation
-    col.child(
+    items.push(
       v_flex()
+        .w_full()
+        .flex_none()
         .p(11)
         .rounded(8)
         .bg(CARD_BG)
@@ -300,14 +337,35 @@ export class InspectorView extends View {
     );
 
     if (ctrls.length > 0) {
-      const box = v_flex().w_full().gap(8);
+      const box = v_flex().w_full().flex_none().gap(8);
       for (let i = 0; i < ctrls.length; i++) {
         box.child(this.renderControlEditor(node, ctrls[i], famCol));
       }
-      col.child(box);
+      items.push(box);
     }
 
-    const actions = h_flex().gap(8).w_full();
+    const actions = h_flex().gap(7).w_full().flex_none();
+    if (node.node_type !== "probe") {
+      const byp = Boolean(node.bypassed);
+      actions.child(
+        div()
+          .id("mx-insp-byp-btn")
+          .px(10)
+          .py(7)
+          .rounded(5)
+          .bg(byp ? alpha(AMBER, 0.28) : CARD_BG)
+          .border(1)
+          .border_color(byp ? AMBER : BORDER)
+          .text_size(11.5)
+          .font_weight(600)
+          .text_color(byp ? AMBER : FG)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.toggleNodeBypass(node.id, cx);
+          })
+          .child(byp ? "⏻ Bypassed" : "⏻ Bypass")
+      );
+    }
     if (node.can_split) {
       actions.child(
         div()
@@ -326,12 +384,13 @@ export class InspectorView extends View {
           .on_mouse_down("left", (_e, cx) => {
             h.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
           })
-          .child("Split one level ↘")
+          .child("Split ↘")
       );
     }
     actions.child(
       div()
         .id("mx-insp-del-btn")
+        .flex_1()
         .px(10)
         .py(7)
         .rounded(5)
@@ -345,18 +404,20 @@ export class InspectorView extends View {
         .on_mouse_down("left", (_e, cx) => {
           h.deleteSelection(cx);
         })
-        .child("Remove from canvas [Del]")
+        .child("Remove [Del]")
     );
-    col.child(actions);
+    items.push(actions);
 
     if (node.node_type === "script") {
-      col.child(this.renderSaveAsNodeBox([], node.id));
+      items.push(this.renderSaveAsNodeBox([], node.id));
     }
 
     // Port guide
     const allPorts = [...(node.ports_in || []), ...(node.ports_out || [])];
     if (allPorts.length > 0) {
       const pbox = v_flex()
+        .w_full()
+        .flex_none()
         .p(10)
         .rounded(8)
         .bg(CARD_BG)
@@ -390,7 +451,7 @@ export class InspectorView extends View {
             )
         );
       }
-      col.child(pbox);
+      items.push(pbox);
     }
 
     // Live Scopes (stdout + stderr + exit code + bytes + ms)
@@ -401,8 +462,10 @@ export class InspectorView extends View {
       if (scope.exit_code != null) metaBits.push(`exit ${scope.exit_code}`);
       if (scope.out_bytes > 0) metaBits.push(formatBytes(scope.out_bytes));
       if (scope.duration_ms != null) metaBits.push(`${scope.duration_ms}ms`);
-      col.child(
+      items.push(
         v_flex()
+          .w_full()
+          .flex_none()
           .p(10)
           .rounded(8)
           .bg(CARD_BG)
@@ -417,18 +480,18 @@ export class InspectorView extends View {
               .child(div().text_size(10.5).font_weight(600).text_color(statusCol).child(metaBits.join(" · ") || scope.status_text || ""))
           )
           .when((scope.stderr_head || []).length > 0, el =>
-            el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6))
+            el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6, "stdin"))
           )
           .when(scope.out_lines > 0, el =>
-            el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN, 10))
+            el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN, 10, "live"))
           )
           .when(scope.in_lines > 0 && node.node_type !== "probe", el =>
-            el.child(this.renderScopeBlock(`stdin (${scope.in_lines} lines)`, scope.in_head || [], CYAN, 4))
+            el.child(this.renderScopeBlock(`stdin (${scope.in_lines} lines)`, scope.in_head || [], CYAN, 4, "stdin"))
           )
       );
     }
 
-    return col;
+    return items;
   }
 
   renderControlEditor(node, c, famCol) {
@@ -581,6 +644,8 @@ export class InspectorView extends View {
       : nameVal;
 
     return v_flex()
+      .w_full()
+      .flex_none()
       .p(10)
       .rounded(8)
       .bg(CARD_BG)
@@ -636,19 +701,139 @@ export class InspectorView extends View {
       );
   }
 
-  renderScopeBlock(title, lines, col, maxRows = 6) {
-    const shown = lines.slice(0, maxRows);
+  renderScopeBlock(title, lines, col, visibleRows = 10, scrollKey = "live") {
+    const h = this.host;
+    const isDiff = col === "diff";
+    const titleCol = isDiff ? AMBER : col;
+    const total = lines.length;
+    const maxS = Math.max(0, total - visibleRows);
+    const curS = clamp((scrollKey === "stdin" ? h.stdinScroll : h.liveOutScroll) || 0, 0, maxS);
+    if (scrollKey === "stdin" && curS !== (h.stdinScroll || 0)) h.stdinScroll = curS;
+    if (scrollKey !== "stdin" && curS !== (h.liveOutScroll || 0)) h.liveOutScroll = curS;
+
+    const bumpScroll = (delta, cx) => {
+      const next = clamp(curS + delta, 0, maxS);
+      if (next !== curS) {
+        if (scrollKey === "stdin") h.stdinScroll = next;
+        else h.liveOutScroll = next;
+        cx.notify();
+        return true;
+      }
+      return false;
+    };
+
+    const end = Math.min(total, curS + visibleRows);
     const box = v_flex()
+      .id(`mx-scope-box-${scrollKey}`)
+      .relative()
       .w_full()
+      .flex_none()
       .p(8)
       .rounded(5)
       .bg(INPUT_BG)
       .border(1)
-      .border_color(BORDER_SUBTLE)
+      .border_color(isDiff ? alpha(AMBER, 0.45) : BORDER_SUBTLE)
       .gap(2)
-      .child(div().text_size(10.5).font_weight(700).text_color(col).child(title));
-    for (let i = 0; i < shown.length; i++) {
-      box.child(div().text_size(11).text_color(col === RED ? RED : FG).child(truncate(shown[i], 46)));
+      .on_scroll_wheel((ev, cx) => {
+        if (maxS <= 0) return;
+        const dy = Number(ev?.delta?.y ?? 0);
+        if (dy === 0) return;
+        if (bumpScroll(dy < 0 ? 2 : -2, cx)) {
+          cx.stop_propagation();
+        }
+      })
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(6)
+          .child(div().text_size(10.5).font_weight(700).text_color(titleCol).child(title))
+          .when(maxS > 0, el =>
+            el.child(
+              h_flex()
+                .items_center()
+                .gap(4)
+                .child(
+                  div()
+                    .id(`mx-sc-up-${scrollKey}`)
+                    .px(4)
+                    .rounded(3)
+                    .bg(RAISED)
+                    .text_size(9.5)
+                    .text_color(curS > 0 ? CYAN : DIM)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      cx.stop_propagation();
+                      bumpScroll(-5, cx);
+                    })
+                    .child("▲")
+                )
+                .child(
+                  div()
+                    .text_size(9.5)
+                    .text_color(MUTED)
+                    .child(`${curS + 1}–${end}/${total}`)
+                )
+                .child(
+                  div()
+                    .id(`mx-sc-dn-${scrollKey}`)
+                    .px(4)
+                    .rounded(3)
+                    .bg(RAISED)
+                    .text_size(9.5)
+                    .text_color(curS < maxS ? CYAN : DIM)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      cx.stop_propagation();
+                      bumpScroll(5, cx);
+                    })
+                    .child("▼")
+                )
+            )
+          )
+      );
+
+    for (let i = curS; i < end; i++) {
+      const ln = lines[i];
+      let lnCol = col === RED ? RED : FG;
+      if (isDiff) {
+        lnCol = ln.startsWith("+ ") ? GREEN : ln.startsWith("- ") ? RED : MUTED;
+      }
+      box.child(
+        div()
+          .w_full()
+          .pr(maxS > 0 ? 8 : 0)
+          .truncate()
+          .text_size(11)
+          .text_color(lnCol)
+          .child(truncate(ln, 52))
+      );
+    }
+
+    if (maxS > 0) {
+      const trackH = Math.max(36, visibleRows * 14);
+      const thumbH = Math.max(18, Math.round((visibleRows / total) * trackH));
+      const thumbY = Math.round((curS / maxS) * (trackH - thumbH));
+      box.child(
+        div()
+          .absolute()
+          .right(3)
+          .top(24)
+          .w(3)
+          .h(trackH)
+          .rounded_full()
+          .bg(alpha(WHITE, 0.08))
+          .child(
+            div()
+              .absolute()
+              .left(0)
+              .top(thumbY)
+              .w(3)
+              .h(thumbH)
+              .rounded_full()
+              .bg(alpha(CYAN, 0.6))
+          )
+      );
     }
     return box;
   }
@@ -661,10 +846,11 @@ export class InspectorView extends View {
     const probs = g?.problems || [];
     const nodes = g?.nodes || [];
     const scopes = g?.scopes || {};
+    const lastRun = g?.last_run || null;
 
-    const col = v_flex().w_full().gap(10);
+    const items = [];
 
-    // Pick best live output monitor target (any Scope/probe first, else rightmost evaluated sink!)
+    // Prefer explicit `Run Here` result (`last_run`) when present, else best live preview Scope/sink!
     let monitorNode = nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
     if (!monitorNode) {
       let bestX = -Infinity;
@@ -680,78 +866,191 @@ export class InspectorView extends View {
       }
     }
     const monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
-    const monErr = Boolean(monScope?.stderr_head?.length) || (monScope?.exit_code != null && monScope.exit_code !== 0);
+    const useRun = Boolean(lastRun);
+    const outTab = h.liveOutTab || "output";
+    const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
+    const activeErr = useRun
+      ? lastRun.exit_code !== 0 || (lastRun.stderr_lines || []).length > 0
+      : Boolean(monScope?.stderr_head?.length) || (monScope?.exit_code != null && monScope.exit_code !== 0);
+    const outLines = useRun ? (lastRun.stdout_lines || []) : (monScope?.out_head || []);
+    const errLines = useRun ? (lastRun.stderr_lines || []) : (monScope?.stderr_head || []);
+    const totalOut = useRun ? (lastRun.total_stdout_lines || outLines.length) : (monScope?.out_lines || 0);
+    const totalBytes = useRun ? (lastRun.total_bytes || 0) : (monScope?.out_bytes || 0);
+    const exitCode = useRun ? lastRun.exit_code : monScope?.exit_code;
+    const durMs = useRun ? lastRun.duration_ms : monScope?.duration_ms;
 
-    col.child(
-      v_flex()
-        .p(10)
-        .rounded(8)
-        .bg(CARD_BG)
-        .border(1)
-        .border_color(monErr ? alpha(RED, 0.55) : monScope ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
-        .gap(6)
-        .child(
-          h_flex()
-            .justify_between()
-            .items_center()
-            .child(
-              h_flex()
-                .items_center()
-                .gap(6)
-                .child(div().w(7).h(7).rounded_full().bg(monErr ? RED : monScope ? GREEN : DIM))
-                .child(div().text_size(11).font_weight(700).text_color(CYAN).child("LIVE OUTPUT"))
-                .when(Boolean(monitorNode), el =>
-                  el.child(div().text_size(10).text_color(MUTED).child(`(${monitorNode.name})`))
+    const liveCard = v_flex()
+      .w_full()
+      .flex_none()
+      .p(10)
+      .rounded(8)
+      .bg(CARD_BG)
+      .border(1)
+      .border_color(activeErr ? alpha(RED, 0.55) : (useRun || monScope) ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
+      .gap(6)
+      .child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(6)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(6)
+              .child(div().w(7).h(7).rounded_full().bg(activeErr ? RED : (useRun || monScope) ? GREEN : DIM))
+              .child(div().text_size(11).font_weight(700).text_color(CYAN).child(useRun ? "RUN OUTPUT" : "LIVE OUTPUT"))
+              .when(!useRun && Boolean(monitorNode), el =>
+                el.child(div().text_size(10).text_color(MUTED).child(`(${monitorNode.name})`))
+              )
+          )
+          .child(
+            h_flex()
+              .items_center()
+              .gap(5)
+              .child(
+                div()
+                  .id("mx-insp-run-here")
+                  .px(7)
+                  .py(2)
+                  .rounded(4)
+                  .bg(alpha(h.runHereConfirm ? ORANGE : GREEN, 0.2))
+                  .border(1)
+                  .border_color(h.runHereConfirm ? ORANGE : GREEN)
+                  .text_size(10)
+                  .font_weight(600)
+                  .text_color(WHITE)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.runInMatrix(cx);
+                  })
+                  .child(h.runHereConfirm ? "Confirm Run" : "▶ Run Here")
+              )
+              .child(
+                div()
+                  .id("mx-insp-drop-scope")
+                  .px(7)
+                  .py(2)
+                  .rounded(4)
+                  .bg(alpha(CYAN, 0.16))
+                  .border(1)
+                  .border_color(alpha(CYAN, 0.5))
+                  .text_size(10)
+                  .font_weight(600)
+                  .text_color(CYAN)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.dropScopeQuick(cx);
+                  })
+                  .child("+ Scope")
+              )
+          )
+      );
+
+    if (useRun) {
+      liveCard.child(
+        h_flex()
+          .justify_between()
+          .items_center()
+          .gap(6)
+          .child(
+            h_flex()
+              .items_center()
+              .gap(5)
+              .child(
+                div()
+                  .id("mx-out-tab-out")
+                  .px(7)
+                  .py(2)
+                  .rounded(4)
+                  .bg(outTab === "output" ? alpha(CYAN, 0.2) : INPUT_BG)
+                  .border(1)
+                  .border_color(outTab === "output" ? CYAN : BORDER_SUBTLE)
+                  .text_size(10)
+                  .font_weight(600)
+                  .text_color(outTab === "output" ? WHITE : MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.liveOutTab = "output";
+                    h.liveOutScroll = 0;
+                    cx.notify();
+                  })
+                  .child("Output")
+              )
+              .when(hasDiff, el =>
+                el.child(
+                  div()
+                    .id("mx-out-tab-diff")
+                    .px(7)
+                    .py(2)
+                    .rounded(4)
+                    .bg(outTab === "diff" ? alpha(AMBER, 0.22) : INPUT_BG)
+                    .border(1)
+                    .border_color(outTab === "diff" ? AMBER : BORDER_SUBTLE)
+                    .text_size(10)
+                    .font_weight(600)
+                    .text_color(outTab === "diff" ? WHITE : AMBER)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.liveOutTab = "diff";
+                      h.liveOutScroll = 0;
+                      cx.notify();
+                    })
+                    .child(`Diff +${lastRun.diff_added} -${lastRun.diff_removed}`)
                 )
-            )
-            .child(
-              div()
-                .id("mx-insp-drop-scope")
-                .px(7)
-                .py(2)
-                .rounded(4)
-                .bg(alpha(CYAN, 0.16))
-                .border(1)
-                .border_color(alpha(CYAN, 0.5))
-                .text_size(10)
-                .font_weight(600)
-                .text_color(CYAN)
-                .cursor_pointer()
-                .on_mouse_down("left", (_e, cx) => {
-                  h.dropScopeQuick(cx);
-                })
-                .child("+ Scope")
-            )
-        )
-        .when(Boolean(monScope && (monScope.stderr_head || []).length > 0), el =>
-          el.child(this.renderScopeBlock("stderr", monScope.stderr_head || [], RED, 4))
-        )
-        .when(Boolean(monScope && monScope.out_lines > 0), el =>
-          el.child(
-            this.renderScopeBlock(
-              `${monScope.out_lines} lines · ${formatBytes(monScope.out_bytes || 0)}${monScope.exit_code != null ? ` · exit ${monScope.exit_code}` : ""}`,
-              monScope.out_head || [],
-              GREEN,
-              8
-            )
+              )
           )
-        )
-        .when(!monScope || (monScope.out_lines === 0 && (monScope.stderr_head || []).length === 0), el =>
-          el.child(
+          .child(
             div()
-              .px(8)
-              .py(7)
-              .rounded(5)
-              .bg(INPUT_BG)
-              .text_size(11)
-              .text_color(DIM)
-              .child(monScope ? (monScope.status_text || "No stdout yet") : "Add echo / cat / find / grep or drop a Scope node to watch live output.")
+              .text_size(10)
+              .text_color(activeErr ? RED : GREEN)
+              .child(`exit ${exitCode} · ${durMs}ms · ${formatBytes(totalBytes)}`)
           )
-        )
-    );
+      );
+    }
 
-    col.child(
+    if (useRun && outTab === "diff" && hasDiff) {
+      liveCard.child(
+        this.renderScopeBlock(
+          `vs previous run (+${lastRun.diff_added} -${lastRun.diff_removed})`,
+          lastRun.diff_lines || [],
+          "diff",
+          11,
+          "live"
+        )
+      );
+    } else {
+      if (errLines.length > 0) {
+        liveCard.child(this.renderScopeBlock("stderr", errLines, RED, 5, "stdin"));
+      }
+      if (outLines.length > 0) {
+        const hdr = `${totalOut} lines · ${formatBytes(totalBytes)}${exitCode != null ? ` · exit ${exitCode}` : ""}${durMs != null ? ` · ${durMs}ms` : ""}`;
+        liveCard.child(this.renderScopeBlock(hdr, outLines, GREEN, 11, "live"));
+      } else if (errLines.length === 0) {
+        liveCard.child(
+          div()
+            .px(8)
+            .py(7)
+            .rounded(5)
+            .bg(INPUT_BG)
+            .text_size(11)
+            .text_color(DIM)
+            .child(
+              useRun
+                ? `Completed with empty stdout (exit ${exitCode}, ${durMs}ms).`
+                : monScope
+                  ? (monScope.status_text || "No stdout yet — click ▶ Run Here [^R].")
+                  : "Click ▶ Run Here [^R] to run inside Matrix, or drop a Scope node."
+            )
+        );
+      }
+    }
+
+    items.push(liveCard);
+
+    items.push(
       v_flex()
+        .w_full()
+        .flex_none()
         .p(11)
         .rounded(8)
         .bg(CARD_BG)
@@ -773,8 +1072,10 @@ export class InspectorView extends View {
     );
 
     if (guard && (guard.mutating_nodes || []).length > 0) {
-      col.child(
+      items.push(
         v_flex()
+          .w_full()
+          .flex_none()
           .p(10)
           .rounded(8)
           .bg(alpha(ORANGE, 0.14))
@@ -788,6 +1089,8 @@ export class InspectorView extends View {
 
     if (probs.length > 0) {
       const pbox = v_flex()
+        .w_full()
+        .flex_none()
         .p(10)
         .rounded(8)
         .bg(alpha(RED, 0.14))
@@ -798,11 +1101,13 @@ export class InspectorView extends View {
       for (let i = 0; i < Math.min(4, probs.length); i++) {
         pbox.child(div().text_size(11).text_color(FG).child(truncate(probs[i].message, 90)));
       }
-      col.child(pbox);
+      items.push(pbox);
     }
 
-    col.child(
+    items.push(
       v_flex()
+        .w_full()
+        .flex_none()
         .p(10)
         .rounded(8)
         .bg(CARD_BG)
@@ -817,7 +1122,7 @@ export class InspectorView extends View {
         .child(div().text_size(10.5).text_color(FG).child("• Wheel / Alt+Wheel / Ctrl+Wheel = pan & zoom"))
     );
 
-    return col;
+    return items;
   }
 
   renderConfigTab(selectedNode) {
@@ -843,7 +1148,7 @@ export class InspectorView extends View {
       }
     }
     if (!target) {
-      return div().text_size(12).text_color(DIM).child("Select any node on the canvas to view or edit its .toml config.");
+      return [div().w_full().flex_none().text_size(12).text_color(DIM).child("Select any node on the canvas to view or edit its .toml config.")];
     }
 
     const editing = h.textEdit && h.textEdit.kind === "toml" && h.textEdit.nodeType === target.node_type;
@@ -903,12 +1208,15 @@ export class InspectorView extends View {
         }
       })
       .on_scroll_wheel((ev, cx) => {
-        cx.stop_propagation();
         const dy = Number(ev?.delta?.y ?? 0);
         if (dy === 0 || maxScroll <= 0) return;
         const step = dy < 0 ? 2 : -2;
-        h.tomlScrollLine = Math.max(0, Math.min(maxScroll, curScroll + step));
-        cx.notify();
+        const next = Math.max(0, Math.min(maxScroll, curScroll + step));
+        if (next !== curScroll) {
+          cx.stop_propagation();
+          h.tomlScrollLine = next;
+          cx.notify();
+        }
       });
 
     const endLine = Math.min(lines.length, curScroll + VISIBLE_LINES);
@@ -949,160 +1257,168 @@ export class InspectorView extends View {
       ? `~/.config/matrix/nodes/${target.node_type}.toml`
       : `built-in factory node · edits save to ~/.config/matrix/nodes/${target.node_type}.toml`;
 
-    return v_flex()
-      .w_full()
-      .gap(9)
-      .child(
-        h_flex()
-          .justify_between()
-          .items_center()
-          .gap(6)
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(12.5)
-              .font_weight(700)
-              .text_color(WHITE)
-              .child(`${target.name} (${target.node_type}.toml)`)
-          )
-          .child(
+    const items = [
+      h_flex()
+        .w_full()
+        .flex_none()
+        .justify_between()
+        .items_center()
+        .gap(6)
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(12.5)
+            .font_weight(700)
+            .text_color(WHITE)
+            .child(`${target.name} (${target.node_type}.toml)`)
+        )
+        .child(
+          div()
+            .flex_none()
+            .px(6)
+            .py(2)
+            .rounded(4)
+            .bg(alpha(badgeCol, 0.18))
+            .text_size(10)
+            .font_weight(600)
+            .text_color(badgeCol)
+            .child(badgeText)
+        ),
+      h_flex()
+        .w_full()
+        .flex_none()
+        .justify_between()
+        .items_center()
+        .gap(6)
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(10)
+            .text_color(DIM)
+            .child(pathHint)
+        )
+        .when(editing, el =>
+          el.child(
             div()
               .flex_none()
-              .px(6)
-              .py(2)
-              .rounded(4)
-              .bg(alpha(badgeCol, 0.18))
-              .text_size(10)
+              .px(5)
+              .py(1)
+              .rounded(3)
+              .bg(alpha(CYAN, 0.16))
+              .text_size(9.5)
               .font_weight(600)
-              .text_color(badgeCol)
-              .child(badgeText)
+              .text_color(CYAN)
+              .child("EDITING · ^S save · Esc")
           )
-      )
-      .child(
-        h_flex()
-          .justify_between()
-          .items_center()
-          .gap(6)
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(10)
-              .text_color(DIM)
-              .child(pathHint)
-          )
-          .when(editing, el =>
-            el.child(
-              div()
-                .flex_none()
-                .px(5)
-                .py(1)
-                .rounded(3)
-                .bg(alpha(CYAN, 0.16))
-                .text_size(9.5)
-                .font_weight(600)
-                .text_color(CYAN)
-                .child("EDITING · ^S save · Esc")
-            )
-          )
-      )
-      .child(codeBox)
-      .when(!editing, el =>
-        el.child(
-          div()
-            .text_size(10.5)
-            .text_color(DIM)
-            .child("Click inside the .toml box to edit directly (arrows, Enter, Tab, ^V paste, wheel scroll, ^S save).")
-        )
-      )
-      .child(
-        h_flex()
-          .gap(7)
+        ),
+      codeBox.flex_none(),
+    ];
+
+    if (!editing) {
+      items.push(
+        div()
           .w_full()
-          .child(
+          .flex_none()
+          .text_size(10.5)
+          .text_color(DIM)
+          .child("Click inside the .toml box to edit directly (arrows, Enter, Tab, ^V paste, wheel scroll, ^S save).")
+      );
+    }
+
+    items.push(
+      h_flex()
+        .gap(7)
+        .w_full()
+        .flex_none()
+        .child(
+          div()
+            .id("mx-toml-save-btn")
+            .flex_1()
+            .px(10)
+            .py(7)
+            .rounded(5)
+            .bg(alpha(editing ? GREEN : CYAN, 0.22))
+            .border(1)
+            .border_color(editing ? GREEN : CYAN)
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(WHITE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.commitTomlSave(target.node_type, target.toml_source || "", cx);
+            })
+            .child("Validate & Save (.toml)")
+        )
+        .when(Boolean(target.is_factory_override), el =>
+          el.child(
             div()
-              .id("mx-toml-save-btn")
-              .flex_1()
+              .id("mx-toml-reset-btn")
               .px(10)
               .py(7)
               .rounded(5)
-              .bg(alpha(editing ? GREEN : CYAN, 0.22))
+              .bg(alpha(AMBER, 0.22))
               .border(1)
-              .border_color(editing ? GREEN : CYAN)
+              .border_color(AMBER)
               .text_size(11.5)
               .font_weight(600)
               .text_color(WHITE)
               .cursor_pointer()
               .on_mouse_down("left", (_e, cx) => {
-                h.commitTomlSave(target.node_type, target.toml_source || "", cx);
+                h.resetFactoryNode(target.node_type, cx);
               })
-              .child("Validate & Save (.toml)")
+              .child("↺ Factory Reset")
           )
-          .when(Boolean(target.is_factory_override), el =>
-            el.child(
-              div()
-                .id("mx-toml-reset-btn")
-                .px(10)
-                .py(7)
-                .rounded(5)
-                .bg(alpha(AMBER, 0.22))
-                .border(1)
-                .border_color(AMBER)
-                .text_size(11.5)
-                .font_weight(600)
-                .text_color(WHITE)
-                .cursor_pointer()
-                .on_mouse_down("left", (_e, cx) => {
-                  h.resetFactoryNode(target.node_type, cx);
-                })
-                .child("↺ Factory Reset")
-            )
-          )
-          .when(Boolean(target.can_delete), el =>
-            el.child(
-              div()
-                .id("mx-toml-del-btn")
-                .px(10)
-                .py(7)
-                .rounded(5)
-                .bg(alpha(RED, 0.2))
-                .border(1)
-                .border_color(RED)
-                .text_size(11.5)
-                .font_weight(600)
-                .text_color(WHITE)
-                .cursor_pointer()
-                .on_mouse_down("left", (_e, cx) => {
-                  h.openDeleteModal(target.node_type, target.name, cx);
-                })
-                .child("Delete node")
-            )
-          )
-      )
-      .when(Boolean(target.has_factory_default), el =>
-        el.child(
-          div()
-            .id("mx-toml-dup-btn")
-            .w_full()
-            .px(10)
-            .py(6)
-            .rounded(5)
-            .bg(CARD_BG)
-            .border(1)
-            .border_color(BORDER)
-            .text_size(11)
-            .font_weight(500)
-            .text_color(MUTED)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.dispatchCmd({ op: "duplicate_factory_node", node_type: target.node_type }, cx);
-            })
-            .child("Fork as separate custom node in Yours…")
         )
+        .when(Boolean(target.can_delete), el =>
+          el.child(
+            div()
+              .id("mx-toml-del-btn")
+              .px(10)
+              .py(7)
+              .rounded(5)
+              .bg(alpha(RED, 0.2))
+              .border(1)
+              .border_color(RED)
+              .text_size(11.5)
+              .font_weight(600)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                h.openDeleteModal(target.node_type, target.name, cx);
+              })
+              .child("Delete node")
+          )
+        )
+    );
+
+    if (target.has_factory_default) {
+      items.push(
+        div()
+          .id("mx-toml-dup-btn")
+          .w_full()
+          .flex_none()
+          .px(10)
+          .py(6)
+          .rounded(5)
+          .bg(CARD_BG)
+          .border(1)
+          .border_color(BORDER)
+          .text_size(11)
+          .font_weight(500)
+          .text_color(MUTED)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.dispatchCmd({ op: "duplicate_factory_node", node_type: target.node_type }, cx);
+          })
+          .child("Fork as separate custom node in Yours…")
       );
+    }
+
+    return items;
   }
 }
 

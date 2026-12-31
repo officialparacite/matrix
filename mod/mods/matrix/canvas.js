@@ -311,6 +311,7 @@ export class CanvasView extends View {
     const portsOut = staticPortsForNode(node, "out");
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
     const isScopeNode = node.node_type === "probe";
+    const isBypassed = Boolean(node.bypassed);
 
     // Pure Bitwig 1:1 uniform vector proportions across 15%–300% zoom!
     const cardRadius = Math.max(2, 9 * z);
@@ -381,7 +382,41 @@ export class CanvasView extends View {
           .flex_none()
           .items_center()
           .gap(Math.max(1, 4 * z))
-          .when(Boolean(node.pin_label), e2 =>
+          .when(!isScopeNode, e2 =>
+            e2.child(
+              div()
+                .id(`mx-byp-${node.id}`)
+                .px(Math.max(1.2, 4 * z))
+                .py(Math.max(0.5, 1 * z))
+                .rounded(Math.max(1, 3 * z))
+                .bg(isBypassed ? alpha(AMBER, 0.28) : "#00000000")
+                .border(Math.max(0.5, 1 * z))
+                .border_color(isBypassed ? AMBER : BORDER_SUBTLE)
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(isBypassed ? AMBER : DIM)
+                .cursor_pointer()
+                .on_mouse_down("left", (_ev, cx) => {
+                  cx.stop_propagation();
+                  h.toggleNodeBypass(node.id, cx);
+                })
+                .child("⏻")
+            )
+          )
+          .when(isBypassed, e2 =>
+            e2.child(
+              div()
+                .px(Math.max(1.5, 5 * z))
+                .py(Math.max(0.5, 1 * z))
+                .rounded(Math.max(1, 3 * z))
+                .bg(alpha(AMBER, 0.22))
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(AMBER)
+                .child("bypassed")
+            )
+          )
+          .when(!isBypassed && Boolean(node.pin_label), e2 =>
             e2.child(
               div()
                 .px(Math.max(1.5, 5 * z))
@@ -396,7 +431,7 @@ export class CanvasView extends View {
                 .child("pinned")
             )
           )
-          .when(node.can_split, e2 =>
+          .when(!isBypassed && node.can_split, e2 =>
             e2.child(
               div()
                 .id(`mx-split-${node.id}`)
@@ -417,7 +452,7 @@ export class CanvasView extends View {
                 .child("Split")
             )
           )
-          .when(!node.pin_label && !node.can_split, e2 =>
+          .when(!isBypassed && !node.pin_label && !node.can_split, e2 =>
             e2.child(
               div()
                 .px(Math.max(1.5, 5 * z))
@@ -579,9 +614,9 @@ export class CanvasView extends View {
       .w(Math.max(16, Math.round(rect.w)))
       .h(Math.max(10, Math.round(rect.h)))
       .rounded(cardRadius)
-      .bg(selected ? CARD_SEL : isScopeNode ? "#09130e" : node.is_frame ? alpha("#151123", 0.96) : CARD_BG)
+      .bg(selected ? CARD_SEL : isBypassed ? alpha("#151914", 0.72) : isScopeNode ? "#09130e" : node.is_frame ? alpha("#151123", 0.96) : CARD_BG)
       .border(cardBorder)
-      .border_color(selected ? WHITE : isScopeNode ? alpha(CYAN, 0.72) : node.is_frame ? alpha(VIOLET, 0.65) : alpha(famCol, 0.48))
+      .border_color(selected ? WHITE : isBypassed ? alpha(AMBER, 0.62) : isScopeNode ? alpha(CYAN, 0.72) : node.is_frame ? alpha(VIOLET, 0.65) : alpha(famCol, 0.48))
       .overflow_hidden()
       .cursor_pointer()
       .on_mouse_down("left", (ev, cx) => {
@@ -600,9 +635,10 @@ export class CanvasView extends View {
   }
 
   /**
-   * Bitwig-style live Oscilloscope / Output Monitor faceplate for `Scope` (`probe`) nodes!
+   * Bitwig-style scrollable live Oscilloscope / Output Monitor faceplate for `Scope` (`probe`) nodes!
    */
   renderScopeFaceplate(node, cam, scope) {
+    const h = this.host;
     const z = cam.zoom;
     const padX = Math.max(2, 7 * z);
     const padY = Math.max(1.5, 5 * z);
@@ -613,7 +649,15 @@ export class CanvasView extends View {
     const code = scope?.exit_code;
     const bytesTxt = scope ? formatBytes(scope.out_bytes || 0) : "";
 
+    const combined = [];
+    for (let i = 0; i < errLines.length; i++) combined.push({ err: true, text: errLines[i] });
+    for (let i = 0; i < outLines.length; i++) combined.push({ err: false, text: outLines[i] });
+    const VISIBLE = 7;
+    const maxS = Math.max(0, combined.length - VISIBLE);
+    const curS = Math.max(0, Math.min(maxS, h.scopeScroll?.[node.id] || 0));
+
     const screen = v_flex()
+      .id(`mx-scope-scr-${node.id}`)
       .flex_1()
       .w_full()
       .min_h(0)
@@ -624,9 +668,21 @@ export class CanvasView extends View {
       .bg("#050a07")
       .border(Math.max(0.5, 1 * z))
       .border_color(alpha(CYAN, 0.32))
-      .overflow_hidden();
+      .overflow_hidden()
+      .on_scroll_wheel((ev, cx) => {
+        if (maxS <= 0) return;
+        cx.stop_propagation();
+        const dy = Number(ev?.delta?.y ?? 0);
+        if (dy !== 0) h.scrollScopeCard(node.id, dy, maxS, cx);
+      });
 
     // Top mini telemetry header inside the oscilloscope screen
+    const rangeTxt = maxS > 0
+      ? `${curS + 1}–${Math.min(combined.length, curS + VISIBLE)}/${combined.length} ↕`
+      : scope && scope.out_lines > 0
+        ? `${scope.out_lines} ln · ${bytesTxt}`
+        : "0 ln";
+
     screen.child(
       h_flex()
         .w_full()
@@ -646,36 +702,24 @@ export class CanvasView extends View {
           div()
             .text_size(metaFs)
             .text_color(CYAN)
-            .child(scope && scope.out_lines > 0 ? `${scope.out_lines} ln · ${bytesTxt}` : "0 ln")
+            .child(rangeTxt)
         )
     );
 
-    if (errLines.length > 0) {
-      for (let i = 0; i < Math.min(3, errLines.length); i++) {
+    if (combined.length > 0) {
+      const endIdx = Math.min(combined.length, curS + VISIBLE);
+      for (let i = curS; i < endIdx; i++) {
+        const row = combined[i];
         screen.child(
           div()
             .w_full()
             .truncate()
             .text_size(lineFs)
-            .text_color(RED)
-            .child(truncate(errLines[i], 38))
+            .text_color(row.err ? RED : FG)
+            .child(truncate(row.text, 42))
         );
       }
-    }
-
-    if (outLines.length > 0) {
-      const limit = errLines.length > 0 ? 4 : 7;
-      for (let i = 0; i < Math.min(limit, outLines.length); i++) {
-        screen.child(
-          div()
-            .w_full()
-            .truncate()
-            .text_size(lineFs)
-            .text_color(FG)
-            .child(truncate(outLines[i], 42))
-        );
-      }
-    } else if (errLines.length === 0) {
+    } else {
       screen.child(
         div()
           .flex_1()

@@ -35,6 +35,7 @@ mod tests {
             undo: Vec::new(),
             redo: Vec::new(),
             scratch: None,
+            last_run: None,
         };
         (sess, reg)
     }
@@ -656,5 +657,37 @@ echo "done"
         let v3 = build_view(&sess, &reg, Vec::new());
         assert_eq!(v3.nodes.len(), before_n + 2);
         assert_eq!(v3.wires.len(), before_w + 1);
+    }
+
+    #[test]
+    fn toggle_bypass_and_run_in_matrix_with_diff() {
+        let (mut sess, mut reg) = make_sess("printf 'alpha\\nbeta\\ngamma\\n' | grep -i beta", false);
+        let mut probs = Vec::new();
+
+        // Run 1 inside Matrix -> stdout = ["beta"]
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
+        assert!(probs.is_empty());
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let r1 = v1.last_run.as_ref().expect("RunResult after RunInMatrix");
+        assert_eq!(r1.exit_code, 0);
+        assert_eq!(r1.stdout_lines, vec!["beta".to_string()]);
+
+        // Bypass `grep` (`⏻`) -> bash bridges straight through AND live preview passes all 3 lines!
+        let grep_id = v1.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::ToggleBypass { node_id: grep_id }, &mut probs).unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        assert!(!v2.bash.contains("grep"), "bypassed grep must be skipped in bash: {}", v2.bash);
+        let g2 = v2.nodes.iter().find(|n| n.id == grep_id).unwrap();
+        assert!(g2.bypassed);
+
+        // Run 2 inside Matrix -> stdout = ["alpha", "beta", "gamma"] with Run-to-Run Diff (+2 -0)!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        let r2 = v3.last_run.as_ref().expect("second RunResult");
+        assert_eq!(r2.stdout_lines, vec!["alpha", "beta", "gamma"]);
+        assert_eq!(r2.diff_added, 2);
+        assert_eq!(r2.diff_removed, 0);
+        assert!(r2.diff_lines.iter().any(|l| l == "+ alpha"));
+        assert!(r2.diff_lines.iter().any(|l| l == "+ gamma"));
     }
 }

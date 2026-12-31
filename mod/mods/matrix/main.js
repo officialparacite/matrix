@@ -17,7 +17,7 @@ import {
   KEY_CONTEXT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, alpha, clamp, gridSpecForZoom, snapGridUnits,
   screenToWorld, nodeScreenRect, findPortHighlightTarget, findWireInsertTarget,
-  hitTestWire, marqueeHitTest, knifeHitWires, kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
+  hitTestWire, marqueeHitTest, knifeTrailHitWires, previewCollisionShifts, kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
 } from "./theme.js";
 import { PaletteView } from "./palette.js";
 import { CanvasView } from "./canvas.js";
@@ -53,6 +53,13 @@ export default class MatrixView extends View {
     this.panReady = false;
     this.showGrid = true;
     this.tomlScrollLine = 0;
+    this.inspScrollSeq = 0;
+    this.inspScrollTarget = null;
+    this.liveOutScroll = 0;
+    this.stdinScroll = 0;
+    this.liveOutTab = "output";
+    this.scopeScroll = {};
+    this.runHereConfirm = false;
     this.quickAdd = null;
     this.lastEmptyClickAt = 0;
     this.lastEmptyClickPt = null;
@@ -96,6 +103,7 @@ export default class MatrixView extends View {
     this.deleteModal = null;
     this.textEdit = null;
     this.openReq = null;
+    this.scopeScroll = {};
     this.cmdQueue = [];
     this.palette = null;
     this.canvas = null;
@@ -135,13 +143,14 @@ export default class MatrixView extends View {
     const bar = {
       badge: "MATRIX",
       keys: [
+        ["^r", "run here"],
         ["escape", mode === "block" ? "done -> prompt" : "save & close"],
-        ["ctrl-enter", mode === "block" ? "run" : "write .sh"],
+        ["ctrl-enter", mode === "block" ? "send & run" : "write .sh"],
         ["/", "search"],
         ["ctrl+wheel", "zoom"],
         ["alt+drag", "pan"],
-        ["delete", "delete"],
-        ["ctrl-z", "undo"],
+        ["^d", "dup"],
+        ["^z", "undo"],
       ],
     };
     try { setShared(MATRIX_BAR_KEY, bar); } catch (_) {}
@@ -180,6 +189,12 @@ export default class MatrixView extends View {
     this.deleteModal = null;
     this.textEdit = null;
     this.guardConfirm = false;
+    this.runHereConfirm = false;
+    this.scrollInspectorTo(0);
+    this.liveOutScroll = 0;
+    this.stdinScroll = 0;
+    this.liveOutTab = "output";
+    this.scopeScroll = {};
     this.statusMsg = null;
     this.cmdQueue = [];
 
@@ -276,6 +291,11 @@ export default class MatrixView extends View {
     const liveWires = new Set((view.wires || []).map(w => w.id));
     this.sel.nodeIds = this.sel.nodeIds.filter(id => liveNodes.has(id));
     this.sel.wireIds = this.sel.wireIds.filter(id => liveWires.has(id));
+    if (this.scopeScroll) {
+      for (const k of Object.keys(this.scopeScroll)) {
+        if (!liveNodes.has(Number(k))) delete this.scopeScroll[k];
+      }
+    }
 
     if (view.problems && view.problems.length > 0) {
       this.statusMsg = { err: true, text: view.problems[0].message };
@@ -334,6 +354,22 @@ export default class MatrixView extends View {
       if (typeof msg.inspectorWidth === "number") this.inspectorWidth = clamp(msg.inspectorWidth, MIN_INSP_W, MAX_INSP_W);
       if (typeof msg.bashBar === "boolean") this.bashBarOpen = msg.bashBar;
       if (typeof msg.showGrid === "boolean") this.showGrid = msg.showGrid;
+      if (typeof msg.liveOutTab === "string") {
+        this.liveOutTab = msg.liveOutTab;
+        this.liveOutScroll = 0;
+      }
+      if (typeof msg.liveOutScroll === "number") this.liveOutScroll = Math.max(0, Math.round(msg.liveOutScroll));
+      if (msg.inspScrollTarget !== undefined) this.scrollInspectorTo(msg.inspScrollTarget);
+      if (msg.runHere === true) {
+        await this.dispatchCmdAwait({ op: "run_in_matrix", force: Boolean(msg.force) }, cx);
+        this.sel = { nodeIds: [], wireIds: [] };
+        this.inspectorOpen = true;
+        this.inspectorTab = "inspector";
+        this.scrollInspectorTo(0);
+        this.liveOutScroll = 0;
+        this.notifyAll(cx);
+        return;
+      }
       if (msg.editToml && typeof msg.editToml === "string") {
         const node = (this.graph?.nodes || []).find(n => n.node_type === msg.editToml);
         if (node) {
@@ -445,13 +481,65 @@ export default class MatrixView extends View {
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
   }
 
+  scrollInspectorTo(target) {
+    this.inspScrollTarget = target;
+    this.inspScrollSeq = (this.inspScrollSeq || 0) + 1;
+  }
+
   setInspectorTab(tab, cx) {
     this.inspectorTab = tab;
     this.textEdit = null;
+    this.scrollInspectorTo(0);
     try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
   }
 
+  toggleNodeBypass(nodeId, cx) {
+    this.dispatchCmd({ op: "toggle_bypass", node_id: nodeId }, cx);
+  }
+
+  scrollScopeCard(nodeId, dy, maxS, cx) {
+    const cur = this.scopeScroll?.[nodeId] || 0;
+    const next = clamp(cur + (dy < 0 ? 2 : -2), 0, maxS);
+    if (next !== cur) {
+      if (next === 0) delete this.scopeScroll[nodeId];
+      else this.scopeScroll[nodeId] = next;
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
+  }
+
+  runInMatrix(cx) {
+    const hasMutating = Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
+    if (hasMutating && !this.runHereConfirm) {
+      this.runHereConfirm = true;
+      this.statusMsg = {
+        err: false,
+        text: `Writes disk (${this.graph.guard_rail.mutating_nodes.join(", ")}). Click 'Confirm Run' or press ^R again.`,
+      };
+      this.notifyAll(cx);
+      return;
+    }
+    const force = this.runHereConfirm;
+    this.runHereConfirm = false;
+    this.dispatchCmd({ op: "run_in_matrix", force }, cx, view => {
+      this.sel = { nodeIds: [], wireIds: [] };
+      this.inspectorOpen = true;
+      this.inspectorTab = "inspector";
+      this.scrollInspectorTo(0);
+      this.liveOutScroll = 0;
+      const lr = view?.last_run;
+      if (lr) {
+        this.statusMsg = {
+          err: lr.exit_code !== 0,
+          text: `Ran in Matrix · exit ${lr.exit_code} · ${lr.total_stdout_lines} lines (${lr.duration_ms}ms)`,
+        };
+      }
+    });
+  }
+
   selectSingleNode(nodeId, additive, cx) {
+    this.scrollInspectorTo(0);
+    this.liveOutScroll = 0;
+    this.stdinScroll = 0;
     this.commitActiveTextEdit(cx);
     const now = Date.now();
     if (!additive && this.lastClickNodeId === nodeId && now - this.lastClickAt < 380) {
@@ -851,6 +939,7 @@ export default class MatrixView extends View {
       startY: sp.y,
       sx: sp.x,
       sy: sp.y,
+      trail: [{ x: sp.x, y: sp.y }],
       moved: false,
       hitWireIds: [],
     };
@@ -1023,7 +1112,14 @@ export default class MatrixView extends View {
       d.sx = d.startX + wdx;
       d.sy = d.startY + wdy;
       if (Math.hypot(wdx, wdy) >= 6) d.moved = true;
-      const hits = d.moved ? knifeHitWires(this.graph, this.camera, d.startX, d.startY, d.sx, d.sy) : [];
+      if (d.moved) {
+        const last = d.trail[d.trail.length - 1];
+        if (!last || Math.hypot(d.sx - last.x, d.sy - last.y) >= 6) {
+          d.trail.push({ x: d.sx, y: d.sy });
+          if (d.trail.length > 64) d.trail.shift();
+        }
+      }
+      const hits = d.moved ? knifeTrailHitWires(this.graph, this.camera, d.trail) : [];
       const changed = hits.length !== (d.hitWireIds || []).length || hits.some((id, idx) => id !== d.hitWireIds[idx]);
       d.hitWireIds = hits;
       if (changed) {
@@ -1061,6 +1157,11 @@ export default class MatrixView extends View {
         const prevWtId = d.wireTarget?.wire?.id ?? null;
         const canSplice = (d.paletteNode.ports_in || []).length > 0 && (d.paletteNode.ports_out || []).length > 0;
         d.wireTarget = !d.highlight && canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, null) : null;
+        const gwU = d.paletteNode.node_type === "probe" ? 22 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" ? 18 : 16;
+        const ghU = d.paletteNode.node_type === "probe" ? 13 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" ? 10 : 9;
+        d.pushPreviews = !d.highlight && !d.wireTarget
+          ? previewCollisionShifts(this.graph, -1, d.snapGx, d.snapGy, gwU, ghU)
+          : [];
         if ((d.wireTarget?.wire?.id ?? null) !== prevWtId) {
           try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         }
@@ -1069,6 +1170,7 @@ export default class MatrixView extends View {
         d.snapGy = null;
         d.highlight = null;
         d.wireTarget = null;
+        d.pushPreviews = [];
       }
       this.notifyOverlayOnly(cx);
       return;
@@ -1094,6 +1196,9 @@ export default class MatrixView extends View {
         const prevWtId = d.wireTarget?.wire?.id ?? null;
         const canSplice = (d.node.ports_in || []).length > 0 && (d.node.ports_out || []).length > 0;
         d.wireTarget = !d.highlight && canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, d.node.id) : null;
+        d.pushPreviews = !d.highlight && !d.wireTarget
+          ? previewCollisionShifts(this.graph, d.node.id, d.snapGx, d.snapGy, Math.max(14, d.node.gw || 16), Math.max(8, d.node.gh || 9))
+          : [];
         if ((d.wireTarget?.wire?.id ?? null) !== prevWtId) {
           try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         }
@@ -1672,7 +1777,8 @@ export default class MatrixView extends View {
       .w_full()
       .h(44)
       .flex_none()
-      .px(12)
+      .px(8)
+      .gap(6)
       .items_center()
       .justify_between()
       .bg(HEADER_BG)
@@ -1680,31 +1786,36 @@ export default class MatrixView extends View {
       .border_color(BORDER)
       .child(
         h_flex()
+          .flex_1()
+          .min_w(0)
+          .overflow_hidden()
           .items_center()
-          .gap(8)
+          .gap(5)
           .child(
             h_flex()
+              .flex_none()
               .items_center()
-              .gap(6)
-              .child(svg(ICON_MATRIX).size(16).text_color(CYAN))
-              .child(div().text_size(13).font_weight(700).text_color(WHITE).child("MATRIX"))
+              .gap(5)
+              .child(svg(ICON_MATRIX).size(15).text_color(CYAN))
+              .child(div().text_size(12.5).font_weight(700).text_color(WHITE).child("MATRIX"))
           )
           .child(
             div()
-              .px(7)
+              .flex_none()
+              .px(6)
               .py(2)
               .rounded(4)
               .bg(alpha(CYAN, 0.14))
               .border(1)
               .border_color(alpha(CYAN, 0.38))
-              .text_size(10.5)
+              .text_size(10)
               .font_weight(600)
               .text_color(CYAN)
-              .child(mode === "block" ? `Block #${this.openReq?.blockId ?? ""}` : "Scratch")
+              .child(mode === "block" ? `#${this.openReq?.blockId ?? ""}` : "Scratch")
           )
           .child(vSep())
           .child(
-            headerBtn("mx-btn-pal", "▦ Modules", this.paletteOpen, (_e, cx) => {
+            headerBtn("mx-btn-pal", "▦ Mods", this.paletteOpen, (_e, cx) => {
               this.paletteOpen = !this.paletteOpen;
               this.notifyAll(cx);
             })
@@ -1720,39 +1831,59 @@ export default class MatrixView extends View {
             })
           )
           .child(
-            headerBtn("mx-btn-prev", "▶ Preview", false, (_e, cx) => {
-              this.dispatchCmd({ op: "run_preview" }, cx);
-            })
+            div()
+              .id("mx-btn-run-here")
+              .flex_none()
+              .px(7)
+              .py(3.5)
+              .rounded(5)
+              .bg(alpha(this.runHereConfirm ? ORANGE : GREEN, 0.2))
+              .border(1)
+              .border_color(this.runHereConfirm ? ORANGE : GREEN)
+              .text_size(10.5)
+              .font_weight(600)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                this.runInMatrix(cx);
+              })
+              .child(this.runHereConfirm ? "Confirm [^R]" : "▶ Run [^R]")
           )
           .when(Boolean(this.statusMsg), el =>
             el.child(
               div()
-                .px(8)
+                .flex_1()
+                .min_w(0)
+                .max_w(240)
+                .truncate()
+                .px(7)
                 .py(2)
                 .rounded(4)
                 .bg(this.statusMsg.err ? alpha(RED, 0.2) : alpha(AMBER, 0.18))
                 .border(1)
                 .border_color(this.statusMsg.err ? RED : AMBER)
-                .text_size(10.5)
+                .text_size(10)
                 .text_color(WHITE)
-                .child(truncate(this.statusMsg.text, 52))
+                .child(truncate(this.statusMsg.text, 46))
             )
           )
       )
       .child(
         h_flex()
+          .flex_none()
           .items_center()
-          .gap(6)
+          .gap(4)
           .child(
             div()
               .id("mx-btn-grid")
-              .px(7)
+              .flex_none()
+              .px(6)
               .py(3)
               .rounded(4)
               .bg(this.showGrid ? INPUT_BG : "#00000000")
               .border(1)
               .border_color(this.showGrid ? BORDER_SUBTLE : DIM)
-              .text_size(10.5)
+              .text_size(10)
               .text_color(this.showGrid ? MUTED : DIM)
               .cursor_pointer()
               .on_mouse_down("left", (_e, cx) => {
@@ -1773,9 +1904,10 @@ export default class MatrixView extends View {
           )
           .child(
             h_flex()
+              .flex_none()
               .items_center()
-              .gap(2)
-              .px(5)
+              .gap(1)
+              .px(4)
               .py(2)
               .rounded(5)
               .bg(INPUT_BG)
@@ -1784,8 +1916,8 @@ export default class MatrixView extends View {
               .child(
                 div()
                   .id("mx-zoom-out")
-                  .px(5)
-                  .text_size(12.5)
+                  .px(4)
+                  .text_size(12)
                   .text_color(MUTED)
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
@@ -1797,8 +1929,8 @@ export default class MatrixView extends View {
               .child(
                 div()
                   .id("mx-zoom-reset")
-                  .px(4)
-                  .text_size(11)
+                  .px(3)
+                  .text_size(10.5)
                   .text_color(FG)
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
@@ -1809,8 +1941,8 @@ export default class MatrixView extends View {
               .child(
                 div()
                   .id("mx-zoom-in")
-                  .px(5)
-                  .text_size(12.5)
+                  .px(4)
+                  .text_size(12)
                   .text_color(MUTED)
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
@@ -1821,8 +1953,8 @@ export default class MatrixView extends View {
               .child(
                 div()
                   .id("mx-zoom-fit")
-                  .px(5)
-                  .text_size(10.5)
+                  .px(4)
+                  .text_size(10)
                   .font_weight(600)
                   .text_color(CYAN)
                   .cursor_pointer()
@@ -1835,7 +1967,7 @@ export default class MatrixView extends View {
           )
           .child(vSep())
           .child(
-            headerBtn("mx-btn-insp", "Inspector", this.inspectorOpen, (_e, cx) => {
+            headerBtn("mx-btn-insp", "Insp", this.inspectorOpen, (_e, cx) => {
               this.inspectorOpen = !this.inspectorOpen;
               this.notifyAll(cx);
             })
@@ -1843,38 +1975,40 @@ export default class MatrixView extends View {
           .child(
             div()
               .id("mx-btn-done")
-              .px(9)
-              .py(4)
+              .flex_none()
+              .px(7)
+              .py(3.5)
               .rounded(5)
               .bg(alpha(CYAN, 0.18))
               .border(1)
               .border_color(CYAN)
-              .text_size(11)
+              .text_size(10.5)
               .font_weight(600)
               .text_color(WHITE)
               .cursor_pointer()
               .on_mouse_down("left", (_e, cx) => {
                 this.finishAndClose(false, cx);
               })
-              .child(mode === "block" ? "Done [Esc]" : "Save & Close [Esc]")
+              .child(mode === "block" ? "Done [Esc]" : "Close [Esc]")
           )
           .child(
             div()
               .id("mx-btn-run")
-              .px(9)
-              .py(4)
+              .flex_none()
+              .px(7)
+              .py(3.5)
               .rounded(5)
               .bg(alpha(this.guardConfirm ? ORANGE : GREEN, 0.24))
               .border(1)
               .border_color(this.guardConfirm ? ORANGE : GREEN)
-              .text_size(11)
+              .text_size(10.5)
               .font_weight(600)
               .text_color(WHITE)
               .cursor_pointer()
               .on_mouse_down("left", (_e, cx) => {
                 this.finishAndClose(true, cx);
               })
-              .child(mode === "block" ? (this.guardConfirm ? "Confirm Run [^↵]" : "Run [^↵]") : "Write .sh [^↵]")
+              .child(mode === "block" ? (this.guardConfirm ? "Confirm [^↵]" : "Send [^↵]") : "Write .sh [^↵]")
           )
       );
 
@@ -2037,6 +2171,11 @@ export default class MatrixView extends View {
           this.finishAndClose(true, cx);
         }
       })
+      .on_action("matrix.run_here", (_e, cx) => {
+        if (!this.textEdit && !this.deleteModal && !this.quickAdd) {
+          this.runInMatrix(cx);
+        }
+      })
       .on_action("matrix.undo", (_e, cx) => {
         if (!this.textEdit && !this.deleteModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
       })
@@ -2107,13 +2246,14 @@ export default class MatrixView extends View {
 function headerBtn(id, label, active, onClick, disabled = false) {
   return div()
     .id(id)
-    .px(8)
-    .py(4)
+    .flex_none()
+    .px(6)
+    .py(3.5)
     .rounded(5)
     .bg(active ? alpha(CYAN, 0.18) : "#00000000")
     .border(1)
     .border_color(active ? CYAN : BORDER_SUBTLE)
-    .text_size(11)
+    .text_size(10.5)
     .font_weight(active ? 600 : 500)
     .text_color(disabled ? DIM : active ? WHITE : MUTED)
     .cursor_pointer()

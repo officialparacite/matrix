@@ -94,7 +94,7 @@ export const MATRIX_DRAG_KEY = "ram.matrix.drag";
 export const MATRIX_BAR_KEY = "matrix.bar";
 export const KB_TOOK_KEY = "ram.kb.took";
 export const KEY_CONTEXT = "MatrixCanvas";
-export const KEYS_BOUND_KEY = "matrix.keysBound.v3";
+export const KEYS_BOUND_KEY = "matrix.keysBound.v4";
 
 export const ICON_MATRIX = "mods/matrix/icons/matrix.svg";
 
@@ -109,6 +109,7 @@ export const MAX_INSP_W = 640;
 export const BINDINGS = [
   { keystroke: "escape", action: "matrix.escape", context: KEY_CONTEXT },
   { keystroke: "ctrl-enter", action: "matrix.run", context: KEY_CONTEXT },
+  { keystroke: "ctrl-r", action: "matrix.run_here", context: KEY_CONTEXT },
   { keystroke: "ctrl-z", action: "matrix.undo", context: KEY_CONTEXT },
   { keystroke: "ctrl-y", action: "matrix.redo", context: KEY_CONTEXT },
   { keystroke: "ctrl-shift-z", action: "matrix.redo", context: KEY_CONTEXT },
@@ -372,10 +373,10 @@ export function findWireInsertTarget(graph, cam, px, py, excludeNodeId = null) {
 }
 
 /**
- * Return all wire IDs crossed by a right-drag knife stroke `(ax, ay) -> (bx, by)`.
+ * Return all wire IDs crossed by a right-drag curved polyline knife trail `[{x,y}, ...]`.
  */
-export function knifeHitWires(graph, cam, ax, ay, bx, by) {
-  if (!graph || !Array.isArray(graph.wires)) return [];
+export function knifeTrailHitWires(graph, cam, trail) {
+  if (!graph || !Array.isArray(graph.wires) || !Array.isArray(trail) || trail.length < 2) return [];
   const nodeById = new Map();
   for (let i = 0; i < (graph.nodes || []).length; i++) {
     nodeById.set(graph.nodes[i].id, graph.nodes[i]);
@@ -390,16 +391,85 @@ export function knifeHitWires(graph, cam, ax, ay, bx, by) {
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
     const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
     let prev = p0;
-    for (let s = 1; s <= 20; s++) {
-      const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 20);
-      if (segmentsIntersect(ax, ay, bx, by, prev.x, prev.y, pt.x, pt.y)) {
-        hits.push(w.id);
-        break;
+    let cut = false;
+    for (let s = 1; s <= 18 && !cut; s++) {
+      const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 18);
+      for (let ti = 1; ti < trail.length; ti++) {
+        const ta = trail[ti - 1];
+        const tb = trail[ti];
+        if (segmentsIntersect(ta.x, ta.y, tb.x, tb.y, prev.x, prev.y, pt.x, pt.y)) {
+          cut = true;
+          break;
+        }
       }
       prev = pt;
     }
+    if (cut) hits.push(w.id);
   }
   return hits;
+}
+
+/**
+ * Preview Bitwig auto-push shifts BEFORE MouseUp so users see colliding neighbors slide cleanly.
+ * Mirrors Rust `resolve_collisions` (bounded to 12 passes, returns only shifted neighbors).
+ */
+export function previewCollisionShifts(graph, anchorId, snapGx, snapGy, anchorGw, anchorGh) {
+  const nodes = graph?.nodes || [];
+  if (!nodes.length || snapGx == null || snapGy == null) return [];
+  const pad = 2;
+  const sim = [];
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (n.id === anchorId) continue;
+    sim.push({
+      node: n,
+      gx: n.gx,
+      gy: n.gy,
+      origGx: n.gx,
+      origGy: n.gy,
+      gw: Math.max(14, n.gw || 16),
+      gh: Math.max(8, n.gh || 9),
+    });
+  }
+  const anchor = {
+    isAnchor: true,
+    gx: snapGx,
+    gy: snapGy,
+    gw: anchorGw || 16,
+    gh: anchorGh || 9,
+  };
+  const all = [anchor, ...sim];
+  for (let pass = 0; pass < 12; pass++) {
+    let moved = false;
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i];
+      for (let j = 1; j < all.length; j++) {
+        if (i === j) continue;
+        const b = all[j];
+        if (!a.isAnchor && i > j) continue;
+        const ox = a.gx < b.gx + b.gw + pad && a.gx + a.gw + pad > b.gx;
+        const oy = a.gy < b.gy + b.gh + pad && a.gy + a.gh + pad > b.gy;
+        if (ox && oy) {
+          const pushR = a.gx + a.gw + pad - b.gx;
+          const pushD = a.gy + a.gh + pad - b.gy;
+          if (pushR <= pushD + 6) {
+            b.gx += Math.max(2, Math.ceil(pushR / 2) * 2);
+          } else {
+            b.gy += Math.max(2, Math.ceil(pushD / 2) * 2);
+          }
+          moved = true;
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  const shifts = [];
+  for (let i = 0; i < sim.length; i++) {
+    if (sim[i].gx !== sim[i].origGx || sim[i].gy !== sim[i].origGy) {
+      shifts.push({ node: sim[i].node, nextGx: sim[i].gx, nextGy: sim[i].gy, gw: sim[i].gw, gh: sim[i].gh });
+    }
+  }
+  return shifts;
 }
 
 function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {

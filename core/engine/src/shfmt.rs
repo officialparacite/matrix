@@ -222,6 +222,7 @@ pub fn parse_bash_to_graph(
             gy: 2,
             fields,
             span: Some((0, src.len())),
+            ..Default::default()
         });
         g.dirty_topology = false;
         return Ok(g);
@@ -317,6 +318,7 @@ pub fn split_script_one_level(
                 gy: base_gy + (idx as i32) * 12,
                 fields,
                 span: span_of(st),
+                ..Default::default()
             });
         }
         return Ok(sub);
@@ -466,6 +468,7 @@ impl<'a> AstToGraph<'a> {
                 gy: n.gy - 2 + dy,
                 fields: n.fields,
                 span: None,
+                bypassed: n.bypassed,
             });
         }
         for w in sub.wires {
@@ -507,6 +510,7 @@ impl<'a> AstToGraph<'a> {
                     gy,
                     fields,
                     span: span_of(st),
+                    ..Default::default()
                 });
                 return Some((nid, nid, gx + 20));
             }
@@ -526,6 +530,7 @@ impl<'a> AstToGraph<'a> {
                 gy,
                 fields,
                 span: span_of(st),
+                ..Default::default()
             });
             return Some((nid, nid, gx + 20));
         }
@@ -575,6 +580,7 @@ impl<'a> AstToGraph<'a> {
                         gy: logic_y,
                         fields: self.reg.default_fields(logic_type),
                         span: span_of(st),
+                        ..Default::default()
                     });
                     let w1 = self.graph.alloc_wire_id();
                     self.graph.wires.push(GraphWire {
@@ -663,6 +669,7 @@ impl<'a> AstToGraph<'a> {
                     gy,
                     fields,
                     span: Some(sp),
+                    ..Default::default()
                 });
                 i = end;
                 (nid, nid, cur_x + 20)
@@ -795,6 +802,7 @@ impl<'a> AstToGraph<'a> {
             gy,
             fields,
             span: span_of(st),
+            ..Default::default()
         });
         Some((nid, nid, gx + 22))
     }
@@ -854,6 +862,7 @@ impl<'a> AstToGraph<'a> {
             gy,
             fields,
             span: span_of(st),
+            ..Default::default()
         });
         Some((nid, nid, gx + 22))
     }
@@ -901,6 +910,7 @@ impl<'a> AstToGraph<'a> {
             gy,
             fields,
             span: span_of(st),
+            ..Default::default()
         });
         Some((nid, nid, gx + 22))
     }
@@ -935,6 +945,7 @@ impl<'a> AstToGraph<'a> {
                 gy,
                 fields: matched.fields,
                 span: span_of(st),
+                ..Default::default()
             });
             for (field_name, prod_id) in wired_sources {
                 let wid = self.graph.alloc_wire_id();
@@ -963,6 +974,7 @@ impl<'a> AstToGraph<'a> {
             gy,
             fields,
             span: span_of(st),
+            ..Default::default()
         });
         Some((nid, nid, gx + 20))
     }
@@ -979,6 +991,7 @@ impl<'a> AstToGraph<'a> {
             gy,
             fields,
             span: span_of(st),
+            ..Default::default()
         });
         Some((nid, nid, gx + 20))
     }

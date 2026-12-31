@@ -2,7 +2,7 @@
 //!
 //! Hard-bounded (max 32 sessions, max 32 scratch scripts, automatic >24h stale sweep).
 use crate::graph::GraphState;
-use crate::protocol::{ScratchInfo, SessionMode};
+use crate::protocol::{RunResult, ScratchInfo, SessionMode};
 use crate::quoting::sanitize_slug;
 use serde::{Deserialize, Serialize};
 use std::os::unix::fs::PermissionsExt;
@@ -32,6 +32,8 @@ pub struct SessionData {
     pub redo: Vec<GraphState>,
     #[serde(default)]
     pub scratch: Option<ScratchInfo>,
+    #[serde(default)]
+    pub last_run: Option<RunResult>,
 }
 
 impl SessionData {

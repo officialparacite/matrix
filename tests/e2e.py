@@ -417,8 +417,18 @@ def test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp):
     before_n = len(v["nodes"])
     v = run_cmd(sid, {"op": "duplicate_selection", "node_ids": [probe_n["id"]]})
     assert len(v["nodes"]) == before_n + 1
+
+    # Run inside Matrix (`run_in_matrix`) + Module Bypass (`toggle_bypass`) + Run-to-Run Diff!
+    v = run_cmd(sid, {"op": "run_in_matrix", "force": False})
+    assert v.get("last_run") and v["last_run"]["exit_code"] == 0 and v["last_run"]["stdout_lines"] == ["live_oscilloscope_ok"], v.get("last_run")
+    v = run_cmd(sid, {"op": "toggle_bypass", "node_id": grep_n["id"]})
+    assert "grep" not in v["bash"], v["bash"]
+    v = run_cmd(sid, {"op": "set_field", "node_id": v["nodes"][0]["id"], "field": "text", "value": "changed_output"})
+    v = run_cmd(sid, {"op": "run_in_matrix", "force": False})
+    lr2 = v["last_run"]
+    assert lr2["stdout_lines"] == ["changed_output"] and lr2["diff_added"] == 1 and lr2["diff_removed"] == 1, lr2
     run_cmd(sid, {"op": "close_session"})
-    print("[PASS] Scope oscilloscope, live scratch preview, wire-insert, auto-push, nudge & duplicate")
+    print("[PASS] Scope oscilloscope, live scratch preview, wire-insert, auto-push, nudge, duplicate, bypass & Run-in-Matrix diff")
 
 
 def main():

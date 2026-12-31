@@ -153,6 +153,13 @@ pub enum MatrixCommand {
         field: String,
         value: Value,
     },
+    ToggleBypass {
+        node_id: u32,
+    },
+    RunInMatrix {
+        #[serde(default)]
+        force: bool,
+    },
     SplitScript {
         node_id: u32,
     },
@@ -255,6 +262,8 @@ pub struct NodeView {
     pub pin_label: Option<String>,
     pub is_frame: bool,
     pub can_split: bool,
+    #[serde(default)]
+    pub bypassed: bool,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]
@@ -366,6 +375,24 @@ pub struct ScratchInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RunResult {
+    pub rev: u64,
+    pub cmd: String,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    pub stdout_lines: Vec<String>,
+    pub stderr_lines: Vec<String>,
+    pub total_stdout_lines: usize,
+    pub total_bytes: usize,
+    #[serde(default)]
+    pub diff_added: usize,
+    #[serde(default)]
+    pub diff_removed: usize,
+    #[serde(default)]
+    pub diff_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphView {
     pub rev: u64,
     pub session_id: String,
@@ -383,6 +410,8 @@ pub struct GraphView {
     pub guard_rail: Option<GuardRailSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scratch: Option<ScratchInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<RunResult>,
     pub can_undo: bool,
     pub can_redo: bool,
 }

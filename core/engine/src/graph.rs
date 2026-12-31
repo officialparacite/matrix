@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct GraphNode {
     pub id: u32,
     pub node_type: String,
@@ -22,6 +22,8 @@ pub struct GraphNode {
     pub fields: HashMap<String, Value>,
     #[serde(default)]
     pub span: Option<(usize, usize)>,
+    #[serde(default)]
+    pub bypassed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -373,8 +375,12 @@ impl<'a> BashEmitter<'a> {
         let mut first = true;
         loop {
             self.consumed.insert(cur);
-            let is_probe = self.graph.node(cur).map(|n| n.node_type == "probe").unwrap_or(false);
-            if !is_probe {
+            let skip_stage = self
+                .graph
+                .node(cur)
+                .map(|n| n.node_type == "probe" || n.bypassed)
+                .unwrap_or(false);
+            if !skip_stage {
                 let mut cmd = self.render_single_node(cur);
                 if first {
                     if let Some(in_var) = stdin_redir {
@@ -413,9 +419,13 @@ impl<'a> BashEmitter<'a> {
                 break;
             }
             self.consumed.insert(cur);
-            // Transparent zero-overhead Scope (`probe`): inspects live stream without polluting emitted bash!
-            let is_probe = self.graph.node(cur).map(|n| n.node_type == "probe").unwrap_or(false);
-            if !is_probe {
+            // Transparent zero-overhead Scope (`probe`) OR Bitwig-style bypassed module: bridges stdin -> stdout!
+            let skip_stage = self
+                .graph
+                .node(cur)
+                .map(|n| n.node_type == "probe" || n.bypassed)
+                .unwrap_or(false);
+            if !skip_stage {
                 let mut cmd = self.render_single_node(cur);
                 if first {
                     if let Some(in_var) = stdin_redir {

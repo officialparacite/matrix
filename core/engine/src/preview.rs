@@ -11,7 +11,7 @@
 //!   - Enforces a 2 s timeout with full process-group (`SIGKILL`) cleanup.
 use crate::graph::GraphState;
 use crate::nodes::NodeRegistry;
-use crate::protocol::{NodeEffect, NodeScope, WireRole};
+use crate::protocol::{NodeEffect, NodeScope, RunResult, WireRole};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -22,9 +22,10 @@ use std::time::{Duration, Instant};
 pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 pub const MAX_STDERR_BYTES: usize = 32 * 1024;
 pub const MAX_PREVIEW_LINES: usize = 1000;
-pub const MAX_SCOPE_HEAD_LINES: usize = 80;
-pub const MAX_STDERR_HEAD_LINES: usize = 20;
+pub const MAX_SCOPE_HEAD_LINES: usize = 250;
+pub const MAX_STDERR_HEAD_LINES: usize = 80;
 pub const PREVIEW_TIMEOUT_MS: u64 = 2000;
+pub const RUN_IN_MATRIX_TIMEOUT_MS: u64 = 10_000;
 
 /// Returns true if a bash snippet is free of destructive or side-effecting directives.
 pub fn is_safe_pure_bash(cmd: &str) -> bool {
@@ -85,9 +86,9 @@ fn head_lines(bytes: &[u8], limit: usize) -> Vec<String> {
     txt.lines().take(limit).map(|s| s.to_string()).collect()
 }
 
-/// Run a single non-mutating bash snippet with `input` on stdin under a 2 s process-group timeout,
+/// Run a single bash snippet with `input` on stdin under a bounded process-group timeout,
 /// capturing bounded stdout AND stderr.
-fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<(Vec<u8>, Vec<u8>, i32, u64), String> {
+fn run_bash_bounded(cmd: &str, cwd: &str, input: &[u8], timeout_ms: u64) -> Result<(Vec<u8>, Vec<u8>, i32, u64), String> {
     let t0 = Instant::now();
     let mut child = unsafe {
         Command::new("bash")
@@ -129,7 +130,7 @@ fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<(Vec<u8>, Vec<u8
         })
     });
 
-    let deadline = Instant::now() + Duration::from_millis(PREVIEW_TIMEOUT_MS);
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -148,7 +149,7 @@ fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<(Vec<u8>, Vec<u8
                     if let Some(h) = stderr_handle {
                         let _ = h.join();
                     }
-                    return Err("preview timed out (2s)".to_string());
+                    return Err(format!("timed out ({}s)", timeout_ms / 1000));
                 }
                 std::thread::sleep(Duration::from_millis(8));
             }
@@ -167,6 +168,121 @@ fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<(Vec<u8>, Vec<u8
     let code = status.code().unwrap_or(1);
     let ms = t0.elapsed().as_millis() as u64;
     Ok((out, err, code, ms))
+}
+
+fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<(Vec<u8>, Vec<u8>, i32, u64), String> {
+    run_bash_bounded(cmd, cwd, input, PREVIEW_TIMEOUT_MS)
+}
+
+/// Execute the full emitted bash script directly INSIDE Matrix (without leaving Matrix!),
+/// capturing bounded stdout/stderr, exit code, timing, AND Run-to-Run Diff vs previous run.
+pub fn run_full_graph_in_matrix(
+    bash: &str,
+    cwd: &str,
+    prev: Option<&RunResult>,
+    rev: u64,
+) -> RunResult {
+    let trimmed = bash.trim();
+    if trimmed.is_empty() {
+        return RunResult {
+            rev,
+            cmd: String::new(),
+            exit_code: 0,
+            duration_ms: 0,
+            stdout_lines: Vec::new(),
+            stderr_lines: vec!["(nothing to run — add a module first)".into()],
+            total_stdout_lines: 0,
+            total_bytes: 0,
+            diff_added: 0,
+            diff_removed: 0,
+            diff_lines: Vec::new(),
+        };
+    }
+    match run_bash_bounded(trimmed, cwd, &[], RUN_IN_MATRIX_TIMEOUT_MS) {
+        Ok((out, err, code, ms)) => {
+            let total_stdout_lines = count_lines(&out);
+            let total_bytes = out.len();
+            let stdout_lines = head_lines(&out, MAX_SCOPE_HEAD_LINES);
+            let stderr_lines = head_lines(&err, MAX_STDERR_HEAD_LINES);
+            let (diff_added, diff_removed, diff_lines) = if let Some(prev_run) = prev {
+                compute_line_diff(&prev_run.stdout_lines, &stdout_lines)
+            } else {
+                (0, 0, Vec::new())
+            };
+            RunResult {
+                rev,
+                cmd: trimmed.to_string(),
+                exit_code: code,
+                duration_ms: ms,
+                stdout_lines,
+                stderr_lines,
+                total_stdout_lines,
+                total_bytes,
+                diff_added,
+                diff_removed,
+                diff_lines,
+            }
+        }
+        Err(msg) => RunResult {
+            rev,
+            cmd: trimmed.to_string(),
+            exit_code: 124,
+            duration_ms: RUN_IN_MATRIX_TIMEOUT_MS,
+            stdout_lines: Vec::new(),
+            stderr_lines: vec![msg],
+            total_stdout_lines: 0,
+            total_bytes: 0,
+            diff_added: 0,
+            diff_removed: 0,
+            diff_lines: Vec::new(),
+        },
+    }
+}
+
+/// Compact bounded LCS diff between previous run and current run (up to 250 lines).
+fn compute_line_diff(old: &[String], new: &[String]) -> (usize, usize, Vec<String>) {
+    let n = old.len().min(200);
+    let m = new.len().min(200);
+    let mut dp = vec![vec![0u16; m + 1]; n + 1];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i][j] = if old[i] == new[j] {
+                dp[i + 1][j + 1] + 1
+            } else {
+                dp[i + 1][j].max(dp[i][j + 1])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            out.push(format!("  {}", new[j]));
+            i += 1;
+            j += 1;
+        } else if dp[i + 1][j] >= dp[i][j + 1] {
+            out.push(format!("- {}", old[i]));
+            removed += 1;
+            i += 1;
+        } else {
+            out.push(format!("+ {}", new[j]));
+            added += 1;
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(format!("- {}", old[i]));
+        removed += 1;
+        i += 1;
+    }
+    while j < m {
+        out.push(format!("+ {}", new[j]));
+        added += 1;
+        j += 1;
+    }
+    (added, removed, out)
 }
 
 /// Evaluate live telemetry scopes across both pinned terminal-block pipelines AND
@@ -216,6 +332,48 @@ pub fn evaluate_live_preview(
         let mut progressed = false;
         for n in &graph.nodes {
             if evaluated.contains(&n.id) {
+                continue;
+            }
+
+            // Special Case 0: Bypassed module (`⏻`) — bridges stdin -> stdout cleanly without running!
+            if n.bypassed {
+                let in_wire = graph
+                    .wires
+                    .iter()
+                    .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
+                let in_bytes = if let Some(iw) = in_wire {
+                    let Some(b) = data_out.get(&iw.from_node).cloned() else {
+                        continue;
+                    };
+                    b
+                } else {
+                    Vec::new()
+                };
+                let up_code = in_wire.and_then(|iw| exit_codes.get(&iw.from_node).copied());
+                let lines = count_lines(&in_bytes);
+                let out_b = in_bytes.len();
+                let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines: lines,
+                        out_lines: lines,
+                        out_bytes: out_b,
+                        in_head: head.clone(),
+                        out_head: head,
+                        stderr_head: Vec::new(),
+                        exit_code: up_code,
+                        duration_ms: Some(0),
+                        status_text: "bypassed (pass-through)".to_string(),
+                        pinned: false,
+                    },
+                );
+                data_out.insert(n.id, in_bytes);
+                if let Some(c) = up_code {
+                    exit_codes.insert(n.id, c);
+                }
+                evaluated.insert(n.id);
+                progressed = true;
                 continue;
             }
 
