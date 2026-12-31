@@ -38,6 +38,7 @@ const FACTORY_TOMLS: &[(&str, &str)] = &[
     // Shell
     ("script", include_str!("../../../nodes/structure/script.toml")),
     ("command", include_str!("../../../nodes/structure/command.toml")),
+    ("block", include_str!("../../../nodes/structure/block.toml")),
 ];
 
 pub fn is_factory_node_id(id: &str) -> bool {
@@ -345,6 +346,25 @@ impl NodeRegistry {
             let raw = fields.get("raw").and_then(|v| v.as_str()).unwrap_or("").trim();
             return if raw.is_empty() { "true".to_string() } else { raw.to_string() };
         }
+        if node_type == "block" {
+            let code = fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let body = if code.is_empty() { ":" } else { code };
+            let wrap_cwd = fields.get("wrap_cwd").and_then(|v| v.as_bool()).unwrap_or(false);
+            let block_cwd = fields.get("block_cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
+            let scope_mode = fields.get("scope_mode").and_then(|v| v.as_str()).unwrap_or("subshell");
+            if wrap_cwd && !block_cwd.is_empty() {
+                return format!("( cd {} && {body} )", quote_arg(block_cwd));
+            }
+            if scope_mode == "group" {
+                let clean = body.trim_end_matches(';').trim();
+                return format!("{{ {clean}; }}");
+            }
+            // Isolated subshell (default for multi-statement blocks; clean bare command for simple pipelines)
+            if body.contains('\n') || body.contains(';') || body.contains("&&") || body.contains("||") {
+                return format!("( {body} )");
+            }
+            return body.to_string();
+        }
         if node_type == "for-each" {
             let var = fields.get("var").and_then(|v| v.as_str()).unwrap_or("f");
             let var = if is_valid_ident(var) { var } else { "f" };
@@ -555,7 +575,7 @@ impl NodeRegistry {
             .map(|&(cid, label)| {
                 let nodes = self
                     .all()
-                    .filter(|r| r.spec.family == cid && r.spec.id != "command")
+                    .filter(|r| r.spec.family == cid && r.spec.id != "command" && r.spec.id != "block")
                     .map(|r| {
                         let mini_widget = if r.spec.ui.frame {
                             "frame"

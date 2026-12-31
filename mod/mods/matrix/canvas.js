@@ -449,7 +449,24 @@ export class CanvasView extends View {
                 .child("muted")
             )
           )
-          .when(!isBypassed && Boolean(node.pin_label), e2 =>
+          .when(!isBypassed && node.node_type === "block", e2 => {
+            const isPinned = node.source_mode === "pinned" && node.has_spool;
+            const col = isPinned ? AMBER : CYAN;
+            return e2.child(
+              div()
+                .px(Math.max(2, 6 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(col, 0.18))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(alpha(col, 0.6))
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(col)
+                .child(isPinned ? "🔒 PINNED" : "⚡ LIVE")
+            );
+          })
+          .when(!isBypassed && node.node_type !== "block" && Boolean(node.pin_label), e2 =>
             e2.child(
               div()
                 .px(Math.max(2, 6 * z))
@@ -485,7 +502,7 @@ export class CanvasView extends View {
                 .child("Split")
             )
           )
-          .when(!isBypassed && !node.pin_label && !node.can_split, e2 =>
+          .when(!isBypassed && node.node_type !== "block" && !node.pin_label && !node.can_split, e2 =>
             e2.child(
               div()
                 .px(Math.max(2, 6 * z))
@@ -1017,6 +1034,26 @@ export class CanvasView extends View {
     }
 
     // Inline Bitwig-style Micro-Visualizer strip (live 1-line stdout or stderr peek right on the faceplate!)
+    const cwdDrift = !isBypassed && node.node_type === "block" && node.block_cwd && h.graph?.cwd && node.block_cwd !== h.graph.cwd;
+    if (cwdDrift) {
+      const parts = String(node.block_cwd).split("/").filter(Boolean);
+      const tail = parts.length ? parts[parts.length - 1] : node.block_cwd;
+      inner.child(
+        div()
+          .w_full()
+          .px(Math.max(2, 6 * z))
+          .py(Math.max(0.5, 2 * z))
+          .rounded(Math.max(1.5, 4 * z))
+          .bg(alpha(AMBER, 0.12))
+          .border(bSm)
+          .border_color(alpha(AMBER, 0.45))
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .text_size(microFs)
+          .text_color(AMBER)
+          .child(truncate(node.wrap_cwd ? `cd …/${tail} ✓` : `in …/${tail}`, 22))
+      );
+    }
     const microErr = !isBypassed && scope?.stderr_head?.[0];
     const microOut = !isBypassed && scope?.out_head?.[0];
     if (microErr || microOut) {

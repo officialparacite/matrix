@@ -377,6 +377,159 @@ export class InspectorView extends View {
         )
     );
 
+    // Terminal Block Sub-Grid controls: PINNED/LIVE toggle, Scope Mode (subshell vs group), and cwd drift banner!
+    if (node.node_type === "block") {
+      const isPinned = node.source_mode === "pinned";
+      const isGroup = node.scope_mode === "group";
+      const cwdDiffers = Boolean(node.block_cwd && h.graph?.cwd && node.block_cwd !== h.graph.cwd);
+      const subBox = v_flex()
+        .w_full()
+        .flex_none()
+        .p(12)
+        .rounded(9)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(alpha(AMBER, 0.5))
+        .gap(8)
+        .child(div().text_size(12).font_weight(700).text_color(AMBER).child("SUB-GRID BLOCK OPTIONS"))
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(div().text_size(12.5).text_color(FG).child("Preview source"))
+            .child(
+              h_flex()
+                .gap(5)
+                .child(
+                  div()
+                    .id(`mx-blk-pin-${node.id}`)
+                    .px(9)
+                    .py(4)
+                    .rounded(5)
+                    .bg(isPinned ? alpha(AMBER, 0.25) : INPUT_BG)
+                    .border(1)
+                    .border_color(isPinned ? AMBER : BORDER)
+                    .text_size(11.5)
+                    .font_weight(600)
+                    .text_color(isPinned ? AMBER : MUTED)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      if (node.has_spool) h.setNodeField(node.id, "source_mode", "pinned", cx);
+                    })
+                    .child("🔒 PINNED")
+                )
+                .child(
+                  div()
+                    .id(`mx-blk-live-${node.id}`)
+                    .px(9)
+                    .py(4)
+                    .rounded(5)
+                    .bg(!isPinned ? alpha(CYAN, 0.22) : INPUT_BG)
+                    .border(1)
+                    .border_color(!isPinned ? CYAN : BORDER)
+                    .text_size(11.5)
+                    .font_weight(600)
+                    .text_color(!isPinned ? CYAN : MUTED)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.setNodeField(node.id, "source_mode", "live", cx);
+                    })
+                    .child("⚡ LIVE")
+                )
+            )
+        )
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(div().text_size(12.5).text_color(FG).child("Bash scope"))
+            .child(
+              h_flex()
+                .gap(5)
+                .child(
+                  div()
+                    .id(`mx-blk-sub-${node.id}`)
+                    .px(8)
+                    .py(4)
+                    .rounded(5)
+                    .bg(!isGroup ? alpha(CYAN, 0.2) : INPUT_BG)
+                    .border(1)
+                    .border_color(!isGroup ? CYAN : BORDER)
+                    .text_size(11.5)
+                    .font_weight(600)
+                    .text_color(!isGroup ? WHITE : MUTED)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.setNodeField(node.id, "scope_mode", "subshell", cx);
+                    })
+                    .child("Isolated ( )")
+                )
+                .child(
+                  div()
+                    .id(`mx-blk-grp-${node.id}`)
+                    .px(8)
+                    .py(4)
+                    .rounded(5)
+                    .bg(isGroup ? alpha(CYAN, 0.2) : INPUT_BG)
+                    .border(1)
+                    .border_color(isGroup ? CYAN : BORDER)
+                    .text_size(11.5)
+                    .font_weight(600)
+                    .text_color(isGroup ? WHITE : MUTED)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      h.setNodeField(node.id, "scope_mode", "group", cx);
+                    })
+                    .child("Shared { }")
+                )
+            )
+        );
+      if (cwdDiffers) {
+        subBox.child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .p(8)
+            .rounded(6)
+            .bg(alpha(AMBER, 0.12))
+            .border(1)
+            .border_color(alpha(AMBER, 0.5))
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(11.5)
+                .text_color(AMBER)
+                .child(`Ran in ${truncate(node.block_cwd, 26)}`)
+            )
+            .child(
+              div()
+                .id(`mx-blk-cd-${node.id}`)
+                .flex_none()
+                .px(8)
+                .py(3.5)
+                .rounded(4)
+                .bg(node.wrap_cwd ? alpha(GREEN, 0.24) : INPUT_BG)
+                .border(1)
+                .border_color(node.wrap_cwd ? GREEN : AMBER)
+                .text_size(11.5)
+                .font_weight(600)
+                .text_color(node.wrap_cwd ? GREEN : WHITE)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.setNodeField(node.id, "wrap_cwd", !node.wrap_cwd, cx);
+                })
+                .child(node.wrap_cwd ? "cd Wrapped ✓" : "Promote cd")
+            )
+        );
+      }
+      items.push(subBox);
+    }
+
     if (ctrls.length > 0) {
       const box = v_flex().w_full().flex_none().gap(9);
       for (let i = 0; i < ctrls.length; i++) {

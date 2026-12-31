@@ -49,6 +49,7 @@ export const FAMILY_COLORS = {
   loops: VIOLET,
   files: ORANGE,
   shell: "#8aa8ff",
+  blocks: AMBER,
   yours: PINK,
   // Legacy aliases for any older custom .toml files
   sources: CYAN,
@@ -92,6 +93,7 @@ export const MATRIX_DONE_KEY = "matrix.done";
 export const MATRIX_SCRATCH_KEY = "matrix.scratch";
 export const MATRIX_DRAG_KEY = "ram.matrix.drag";
 export const MATRIX_BAR_KEY = "matrix.bar";
+export const MATRIX_TERM_BLOCKS_KEY = "comet.term.blocks";
 export const KB_TOOK_KEY = "ram.kb.took";
 export const KEY_CONTEXT = "MatrixCanvas";
 export const KEYS_BOUND_KEY = "matrix.keysBound.v4";

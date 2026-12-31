@@ -536,6 +536,130 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
+            // Special Case D: Terminal Block Sub-Grid (`block`) — PINNED spool vs LIVE command preview!
+            if n.node_type == "block" {
+                let in_wire = graph
+                    .wires
+                    .iter()
+                    .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
+                let in_bytes = if let Some(iw) = in_wire {
+                    let Some(b) = data_out.get(&iw.from_node).cloned() else {
+                        continue;
+                    };
+                    b
+                } else {
+                    Vec::new()
+                };
+                let source_mode = n
+                    .fields
+                    .get("source_mode")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("pinned");
+                let sp_path = n.fields.get("spool_path").and_then(|v| v.as_str()).unwrap_or("");
+                if source_mode == "pinned" && !sp_path.is_empty() && in_wire.is_none() {
+                    if let Some((bytes, lines)) = read_bounded_spool(sp_path) {
+                        let out_b = bytes.len();
+                        scopes.insert(
+                            n.id,
+                            NodeScope {
+                                in_lines: 0,
+                                out_lines: lines,
+                                out_bytes: out_b,
+                                in_head: Vec::new(),
+                                out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
+                                stderr_head: Vec::new(),
+                                exit_code: Some(0),
+                                duration_ms: Some(0),
+                                status_text: format!("pinned ({lines} lines)"),
+                                pinned: true,
+                            },
+                        );
+                        data_out.insert(n.id, bytes);
+                        exit_codes.insert(n.id, 0);
+                        evaluated.insert(n.id);
+                        progressed = true;
+                        continue;
+                    }
+                }
+                let code = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let pure_ok = n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false)
+                    || is_safe_pure_bash(code);
+                let eff_cwd = n
+                    .fields
+                    .get("block_cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+                    .unwrap_or(cwd);
+                let in_lines = count_lines(&in_bytes);
+                if code.is_empty() || !pure_ok {
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines,
+                            out_lines: 0,
+                            out_bytes: 0,
+                            in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                            out_head: Vec::new(),
+                            stderr_head: Vec::new(),
+                            exit_code: None,
+                            duration_ms: None,
+                            status_text: "live · enable 'allow live preview' or press ^R".to_string(),
+                            pinned: false,
+                        },
+                    );
+                    evaluated.insert(n.id);
+                    progressed = true;
+                    continue;
+                }
+                if live_execs < max_live_execs {
+                    live_execs += 1;
+                    match run_pure_stage(code, eff_cwd, &in_bytes) {
+                        Ok((out_bytes, err_bytes, code_rc, ms)) => {
+                            let out_lines = count_lines(&out_bytes);
+                            let out_len = out_bytes.len();
+                            scopes.insert(
+                                n.id,
+                                NodeScope {
+                                    in_lines,
+                                    out_lines,
+                                    out_bytes: out_len,
+                                    in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                                    out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
+                                    stderr_head: head_lines(&err_bytes, MAX_STDERR_HEAD_LINES),
+                                    exit_code: Some(code_rc),
+                                    duration_ms: Some(ms),
+                                    status_text: format!("live · exit {code_rc}"),
+                                    pinned: false,
+                                },
+                            );
+                            data_out.insert(n.id, out_bytes);
+                            exit_codes.insert(n.id, code_rc);
+                        }
+                        Err(msg) => {
+                            scopes.insert(
+                                n.id,
+                                NodeScope {
+                                    in_lines,
+                                    out_lines: 0,
+                                    out_bytes: 0,
+                                    in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                                    out_head: Vec::new(),
+                                    stderr_head: vec![msg.clone()],
+                                    exit_code: Some(1),
+                                    duration_ms: None,
+                                    status_text: msg,
+                                    pinned: false,
+                                },
+                            );
+                            exit_codes.insert(n.id, 1);
+                        }
+                    }
+                }
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
+            }
+
             // Check incoming Pipe wire (if any)
             let in_wire = graph
                 .wires

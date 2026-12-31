@@ -81,6 +81,15 @@ pub enum MatrixCommand {
         gx: i32,
         gy: i32,
     },
+    DropTerminalBlock {
+        block_id: u64,
+        cmd: String,
+        cwd: String,
+        #[serde(default)]
+        spool_path: Option<String>,
+        gx: i32,
+        gy: i32,
+    },
     DropNodeOnPort {
         node_type: String,
         target_node: u32,
@@ -268,6 +277,16 @@ pub struct NodeView {
     pub can_split: bool,
     #[serde(default)]
     pub bypassed: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub block_cwd: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_mode: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scope_mode: Option<String>,
+    #[serde(default)]
+    pub wrap_cwd: bool,
+    #[serde(default)]
+    pub has_spool: bool,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]

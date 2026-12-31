@@ -161,6 +161,47 @@ pub fn apply_in_memory(
             sess.graph.dirty_topology = true;
         }
 
+        MatrixCommand::DropTerminalBlock {
+            block_id,
+            cmd,
+            cwd,
+            spool_path,
+            gx,
+            gy,
+        } => {
+            sess.push_undo();
+            let nid = sess.graph.alloc_node_id();
+            let mut fields = reg.default_fields("block");
+            let trimmed = cmd.trim().to_string();
+            fields.insert("code".into(), Value::String(trimmed.clone()));
+            fields.insert("label".into(), Value::String(format!("Block #{block_id}")));
+            fields.insert("block_id".into(), Value::Number(block_id.into()));
+            fields.insert("block_cwd".into(), Value::String(cwd));
+            let has_sp = spool_path.as_ref().map(|s| !s.is_empty()).unwrap_or(false);
+            if let Some(sp) = spool_path {
+                if !sp.is_empty() {
+                    fields.insert("spool_path".into(), Value::String(sp));
+                }
+            }
+            fields.insert(
+                "source_mode".into(),
+                Value::String(if has_sp { "pinned" } else { "live" }.into()),
+            );
+            fields.insert("scope_mode".into(), Value::String("subshell".into()));
+            fields.insert("wrap_cwd".into(), Value::Bool(false));
+            sess.graph.nodes.push(GraphNode {
+                id: nid,
+                node_type: "block".into(),
+                gx: gx.clamp(-10000, 10000),
+                gy: gy.clamp(-10000, 10000),
+                fields,
+                span: None,
+                bypassed: false,
+            });
+            resolve_collisions(&mut sess.graph, &[nid], reg);
+            sess.graph.dirty_topology = true;
+        }
+
         MatrixCommand::DropNodeOnPort {
             node_type,
             target_node,
@@ -671,12 +712,17 @@ pub fn apply_in_memory(
             let Some(n) = sess.graph.node(node_id).cloned() else {
                 return Err(format!("node {node_id} not found"));
             };
-            let code = if n.node_type == "script" {
+            let code = if n.node_type == "script" || n.node_type == "block" {
                 n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").to_string()
             } else if n.node_type == "command" {
                 n.fields.get("raw").and_then(|v| v.as_str()).unwrap_or("").to_string()
             } else {
-                return Err("only Script / Command nodes can be split".into());
+                return Err("only Script / Command / Block nodes can be split".into());
+            };
+            let block_spool = if n.node_type == "block" {
+                n.fields.get("spool_path").and_then(|v| v.as_str()).map(|s| s.to_string())
+            } else {
+                None
             };
             let sub = split_script_one_level(&code, reg, n.gx, n.gy)?;
             if sub.nodes.is_empty() {
@@ -745,6 +791,11 @@ pub fn apply_in_memory(
                 }
                 if sess.pinned_node_id == Some(node_id) {
                     sess.pinned_node_id = Some(last_id);
+                } else if sess.spool_path.is_none() {
+                    if let Some(sp) = block_spool {
+                        sess.spool_path = Some(sp);
+                        sess.pinned_node_id = Some(last_id);
+                    }
                 }
             }
             sess.graph.dirty_topology = true;
@@ -1366,12 +1417,73 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 .unwrap_or_default();
 
             let scope = scopes.get(&n.id);
-            let can_split = if n.node_type == "script" {
+            let can_split = if n.node_type == "script" || n.node_type == "block" {
                 let code = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("");
                 script_can_split(code, reg)
             } else if n.node_type == "command" {
                 let raw = n.fields.get("raw").and_then(|v| v.as_str()).unwrap_or("");
                 script_can_split(raw, reg)
+            } else {
+                false
+            };
+
+            let (name, summary) = if n.node_type == "block" {
+                let lbl = n
+                    .fields
+                    .get("label")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("Block")
+                    .to_string();
+                let raw_cmd = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let first_ln = raw_cmd.lines().next().unwrap_or("Sub-Grid").to_string();
+                (lbl, first_ln)
+            } else {
+                (name, summary)
+            };
+
+            let block_cwd = if n.node_type == "block" {
+                n.fields
+                    .get("block_cwd")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.to_string())
+            } else {
+                None
+            };
+            let has_spool = if n.node_type == "block" {
+                n.fields
+                    .get("spool_path")
+                    .and_then(|v| v.as_str())
+                    .map(|s| !s.is_empty())
+                    .unwrap_or(false)
+            } else {
+                sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some()
+            };
+            let source_mode = if n.node_type == "block" {
+                Some(
+                    n.fields
+                        .get("source_mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or(if has_spool { "pinned" } else { "live" })
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            let scope_mode = if n.node_type == "block" {
+                Some(
+                    n.fields
+                        .get("scope_mode")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("subshell")
+                        .to_string(),
+                )
+            } else {
+                None
+            };
+            let wrap_cwd = if n.node_type == "block" {
+                n.fields.get("wrap_cwd").and_then(|v| v.as_bool()).unwrap_or(false)
             } else {
                 false
             };
@@ -1391,7 +1503,14 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 None
             };
 
-            let pin_label = if sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some() {
+            let pin_label = if n.node_type == "block" {
+                if source_mode.as_deref() == Some("pinned") && has_spool {
+                    let ln = scope.map(|s| s.out_lines).unwrap_or(0);
+                    Some(format!("pinned · {ln} lines"))
+                } else {
+                    None
+                }
+            } else if sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some() {
                 let ln = scope.map(|s| s.out_lines).unwrap_or(0);
                 Some(if sess.edited_stage {
                     format!("edited stage · {ln} lines")
@@ -1426,6 +1545,11 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 is_frame,
                 can_split,
                 bypassed: n.bypassed,
+                block_cwd,
+                source_mode,
+                scope_mode,
+                wrap_cwd,
+                has_spool,
                 is_user_node: item.map(|r| r.is_user).unwrap_or(false),
                 can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),

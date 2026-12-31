@@ -1,0 +1,40 @@
+version = 1
+id = "block"
+name = "Block"
+family = "shell"
+effect = "unknown"
+summary = "Terminal Block Sub-Grid"
+words = ["block", "terminal", "subgrid", "container", "pinned", "shell"]
+
+[ports]
+in = [
+  { id = "in", kind = "stream", help = "stdin passed into this terminal block" },
+]
+out = [
+  { id = "out", kind = "stream", help = "stdout from this terminal block" },
+  { id = "status", kind = "status", help = "exit status of this terminal block" },
+]
+
+[bash]
+run = "{code}"
+
+[ui]
+frame = true
+badge = "sub-grid"
+
+[[ui.control]]
+field = "code"
+label = "command"
+widget = "text"
+default = ""
+help = "original terminal command / pipe chain"
+
+[[ui.control]]
+field = "pure_override"
+label = "allow live preview"
+widget = "switch"
+default = false
+help = "allow live re-execution when switched from PINNED to LIVE"
+
+[exit]
+0 = { means = "ok", failed = false }

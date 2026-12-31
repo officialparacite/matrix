@@ -161,13 +161,16 @@ export class OverlayView extends View {
       }
     }
 
-    // 4. Dragged palette ghost card (LIVE grid-snapped; inset accent pill matching canvas cards!)
-    if (drag?.kind === "palette" && drag.moved && drag.sy >= 0) {
+    // 4. Dragged palette or Terminal Block ghost card (LIVE grid-snapped!)
+    if ((drag?.kind === "palette" || drag?.kind === "term_block") && drag.moved && drag.sy >= 0) {
       const z = h.camera.zoom;
-      const node = drag.paletteNode;
+      const isBlk = drag.kind === "term_block";
+      const node = isBlk
+        ? { name: `Block #${drag.termBlock.id}`, family: "blocks", summary: drag.termBlock.cmd, node_type: "block" }
+        : drag.paletteNode;
       const famCol = familyColor(node.family);
-      const gwU = node.node_type === "probe" ? 22 : node.mini_widget === "frame" || node.node_type === "script" ? 18 : 16;
-      const ghU = node.node_type === "probe" ? 13 : node.mini_widget === "frame" || node.node_type === "script" ? 10 : 9;
+      const gwU = isBlk ? 18 : node.node_type === "probe" ? 22 : node.mini_widget === "frame" || node.node_type === "script" ? 18 : 16;
+      const ghU = isBlk ? 10 : node.node_type === "probe" ? 13 : node.mini_widget === "frame" || node.node_type === "script" ? 10 : 9;
       const gwPx = Math.round(gwU * GRID_UNIT * z);
       const ghPx = Math.round(ghU * GRID_UNIT * z);
       const pos = drag.snapGx != null
@@ -586,7 +589,7 @@ export class OverlayView extends View {
         .on_window_mouse_up("left", (ev, cx) => h.onStageWindowUp(ev, cx))
         .on_window_mouse_up("middle", (ev, cx) => h.onStageWindowUp(ev, cx))
         .on_window_mouse_up("right", (ev, cx) => h.onStageWindowUp(ev, cx));
-      if (drag.kind === "pan" || drag.kind === "node" || drag.kind === "palette") root = root.cursor_grabbing();
+      if (drag.kind === "pan" || drag.kind === "node" || drag.kind === "palette" || drag.kind === "term_block") root = root.cursor_grabbing();
       else if (drag.kind === "resize_inspector") root = root.cursor_col_resize();
     }
 

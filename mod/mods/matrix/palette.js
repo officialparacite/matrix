@@ -5,9 +5,11 @@
 //   - Hardware-styled miniature cards with labeled ports + modal delete trigger (`×`)
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
+import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, VIOLET, RED,
+  MATRIX_TERM_BLOCKS_KEY,
   sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META, safeText, truncate,
 } from "./theme.js";
 
@@ -27,22 +29,33 @@ export class PaletteView extends View {
     const query = (h?.paletteQuery || "").trim().toLowerCase();
     const editingSearch = h?.textEdit?.kind === "palette_search";
 
+    const termBlocksPkg = shared(MATRIX_TERM_BLOCKS_KEY);
+    const termBlocks = Array.isArray(termBlocksPkg?.blocks) ? termBlocksPkg.blocks : [];
+
     let cards = [];
-    if (activeCat === "all" || query.length > 0) {
-      for (let i = 0; i < cats.length; i++) {
-        const list = cats[i].nodes || [];
-        for (let j = 0; j < list.length; j++) cards.push(list[j]);
-      }
+    let blockCards = [];
+    if (activeCat === "blocks" && query.length === 0) {
+      blockCards = [...termBlocks].reverse();
     } else {
-      const found = cats.find(c => c.id === activeCat);
-      cards = found ? (found.nodes || []) : [];
+      if (activeCat === "all" || query.length > 0) {
+        for (let i = 0; i < cats.length; i++) {
+          const list = cats[i].nodes || [];
+          for (let j = 0; j < list.length; j++) cards.push(list[j]);
+        }
+      } else {
+        const found = cats.find(c => c.id === activeCat);
+        cards = found ? (found.nodes || []) : [];
+      }
+      if (query.length > 0) {
+        cards = cards.filter(n => matchesQuery(n, query));
+        blockCards = [...termBlocks]
+          .reverse()
+          .filter(tb => (`block #${tb.id} ${tb.cmd} ${tb.cwd || ""}`).toLowerCase().includes(query));
+      }
     }
 
-    if (query.length > 0) {
-      cards = cards.filter(n => matchesQuery(n, query));
-    }
-
-    const totalContentW = cards.length > 0 ? cards.length * CARD_W + (cards.length - 1) * CARD_GAP + 20 : 0;
+    const totalItems = blockCards.length + cards.length;
+    const totalContentW = totalItems > 0 ? totalItems * CARD_W + (totalItems - 1) * CARD_GAP + 20 : 0;
     const maxScrollX = Math.max(0, totalContentW - Math.max(200, this.shelfW));
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
     if (scrollX !== (h.paletteScrollX || 0)) h.paletteScrollX = scrollX;
@@ -137,8 +150,11 @@ export class PaletteView extends View {
           )
       );
 
-    // Clean 3-column x 3-row category selector (9 real categories, zero overflow!)
-    const gridItems = [{ id: "all", label: "All", count: countAllNodes(cats), color: CYAN }];
+    // Clean 5-column x 2-row category selector (All + Blocks + 8 primitive categories = 10 crisp pills!)
+    const gridItems = [
+      { id: "all", label: "All", count: countAllNodes(cats), color: CYAN },
+      { id: "blocks", label: "Blocks", count: termBlocks.length, color: AMBER },
+    ];
     for (let i = 0; i < cats.length; i++) {
       const c = cats[i];
       gridItems.push({
@@ -150,22 +166,22 @@ export class PaletteView extends View {
     }
 
     const catPanel = v_flex()
-      .w(348)
+      .w(418)
       .h_full()
       .flex_none()
       .p(9)
-      .gap(7)
+      .gap(8)
       .justify_center()
       .border_r(1)
       .border_color(BORDER)
       .overflow_hidden();
 
-    for (let r = 0; r < Math.ceil(gridItems.length / 3); r++) {
-      const rowEl = h_flex().gap(6).w_full();
-      for (let c = 0; c < 3; c++) {
-        const item = gridItems[r * 3 + c];
+    for (let r = 0; r < Math.ceil(gridItems.length / 5); r++) {
+      const rowEl = h_flex().gap(5).w_full();
+      for (let c = 0; c < 5; c++) {
+        const item = gridItems[r * 5 + c];
         if (!item) {
-          rowEl.child(div().flex_1().h(34));
+          rowEl.child(div().flex_1().h(46));
           continue;
         }
         const selected = !query && activeCat === item.id;
@@ -174,13 +190,13 @@ export class PaletteView extends View {
             .id(`mx-cat-${item.id}`)
             .flex_1()
             .min_w(0)
-            .h(34)
-            .px(8)
-            .rounded(5)
+            .h(46)
+            .px(7)
+            .rounded(6)
             .flex()
-            .items_center()
-            .justify_between()
-            .gap(4)
+            .flex_col()
+            .justify_center()
+            .gap(2)
             .overflow_hidden()
             .bg(selected ? alpha(item.color, 0.2) : "#111b15")
             .border(1)
@@ -191,18 +207,16 @@ export class PaletteView extends View {
             })
             .child(
               div()
-                .flex_1()
-                .min_w(0)
+                .w_full()
                 .truncate()
-                .text_size(12.5)
-                .font_weight(selected ? 600 : 500)
+                .text_size(12)
+                .font_weight(selected ? 700 : 500)
                 .text_color(selected ? WHITE : FG)
                 .child(item.label)
             )
             .child(
               div()
-                .flex_none()
-                .text_size(11.5)
+                .text_size(10.5)
                 .text_color(selected ? item.color : DIM)
                 .child(String(item.count))
             )
@@ -219,6 +233,9 @@ export class PaletteView extends View {
       .items_center()
       .gap(CARD_GAP);
 
+    for (let i = 0; i < blockCards.length; i++) {
+      track.child(this.renderTermBlockCard(blockCards[i]));
+    }
     for (let i = 0; i < cards.length; i++) {
       track.child(this.renderMiniCard(cards[i]));
     }
@@ -245,7 +262,7 @@ export class PaletteView extends View {
         cx.notify();
       });
 
-    if (cards.length === 0) {
+    if (totalItems === 0) {
       shelf.child(
         div()
           .size_full()
@@ -256,7 +273,13 @@ export class PaletteView extends View {
             div()
               .text_size(13.5)
               .text_color(MUTED)
-              .child(query ? `No modules matching "${safeText(h.paletteQuery)}" — try cat, echo, grep, sed, sort, head, var=, if, for, while, find.` : "No modules in this category.")
+              .child(
+                activeCat === "blocks"
+                  ? "Run any command in the terminal to pull its Block here as a draggable Sub-Grid node."
+                  : query
+                    ? `No modules matching "${safeText(h.paletteQuery)}" — try cat, echo, grep, sed, sort, head, var=, if, for, while, find.`
+                    : "No modules in this category."
+              )
           )
       );
     } else {
@@ -306,6 +329,112 @@ export class PaletteView extends View {
           .overflow_hidden()
           .child(catPanel)
           .child(shelf)
+      );
+  }
+
+  renderTermBlockCard(tb) {
+    const h = this.host;
+    const rc = Number(tb.exit_code ?? 0);
+    const rcCol = rc === 0 ? GREEN : RED;
+    const cwdShort = shortDir(tb.cwd || "");
+    return v_flex()
+      .id(`mx-pal-blk-${tb.id}`)
+      .w(CARD_W)
+      .h(124)
+      .flex_none()
+      .rounded(10)
+      .bg(CARD_BG)
+      .border(1)
+      .border_color(alpha(AMBER, 0.55))
+      .overflow_hidden()
+      .cursor_grab()
+      .on_mouse_down("left", (ev, cx) => {
+        h.startTerminalBlockDrag(tb, ev, cx);
+      })
+      .child(
+        div()
+          .w_full()
+          .px(11)
+          .pt(6)
+          .pb(2)
+          .flex_none()
+          .child(div().w_full().h(3).rounded_full().bg(AMBER))
+      )
+      .child(
+        h_flex()
+          .w_full()
+          .h(28)
+          .px(10)
+          .gap(6)
+          .items_center()
+          .justify_between()
+          .border_b(1)
+          .border_color(BORDER_SUBTLE)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(14)
+              .font_weight(700)
+              .text_color(WHITE)
+              .child(`Block #${tb.id}`)
+          )
+          .child(
+            div()
+              .flex_none()
+              .px(6)
+              .py(1.5)
+              .rounded(4)
+              .bg(alpha(rcCol, 0.16))
+              .text_size(10.5)
+              .font_weight(600)
+              .text_color(rcCol)
+              .child(`rc ${rc}`)
+          )
+      )
+      .child(
+        div()
+          .w_full()
+          .px(10)
+          .pt(5)
+          .text_size(12)
+          .text_color(CYAN)
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .child(truncate(tb.cmd || "", 24))
+      )
+      .child(
+        h_flex()
+          .flex_1()
+          .w_full()
+          .mx(7)
+          .mb(7)
+          .mt(4)
+          .px(7)
+          .rounded(6)
+          .bg(INPUT_BG)
+          .border(1)
+          .border_color(BORDER_SUBTLE)
+          .items_center()
+          .justify_between()
+          .gap(6)
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(11)
+              .text_color(MUTED)
+              .child(truncate(cwdShort, 16))
+          )
+          .child(
+            div()
+              .flex_none()
+              .text_size(11)
+              .text_color(AMBER)
+              .child(`${tb.total_lines || 0} ln`)
+          )
       );
   }
 
@@ -498,4 +627,12 @@ function countAllNodes(cats) {
   let n = 0;
   for (let i = 0; i < cats.length; i++) n += (cats[i].nodes || []).length;
   return n;
+}
+
+function shortDir(p) {
+  const s = String(p || "");
+  const h = home?.() || "";
+  if (h && s === h) return "~";
+  if (h && s.startsWith(h + "/")) return "~" + s.slice(h.length);
+  return s;
 }

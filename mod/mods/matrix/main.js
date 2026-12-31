@@ -765,6 +765,53 @@ export default class MatrixView extends View {
     this.notifyOverlayOnly(cx);
   }
 
+  startTerminalBlockDrag(termBlock, ev, cx) {
+    this.commitActiveTextEdit(cx);
+    this.focusSelf(cx);
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "term_block",
+      termBlock,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      sx: -100,
+      sy: -100,
+      snapGx: null,
+      snapGy: null,
+      moved: false,
+      highlight: null,
+      livePositions: null,
+      lastSnapKey: "",
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
+  dropTerminalBlockWithSnapshot(tb, gx, gy, cx) {
+    cx.spawn(async c => {
+      let sp = tb.spool_path || null;
+      if (!sp && tb.terminal && tb.id != null) {
+        try {
+          const cometBin = `${home()}/.local/bin/comet-core`;
+          const res = await exec(cometBin, ["block-snapshot", "--terminal", String(tb.terminal), "--id", String(tb.id)], { timeout: 2500 });
+          if (res?.code === 0 && res.stdout?.trim()) {
+            const ans = safeJson(res.stdout.trim());
+            if (ans?.kind === "block_snapshot" && ans.path) sp = ans.path;
+          }
+        } catch (_) {}
+      }
+      if (!this.alive) return;
+      await this.dispatchCmdAwait({
+        op: "drop_terminal_block",
+        block_id: Number(tb.id || 0),
+        cmd: String(tb.cmd || ""),
+        cwd: String(tb.cwd || this.graph?.cwd || home() || "."),
+        spool_path: sp,
+        gx,
+        gy,
+      }, c);
+    });
+  }
+
   startNodeDrag(node, ev, cx) {
     this.commitActiveTextEdit(cx);
     this.focusSelf(cx);
@@ -1200,6 +1247,40 @@ export default class MatrixView extends View {
       return;
     }
 
+    if (d.kind === "term_block") {
+      const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
+      if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
+      d.sx = sp.x;
+      d.sy = sp.y;
+      if (d.moved && sp.y >= 0 && sp.x >= 0) {
+        this.autoPanNearEdge(sp, cx);
+        const wpt = screenToWorld(sp.x, sp.y, this.camera);
+        d.snapGx = snapGridUnits((wpt.x - (18 * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
+        d.snapGy = snapGridUnits((wpt.y - (10 * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
+        const pushMap = previewCollisionShifts(this.graph, [{ id: -1, gx: d.snapGx, gy: d.snapGy, gw: 18, gh: 10 }]);
+        const live = new Map();
+        for (const [nid, sh] of pushMap.entries()) {
+          live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
+        }
+        d.livePositions = live.size > 0 ? live : null;
+        const snapKey = `tb:${d.snapGx}:${d.snapGy}:${live.size}`;
+        if (snapKey !== d.lastSnapKey) {
+          d.lastSnapKey = snapKey;
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        }
+      } else {
+        d.snapGx = null;
+        d.snapGy = null;
+        if (d.livePositions) {
+          d.livePositions = null;
+          d.lastSnapKey = "";
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        }
+      }
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
     if (d.kind === "palette") {
       const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
       if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
@@ -1335,6 +1416,36 @@ export default class MatrixView extends View {
       if (d.moved && (d.hitWireIds || []).length > 0) {
         this.dispatchCmd({ op: "delete_selection", node_ids: [], wire_ids: d.hitWireIds }, cx);
       }
+      return;
+    }
+
+    if (d.kind === "term_block") {
+      let gx = 2;
+      let gy = 2;
+      if (d.moved && d.snapGx != null && d.snapGy != null) {
+        gx = d.snapGx;
+        gy = d.snapGy;
+      } else {
+        const nodes = this.graph?.nodes || [];
+        if (nodes.length === 0) {
+          const c = screenToWorld((this.canvasSize.w || 960) / 2, (this.canvasSize.h || 520) / 2, this.camera);
+          gx = snapGridUnits((c.x - 9 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+          gy = snapGridUnits((c.y - 5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+        } else {
+          let maxRight = -Infinity;
+          let refY = nodes[0].gy;
+          for (let i = 0; i < nodes.length; i++) {
+            const r = nodes[i].gx + (nodes[i].gw || 16) + 4;
+            if (r > maxRight) {
+              maxRight = r;
+              refY = nodes[i].gy;
+            }
+          }
+          gx = maxRight;
+          gy = refY;
+        }
+      }
+      this.dropTerminalBlockWithSnapshot(d.termBlock, gx, gy, cx);
       return;
     }
 

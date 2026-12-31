@@ -742,4 +742,117 @@ echo "done"
         assert!(!v3.nodes.iter().find(|n| n.id == n1.id).unwrap().bypassed);
         assert!(!v3.nodes.iter().find(|n| n.id == n2.id).unwrap().bypassed);
     }
+
+    #[test]
+    fn terminal_block_subgrid_pinned_live_cwd_wrap_and_split() {
+        let tmp = format!("/tmp/matrix-blk-subgrid-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let spool = format!("{tmp}/spool.txt");
+        std::fs::write(&spool, "cached_alpha\ncached_beta\n").unwrap();
+        let live_file = format!("{tmp}/live.txt");
+        std::fs::write(&live_file, "live_gamma\n").unwrap();
+
+        let (mut sess, mut reg) = make_sess("", false);
+        let mut probs = Vec::new();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropTerminalBlock {
+                block_id: 42,
+                cmd: "cat live.txt | grep -i gamma".into(),
+                cwd: tmp.clone(),
+                spool_path: Some(spool.clone()),
+                gx: 2,
+                gy: 2,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(probs.is_empty());
+
+        // 1. Default PINNED mode serves cached spool instantly!
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let bn = v1.nodes.iter().find(|n| n.node_type == "block").expect("block node");
+        assert_eq!(bn.name, "Block #42");
+        assert_eq!(bn.source_mode.as_deref(), Some("pinned"));
+        assert_eq!(bn.block_cwd.as_deref(), Some(tmp.as_str()));
+        assert!(bn.can_split);
+        let bsc1 = v1.scopes.get(&bn.id).expect("pinned block scope");
+        assert!(bsc1.pinned);
+        assert_eq!(bsc1.out_head, vec!["cached_alpha", "cached_beta"]);
+        // Exported bash ALWAYS emits the real command!
+        assert_eq!(v1.bash, "cat live.txt | grep -i gamma");
+
+        // 2. Flip to LIVE mode -> re-executes live command in block's `cwd`!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField {
+                node_id: bn.id,
+                field: "source_mode".into(),
+                value: Value::String("live".into()),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        let bsc2 = v2.scopes.get(&bn.id).expect("live block scope");
+        assert!(!bsc2.pinned);
+        assert_eq!(bsc2.out_head, vec!["live_gamma"]);
+
+        // 3. Toggle `wrap_cwd` -> emits `( cd '...' && ... )`, and `scope_mode = "group"` -> `{ ...; }`!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField {
+                node_id: bn.id,
+                field: "wrap_cwd".into(),
+                value: Value::Bool(true),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        assert!(v3.bash.starts_with(&format!("( cd {tmp} && ")), "wrap_cwd bash={}", v3.bash);
+
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField {
+                node_id: bn.id,
+                field: "wrap_cwd".into(),
+                value: Value::Bool(false),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField {
+                node_id: bn.id,
+                field: "scope_mode".into(),
+                value: Value::String("group".into()),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v4 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v4.bash, "{ cat live.txt | grep -i gamma; }");
+
+        // 4. Split / Dive In explodes the Block Sub-Grid into `read-file -> keep-lines`!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SplitScript { node_id: bn.id },
+            &mut probs,
+        )
+        .unwrap();
+        let v5 = build_view(&sess, &reg, Vec::new());
+        let types: Vec<&str> = v5.nodes.iter().map(|n| n.node_type.as_str()).collect();
+        assert!(types.contains(&"read-file") && types.contains(&"keep-lines"), "types={types:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }
