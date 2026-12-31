@@ -7,7 +7,7 @@ import { h_flex, v_flex } from "gpui-base";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, PINK,
-  EFFECT_META, sigColor, familyColor, alpha,
+  EFFECT_META, sigColor, familyColor, alpha, formatBytes,
 } from "./theme.js";
 
 export class InspectorView extends View {
@@ -393,29 +393,37 @@ export class InspectorView extends View {
       col.child(pbox);
     }
 
-    // Live Scopes
+    // Live Scopes (stdout + stderr + exit code + bytes + ms)
     if (scope) {
-      const statusCol = scope.pinned ? CYAN : node.effect === "changes" ? ORANGE : GREEN;
+      const hasErr = Boolean(scope.stderr_head?.length) || (scope.exit_code != null && scope.exit_code !== 0);
+      const statusCol = scope.pinned ? CYAN : node.effect === "changes" ? ORANGE : hasErr ? RED : GREEN;
+      const metaBits = [];
+      if (scope.exit_code != null) metaBits.push(`exit ${scope.exit_code}`);
+      if (scope.out_bytes > 0) metaBits.push(formatBytes(scope.out_bytes));
+      if (scope.duration_ms != null) metaBits.push(`${scope.duration_ms}ms`);
       col.child(
         v_flex()
           .p(10)
           .rounded(8)
           .bg(CARD_BG)
           .border(1)
-          .border_color(BORDER_SUBTLE)
+          .border_color(hasErr ? alpha(RED, 0.55) : BORDER_SUBTLE)
           .gap(6)
           .child(
             h_flex()
               .justify_between()
               .items_center()
               .child(div().text_size(10.5).font_weight(700).text_color(MUTED).child("LIVE SCOPE"))
-              .child(div().text_size(10.5).text_color(statusCol).child(scope.status_text || ""))
+              .child(div().text_size(10.5).font_weight(600).text_color(statusCol).child(metaBits.join(" · ") || scope.status_text || ""))
           )
-          .when(scope.in_lines > 0, el =>
-            el.child(this.renderScopeBlock(`stdin (${scope.in_lines} lines)`, scope.in_head || [], CYAN))
+          .when((scope.stderr_head || []).length > 0, el =>
+            el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6))
           )
           .when(scope.out_lines > 0, el =>
-            el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN))
+            el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN, 10))
+          )
+          .when(scope.in_lines > 0 && node.node_type !== "probe", el =>
+            el.child(this.renderScopeBlock(`stdin (${scope.in_lines} lines)`, scope.in_head || [], CYAN, 4))
           )
       );
     }
@@ -628,8 +636,8 @@ export class InspectorView extends View {
       );
   }
 
-  renderScopeBlock(title, lines, col) {
-    const shown = lines.slice(0, 5);
+  renderScopeBlock(title, lines, col, maxRows = 6) {
+    const shown = lines.slice(0, maxRows);
     const box = v_flex()
       .w_full()
       .p(8)
@@ -637,10 +645,10 @@ export class InspectorView extends View {
       .bg(INPUT_BG)
       .border(1)
       .border_color(BORDER_SUBTLE)
-      .gap(3)
+      .gap(2)
       .child(div().text_size(10.5).font_weight(700).text_color(col).child(title));
     for (let i = 0; i < shown.length; i++) {
-      box.child(div().text_size(11).text_color(FG).child(truncate(shown[i], 42)));
+      box.child(div().text_size(11).text_color(col === RED ? RED : FG).child(truncate(shown[i], 46)));
     }
     return box;
   }
@@ -651,8 +659,96 @@ export class InspectorView extends View {
     const bash = g?.bash || "";
     const guard = g?.guard_rail;
     const probs = g?.problems || [];
+    const nodes = g?.nodes || [];
+    const scopes = g?.scopes || {};
 
     const col = v_flex().w_full().gap(10);
+
+    // Pick best live output monitor target (any Scope/probe first, else rightmost evaluated sink!)
+    let monitorNode = nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
+    if (!monitorNode) {
+      let bestX = -Infinity;
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        const sc = scopes[n.id] || scopes[String(n.id)];
+        if (sc && (sc.out_lines > 0 || (sc.stderr_head || []).length > 0 || sc.exit_code != null)) {
+          if (n.gx >= bestX) {
+            bestX = n.gx;
+            monitorNode = n;
+          }
+        }
+      }
+    }
+    const monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
+    const monErr = Boolean(monScope?.stderr_head?.length) || (monScope?.exit_code != null && monScope.exit_code !== 0);
+
+    col.child(
+      v_flex()
+        .p(10)
+        .rounded(8)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(monErr ? alpha(RED, 0.55) : monScope ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
+        .gap(6)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .child(
+              h_flex()
+                .items_center()
+                .gap(6)
+                .child(div().w(7).h(7).rounded_full().bg(monErr ? RED : monScope ? GREEN : DIM))
+                .child(div().text_size(11).font_weight(700).text_color(CYAN).child("LIVE OUTPUT"))
+                .when(Boolean(monitorNode), el =>
+                  el.child(div().text_size(10).text_color(MUTED).child(`(${monitorNode.name})`))
+                )
+            )
+            .child(
+              div()
+                .id("mx-insp-drop-scope")
+                .px(7)
+                .py(2)
+                .rounded(4)
+                .bg(alpha(CYAN, 0.16))
+                .border(1)
+                .border_color(alpha(CYAN, 0.5))
+                .text_size(10)
+                .font_weight(600)
+                .text_color(CYAN)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.dropScopeQuick(cx);
+                })
+                .child("+ Scope")
+            )
+        )
+        .when(Boolean(monScope && (monScope.stderr_head || []).length > 0), el =>
+          el.child(this.renderScopeBlock("stderr", monScope.stderr_head || [], RED, 4))
+        )
+        .when(Boolean(monScope && monScope.out_lines > 0), el =>
+          el.child(
+            this.renderScopeBlock(
+              `${monScope.out_lines} lines · ${formatBytes(monScope.out_bytes || 0)}${monScope.exit_code != null ? ` · exit ${monScope.exit_code}` : ""}`,
+              monScope.out_head || [],
+              GREEN,
+              8
+            )
+          )
+        )
+        .when(!monScope || (monScope.out_lines === 0 && (monScope.stderr_head || []).length === 0), el =>
+          el.child(
+            div()
+              .px(8)
+              .py(7)
+              .rounded(5)
+              .bg(INPUT_BG)
+              .text_size(11)
+              .text_color(DIM)
+              .child(monScope ? (monScope.status_text || "No stdout yet") : "Add echo / cat / find / grep or drop a Scope node to watch live output.")
+          )
+        )
+    );
 
     col.child(
       v_flex()
@@ -672,7 +768,7 @@ export class InspectorView extends View {
             .border_color(BORDER_SUBTLE)
             .text_size(11.5)
             .text_color(bash ? CYAN : DIM)
-            .child(bash ? truncate(bash, 300) : "(add modules or press 'a' to paste bash)")
+            .child(bash ? truncate(bash, 300) : "(double-click canvas or press 'a' to paste bash)")
         )
     );
 
@@ -707,34 +803,18 @@ export class InspectorView extends View {
 
     col.child(
       v_flex()
-        .p(11)
-        .rounded(8)
-        .bg(CARD_BG)
-        .border(1)
-        .border_color(BORDER_SUBTLE)
-        .gap(5)
-        .child(div().text_size(11).font_weight(700).text_color(MUTED).child("NAVIGATION (BITWIG GRID)"))
-        .child(div().text_size(11).text_color(FG).child("• Wheel = scroll vertical · Alt+Wheel = horizontal"))
-        .child(div().text_size(11).text_color(FG).child("• Ctrl+Wheel = zoom (15%–300%, sharper grid!)"))
-        .child(div().text_size(11).text_color(FG).child("• Middle or Alt/Shift+Drag = 2D hand pan"))
-        .child(div().text_size(11).text_color(FG).child("• LMB Drag = select nodes OR wires-only"))
-        .child(div().text_size(11).text_color(FG).child("• Ctrl+Drag input jack = unplug / re-route"))
-        .child(div().text_size(11).text_color(FG).child("• Wheel over palette = scroll modules ↔"))
-    );
-
-    col.child(
-      v_flex()
-        .p(11)
+        .p(10)
         .rounded(8)
         .bg(CARD_BG)
         .border(1)
         .border_color(BORDER_SUBTLE)
         .gap(4)
-        .child(div().text_size(11).font_weight(700).text_color(MUTED).child("NODE TAGS"))
-        .child(div().text_size(10.5).text_color(GREEN).child("pure — safe stdin→stdout; auto-previews live"))
-        .child(div().text_size(10.5).text_color(CYAN).child("reads / pinned — reads disk or frozen block output"))
-        .child(div().text_size(10.5).text_color(ORANGE).child("writes — modifies files; preview safely paused"))
-        .child(div().text_size(10.5).text_color(AMBER).child("script — arbitrary bash; preview off by default"))
+        .child(div().text_size(11).font_weight(700).text_color(MUTED).child("BITWIG ERGONOMICS"))
+        .child(div().text_size(10.5).text_color(FG).child("• Double-click canvas / drop wire = Quick-Add"))
+        .child(div().text_size(10.5).text_color(FG).child("• Drop module onto wire = auto-splice in"))
+        .child(div().text_size(10.5).text_color(FG).child("• Right-drag wires = knife cutter ✂"))
+        .child(div().text_size(10.5).text_color(FG).child("• Arrows = nudge · Ctrl+D = duplicate"))
+        .child(div().text_size(10.5).text_color(FG).child("• Wheel / Alt+Wheel / Ctrl+Wheel = pan & zoom"))
     );
 
     return col;

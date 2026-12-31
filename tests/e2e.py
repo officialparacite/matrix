@@ -34,7 +34,7 @@ def test_doctor_and_nodes():
     cats = json.loads(subprocess.check_output([MATRIX_BIN, "nodes"], text=True))
     all_ids = {n["node_type"] for c in cats for n in c["nodes"]}
     for need in (
-        "read-file", "print", "save-copy",
+        "read-file", "print", "save-copy", "probe",
         "keep-lines", "replace-text", "sort-lines", "take-lines", "count-lines",
         "set-var", "if-cond", "and-then", "or-else",
         "for-each", "while-lines", "find-files", "make-dir",
@@ -43,7 +43,7 @@ def test_doctor_and_nodes():
         assert need in all_ids, f"missing starter node {need} in {all_ids}"
     cat_ids = [c["id"] for c in cats]
     assert cat_ids == ["io", "text", "variables", "conditions", "loops", "files", "shell", "yours"], f"unexpected categories: {cat_ids}"
-    print("[PASS] doctor & 8 programmatic categories / 18 primitive blocks")
+    print("[PASS] doctor & 8 programmatic categories / 19 primitive blocks (incl. Scope)")
 
 
 def test_law1_and_law2_real_bash(tmp):
@@ -388,6 +388,39 @@ def test_huge_script_and_factory_reset(tmp):
     print("[PASS] huge script import (heredocs, || true, port parity, zero overlap) & factory override + reset")
 
 
+def test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp):
+    sid = f"e2e-scope-{os.getpid()}"
+    # Scratch pipeline with NO pinned spool -> live preview runs automatically!
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "scratch",
+        "cwd": tmp,
+        "cmd": "echo live_oscilloscope_ok | grep -i oscilloscope",
+        "start_collapsed": False,
+    })
+    grep_n = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    gsc = v["scopes"].get(str(grep_n["id"]))
+    assert gsc and gsc["out_lines"] == 1 and gsc["out_head"][0] == "live_oscilloscope_ok", gsc
+
+    # Drag-to-Insert Scope (`probe`) directly onto the wire between echo -> grep!
+    w_id = v["wires"][0]["id"]
+    v = run_cmd(sid, {"op": "insert_node_on_wire", "node_type": "probe", "wire_id": w_id, "gx": 10, "gy": 2})
+    probe_n = next(n for n in v["nodes"] if n["node_type"] == "probe")
+    psc = v["scopes"].get(str(probe_n["id"]))
+    assert psc and psc["out_lines"] == 1 and psc["out_bytes"] >= 20, psc
+    # Zero bash overhead: Scope does NOT pollute generated bash!
+    assert v["bash"] == "echo live_oscilloscope_ok | grep -i oscilloscope", v["bash"]
+
+    # Auto-push + Arrow nudge (`move_nodes`) + Ctrl+D (`duplicate_selection`)
+    v = run_cmd(sid, {"op": "move_nodes", "moves": [[probe_n["id"], probe_n["gx"] + 2, probe_n["gy"]]]})
+    before_n = len(v["nodes"])
+    v = run_cmd(sid, {"op": "duplicate_selection", "node_ids": [probe_n["id"]]})
+    assert len(v["nodes"]) == before_n + 1
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Scope oscilloscope, live scratch preview, wire-insert, auto-push, nudge & duplicate")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -397,6 +430,7 @@ def main():
         test_script_node_and_for_each_and_save_node(tmp)
         test_logic_nodes_and_negative_coords(tmp)
         test_huge_script_and_factory_reset(tmp)
+        test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

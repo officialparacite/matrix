@@ -154,6 +154,7 @@ pub fn apply_in_memory(
                 fields: reg.default_fields(&node_type),
                 span: None,
             });
+            resolve_collisions(&mut sess.graph, &[nid], reg);
             sess.graph.dirty_topology = true;
         }
 
@@ -250,6 +251,7 @@ pub fn apply_in_memory(
                     }
                 }
             }
+            resolve_collisions(&mut sess.graph, &[new_id], reg);
             sess.graph.dirty_topology = true;
         }
 
@@ -263,8 +265,161 @@ pub fn apply_in_memory(
                         n2.gx = cx;
                         n2.gy = cy;
                     }
+                    resolve_collisions(&mut sess.graph, &[node_id], reg);
                 }
             }
+        }
+
+        MatrixCommand::MoveNodes { moves } => {
+            if moves.is_empty() {
+                return Ok(());
+            }
+            sess.push_undo();
+            let mut moved_ids = Vec::new();
+            for (nid, gx, gy) in moves {
+                if let Some(n) = sess.graph.node_mut(nid) {
+                    n.gx = gx.clamp(-10000, 10000);
+                    n.gy = gy.clamp(-10000, 10000);
+                    moved_ids.push(nid);
+                }
+            }
+            if !moved_ids.is_empty() {
+                resolve_collisions(&mut sess.graph, &moved_ids, reg);
+            }
+        }
+
+        MatrixCommand::InsertNodeOnWire {
+            node_type,
+            wire_id,
+            gx: drop_gx,
+            gy: drop_gy,
+        } => {
+            if reg.get(&node_type).is_none() {
+                return Err(format!("unknown node type '{node_type}'"));
+            }
+            let Some(wire) = sess.graph.wires.iter().find(|w| w.id == wire_id).cloned() else {
+                return Err(format!("wire {wire_id} not found"));
+            };
+            let ni = default_in_port(&node_type, reg)
+                .ok_or_else(|| format!("'{node_type}' has no input port to splice onto a wire"))?;
+            let no = default_out_port(&node_type, reg)
+                .ok_or_else(|| format!("'{node_type}' has no output port to splice onto a wire"))?;
+
+            let from_pos = sess.graph.node(wire.from_node).map(|n| (n.gx, n.gy)).unwrap_or((2, 2));
+            let to_pos = sess.graph.node(wire.to_node).map(|n| (n.gx, n.gy)).unwrap_or((24, 2));
+            let gx = drop_gx.unwrap_or((from_pos.0 + to_pos.0) / 2).clamp(-10000, 10000);
+            let gy = drop_gy.unwrap_or((from_pos.1 + to_pos.1) / 2).clamp(-10000, 10000);
+
+            sess.push_undo();
+            let new_id = sess.graph.alloc_node_id();
+            sess.graph.nodes.push(GraphNode {
+                id: new_id,
+                node_type: node_type.clone(),
+                gx,
+                gy,
+                fields: reg.default_fields(&node_type),
+                span: None,
+            });
+            // Split wire `from -> to` into `from -> new -> to`
+            sess.graph.wires.retain(|w| w.id != wire_id);
+            add_wire_checked(&mut sess.graph, wire.from_node, &wire.from_port, new_id, &ni, reg, problems);
+            add_wire_checked(&mut sess.graph, new_id, &no, wire.to_node, &wire.to_port, reg, problems);
+            resolve_collisions(&mut sess.graph, &[new_id], reg);
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::MoveNodeOntoWire {
+            node_id,
+            wire_id,
+            gx: drop_gx,
+            gy: drop_gy,
+        } => {
+            let Some(wire) = sess.graph.wires.iter().find(|w| w.id == wire_id).cloned() else {
+                return Err(format!("wire {wire_id} not found"));
+            };
+            if wire.from_node == node_id || wire.to_node == node_id {
+                return Ok(());
+            }
+            let ntype = sess
+                .graph
+                .node(node_id)
+                .map(|n| n.node_type.clone())
+                .ok_or("node not found")?;
+            let Some(ni) = default_in_port(&ntype, reg) else {
+                return Ok(());
+            };
+            let Some(no) = default_out_port(&ntype, reg) else {
+                return Ok(());
+            };
+            sess.push_undo();
+            bridge_and_detach_node(&mut sess.graph, node_id);
+            if let Some(n) = sess.graph.node_mut(node_id) {
+                if let (Some(x), Some(y)) = (drop_gx, drop_gy) {
+                    n.gx = x.clamp(-10000, 10000);
+                    n.gy = y.clamp(-10000, 10000);
+                }
+            }
+            sess.graph.wires.retain(|w| w.id != wire_id);
+            add_wire_checked(&mut sess.graph, wire.from_node, &wire.from_port, node_id, &ni, reg, problems);
+            add_wire_checked(&mut sess.graph, node_id, &no, wire.to_node, &wire.to_port, reg, problems);
+            resolve_collisions(&mut sess.graph, &[node_id], reg);
+            sess.graph.dirty_topology = true;
+        }
+
+        MatrixCommand::DuplicateSelection { node_ids } => {
+            if node_ids.is_empty() {
+                return Ok(());
+            }
+            let nset: HashSet<u32> = node_ids.iter().copied().collect();
+            let origs: Vec<GraphNode> = sess
+                .graph
+                .nodes
+                .iter()
+                .filter(|n| nset.contains(&n.id))
+                .cloned()
+                .collect();
+            if origs.is_empty() {
+                return Ok(());
+            }
+            sess.push_undo();
+            let mut id_map = HashMap::new();
+            let mut new_ids = Vec::new();
+            for n in &origs {
+                let nid = sess.graph.alloc_node_id();
+                id_map.insert(n.id, nid);
+                new_ids.push(nid);
+                sess.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: n.node_type.clone(),
+                    gx: (n.gx + 4).clamp(-10000, 10000),
+                    gy: (n.gy + 12).clamp(-10000, 10000),
+                    fields: n.fields.clone(),
+                    span: None,
+                });
+            }
+            let internal_wires: Vec<GraphWire> = sess
+                .graph
+                .wires
+                .iter()
+                .filter(|w| nset.contains(&w.from_node) && nset.contains(&w.to_node))
+                .cloned()
+                .collect();
+            for w in internal_wires {
+                if let (Some(&f), Some(&t)) = (id_map.get(&w.from_node), id_map.get(&w.to_node)) {
+                    let wid = sess.graph.alloc_wire_id();
+                    sess.graph.wires.push(GraphWire {
+                        id: wid,
+                        from_node: f,
+                        from_port: w.from_port,
+                        to_node: t,
+                        to_port: w.to_port,
+                        kind: w.kind,
+                        role: w.role,
+                    });
+                }
+            }
+            resolve_collisions(&mut sess.graph, &new_ids, reg);
+            sess.graph.dirty_topology = true;
         }
 
         MatrixCommand::MoveNodeOntoPort {
@@ -827,6 +982,73 @@ pub fn apply_in_memory(
     Ok(())
 }
 
+fn node_grid_size(node_type: &str, reg: &NodeRegistry) -> (i32, i32) {
+    if node_type == "probe" {
+        return (22, 13);
+    }
+    let is_frame = reg.get(node_type).map(|r| r.spec.ui.frame).unwrap_or(false);
+    if is_frame || node_type == "script" {
+        (18, 10)
+    } else {
+        (16, 9)
+    }
+}
+
+/// Bitwig-style auto-push overlap prevention: shifts colliding modules cleanly out of the way
+/// along 2-unit grid steps while keeping anchor (just-placed/moved) nodes pinned where dropped.
+fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegistry) {
+    let anchors: HashSet<u32> = anchor_ids.iter().copied().collect();
+    let pad = 2;
+    for _iter in 0..48 {
+        let mut pushed_any = false;
+        let len = graph.nodes.len();
+        for i in 0..len {
+            let (aid, ax, ay, aw, ah) = {
+                let a = &graph.nodes[i];
+                let (w, h) = node_grid_size(&a.node_type, reg);
+                (a.id, a.gx, a.gy, w, h)
+            };
+            for j in 0..len {
+                if i == j {
+                    continue;
+                }
+                let (bid, bx, by, bw, bh) = {
+                    let b = &graph.nodes[j];
+                    let (w, h) = node_grid_size(&b.node_type, reg);
+                    (b.id, b.gx, b.gy, w, h)
+                };
+                if anchors.contains(&bid) && !anchors.contains(&aid) {
+                    continue;
+                }
+                if anchors.contains(&aid) && anchors.contains(&bid) && aid > bid {
+                    continue;
+                }
+                if !anchors.contains(&aid) && !anchors.contains(&bid) && aid > bid {
+                    continue;
+                }
+                let overlap_x = ax < bx + bw + pad && ax + aw + pad > bx;
+                let overlap_y = ay < by + bh + pad && ay + ah + pad > by;
+                if overlap_x && overlap_y {
+                    // Decide shortest clean push axis (prefer horizontal right on pipeline rows)
+                    let push_right = (ax + aw + pad) - bx;
+                    let push_down = (ay + ah + pad) - by;
+                    if push_right <= push_down + 6 {
+                        let step = ((push_right + 1) / 2) * 2;
+                        graph.nodes[j].gx = (bx + step.max(2)).clamp(-10000, 10000);
+                    } else {
+                        let step = ((push_down + 1) / 2) * 2;
+                        graph.nodes[j].gy = (by + step.max(2)).clamp(-10000, 10000);
+                    }
+                    pushed_any = true;
+                }
+            }
+        }
+        if !pushed_any {
+            break;
+        }
+    }
+}
+
 fn default_in_port(node_type: &str, reg: &NodeRegistry) -> Option<String> {
     let r = reg.get(node_type)?;
     r.spec
@@ -1096,11 +1318,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                 None
             };
 
-            let (gw, gh) = if is_frame || n.node_type == "script" {
-                (18, 10)
-            } else {
-                (16, 9)
-            };
+            let (gw, gh) = node_grid_size(&n.node_type, reg);
 
             let node_bash = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
             NodeView {

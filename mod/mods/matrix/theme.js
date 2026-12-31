@@ -94,7 +94,7 @@ export const MATRIX_DRAG_KEY = "ram.matrix.drag";
 export const MATRIX_BAR_KEY = "matrix.bar";
 export const KB_TOOK_KEY = "ram.kb.took";
 export const KEY_CONTEXT = "MatrixCanvas";
-export const KEYS_BOUND_KEY = "matrix.keysBound.v2";
+export const KEYS_BOUND_KEY = "matrix.keysBound.v3";
 
 export const ICON_MATRIX = "mods/matrix/icons/matrix.svg";
 
@@ -115,6 +115,7 @@ export const BINDINGS = [
   { keystroke: "backspace", action: "matrix.backspace", context: KEY_CONTEXT },
   { keystroke: "delete", action: "matrix.delete", context: KEY_CONTEXT },
   { keystroke: "ctrl-a", action: "matrix.select_all", context: KEY_CONTEXT },
+  { keystroke: "ctrl-d", action: "matrix.duplicate", context: KEY_CONTEXT },
   { keystroke: "tab", action: "matrix.toggle_palette", context: KEY_CONTEXT },
 ];
 
@@ -324,13 +325,97 @@ export function bezierPointAndTangent(x0, y0, c1x, c1y, c2x, c2y, x1, y1, t) {
 
 export function wireControlPoints(p0, p1) {
   const dx = Math.abs(p1.x - p0.x);
-  const bend = Math.max(42, Math.min(200, dx * 0.48));
+  const dy = Math.abs(p1.y - p0.y);
+  const bend = Math.max(40, Math.min(200, dx * 0.46));
+  // Subtle natural gravity sag proportional to cable span (Bitwig tactile cable feel)
+  const sag = Math.min(30, Math.hypot(dx, dy) * 0.055);
   return {
     c1x: p0.x + bend,
-    c1y: p0.y,
+    c1y: p0.y + sag,
     c2x: p1.x - bend,
-    c2y: p1.y,
+    c2y: p1.y + sag,
   };
+}
+
+/**
+ * Find the nearest patch cord under `(px, py)` for Drag-to-Insert (splicing a module onto a wire).
+ */
+export function findWireInsertTarget(graph, cam, px, py, excludeNodeId = null) {
+  if (!graph || !Array.isArray(graph.wires)) return null;
+  const nodeById = new Map();
+  for (let i = 0; i < (graph.nodes || []).length; i++) {
+    nodeById.set(graph.nodes[i].id, graph.nodes[i]);
+  }
+  let best = null;
+  let bestDist = 28;
+  for (let wi = 0; wi < graph.wires.length; wi++) {
+    const w = graph.wires[wi];
+    if (w.role !== "pipe") continue;
+    if (excludeNodeId != null && (w.from_node === excludeNodeId || w.to_node === excludeNodeId)) continue;
+    const fn = nodeById.get(w.from_node);
+    const tn = nodeById.get(w.to_node);
+    if (!fn || !tn) continue;
+    const p0 = portScreenPos(fn, w.from_port, "out", cam);
+    const p1 = portScreenPos(tn, w.to_port, "in", cam);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    for (let s = 2; s <= 14; s++) {
+      const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 16);
+      const d = Math.hypot(pt.x - px, pt.y - py);
+      if (d < bestDist) {
+        bestDist = d;
+        const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.5);
+        best = { wire: w, fromNode: fn, toNode: tn, x: mid.x, y: mid.y };
+      }
+    }
+  }
+  return best;
+}
+
+/**
+ * Return all wire IDs crossed by a right-drag knife stroke `(ax, ay) -> (bx, by)`.
+ */
+export function knifeHitWires(graph, cam, ax, ay, bx, by) {
+  if (!graph || !Array.isArray(graph.wires)) return [];
+  const nodeById = new Map();
+  for (let i = 0; i < (graph.nodes || []).length; i++) {
+    nodeById.set(graph.nodes[i].id, graph.nodes[i]);
+  }
+  const hits = [];
+  for (let wi = 0; wi < graph.wires.length; wi++) {
+    const w = graph.wires[wi];
+    const fn = nodeById.get(w.from_node);
+    const tn = nodeById.get(w.to_node);
+    if (!fn || !tn) continue;
+    const p0 = portScreenPos(fn, w.from_port, "out", cam);
+    const p1 = portScreenPos(tn, w.to_port, "in", cam);
+    const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+    let prev = p0;
+    for (let s = 1; s <= 20; s++) {
+      const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 20);
+      if (segmentsIntersect(ax, ay, bx, by, prev.x, prev.y, pt.x, pt.y)) {
+        hits.push(w.id);
+        break;
+      }
+      prev = pt;
+    }
+  }
+  return hits;
+}
+
+function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
+  const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
+    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
+  return (
+    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
+    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
+  );
+}
+
+export function formatBytes(b) {
+  const n = Number(b || 0);
+  if (n < 1024) return `${n} B`;
+  if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+  return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
 export function hitTestWire(graph, cam, px, py) {

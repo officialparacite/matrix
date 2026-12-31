@@ -16,6 +16,7 @@ const FACTORY_TOMLS: &[(&str, &str)] = &[
     ("read-file", include_str!("../../../nodes/sources/read-file.toml")),
     ("print", include_str!("../../../nodes/sources/print.toml")),
     ("save-copy", include_str!("../../../nodes/files/save-copy.toml")),
+    ("probe", include_str!("../../../nodes/sources/probe.toml")),
     // Text
     ("keep-lines", include_str!("../../../nodes/filters/keep-lines.toml")),
     ("replace-text", include_str!("../../../nodes/filters/replace-text.toml")),
@@ -558,6 +559,8 @@ impl NodeRegistry {
                     .map(|r| {
                         let mini_widget = if r.spec.ui.frame {
                             "frame"
+                        } else if r.spec.ui.display.as_deref() == Some("scope") {
+                            "scope"
                         } else if r.spec.ui.display.as_deref() == Some("big_num") {
                             "big_num"
                         } else if r.spec.ui.controls.iter().any(|c| c.widget == "stepper") {
@@ -572,6 +575,8 @@ impl NodeRegistry {
                         let defaults = self.default_fields(&r.spec.id);
                         let cmd_hint = if r.spec.id == "script" {
                             "bash".to_string()
+                        } else if r.spec.id == "probe" {
+                            "live scope".to_string()
                         } else if r.spec.id == "for-each" {
                             "for f in".to_string()
                         } else if r.spec.id == "top-errors" {

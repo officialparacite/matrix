@@ -1,20 +1,19 @@
-// Main modular canvas view — True Bitwig Grid Uniform 2D Vector Scaling:
+// Main modular canvas view — True Bitwig Grid Uniform 2D Vector Scaling + Live Telemetry:
 //   - Every module, port, cable, control, and label scales 1:1 proportionally with zoom (15%–300%)
-//   - ZERO semantic LOD box-collapsing; interactive controls stay live at any zoom!
+//   - Dedicated `Scope` (probe) live oscilloscope faceplates + inline micro-output telemetry & exit LEDs
+//   - Compatible target port illumination + incompatible port dimming while wiring
+//   - Natural Bezier gravity sag, Drag-to-Insert wire highlights, and Right-drag knife wire cutter
 //   - Inset rounded family accent bars INSIDE each card so all 4 curved corners stay crisp
-//   - 4-tier adaptive blueprint snap grid (toggleable on/off)
-//   - Exact Bitwig scroll & hand-pan model (wheel=Y, Alt+wheel=X, Ctrl+wheel=cursor zoom,
-//     Middle or Alt/Shift+LMB drag = 2D hand pan with real OS grab/grabbing hand cursor)
 //   - Floating bottom-right live interactive Viewport Minimap
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
   CANVAS_BG, CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
-  GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET,
+  GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
   GRID_UNIT, EFFECT_META,
   sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
-  staticPortsForNode, portScreenPos, wireControlPoints,
-  bezierPointAndTangent, arrowTriangle, minimapGeometry,
+  staticPortsForNode, portScreenPos, wireControlPoints, kindsCompatible, isForbiddenPair,
+  bezierPointAndTangent, arrowTriangle, minimapGeometry, formatBytes,
 } from "./theme.js";
 
 const MM_W = 186;
@@ -44,7 +43,7 @@ export class CanvasView extends View {
       for (let i = 0; i < gridEls.length; i++) layers.push(gridEls[i]);
     }
 
-    // 2. Patch cords (uniformly scaled thickness, arrowheads, and count badges)
+    // 2. Patch cords (uniformly scaled thickness, gravity sag, live flow dots & wire-insert highlights)
     const nodeMap = new Map();
     for (let i = 0; i < nodes.length; i++) nodeMap.set(nodes[i].id, nodes[i]);
 
@@ -88,7 +87,7 @@ export class CanvasView extends View {
                 div()
                   .text_size(12)
                   .text_color(MUTED)
-                  .child("Drag or click a primitive above · Press '/' to search · Press 'a' to paste any bash script")
+                  .child("Double-click canvas for Quick-Add · Drag a primitive above · Drop Scope anywhere to inspect output")
               )
           )
       );
@@ -126,6 +125,7 @@ export class CanvasView extends View {
       .bg(CANVAS_BG)
       .overflow_hidden()
       .on_mouse_down("left", (ev, cx) => h.onStageMouseDown(ev, cx))
+      .on_mouse_down("right", (ev, cx) => h.onStageRightDown(ev, cx))
       .on_scroll_wheel((ev, cx) => h.onCanvasWheel(ev, cx))
       .children(layers);
 
@@ -175,12 +175,13 @@ export class CanvasView extends View {
     const out = [];
     const z = cam.zoom;
     const unpluggedId = h.drag?.kind === "unplug" ? h.drag.wireId : null;
+    const insertWireId = h.drag?.wireTarget?.wire?.id ?? null;
+    const knifeHitIds = h.drag?.kind === "knife" ? (h.drag.hitWireIds || []) : [];
     const selWires = h.sel.wireIds;
 
     const strokeByColor = new Map();
     const fillByColor = new Map();
     const badges = [];
-    // Bitwig uniform vector wire thickness & arrowheads scaling 1:1 with zoom!
     const strokeW = Math.max(0.85, 2.6 * z);
     const arrowSz = Math.max(2.2, 6.8 * z);
 
@@ -201,28 +202,42 @@ export class CanvasView extends View {
       if (maxX < 0 || minX > w || maxY < 0 || minY > hPx) continue;
 
       const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
+      const isKnifeCut = knifeHitIds.includes(wire.id);
+      const isInsertTarget = wire.id === insertWireId;
       const selected = selWires.includes(wire.id);
       const color = sigColor(wire.kind);
+      const upScope = h.graph?.scopes?.[wire.from_node] || h.graph?.scopes?.[String(wire.from_node)];
+      const hasLiveSignal = Boolean(upScope && upScope.out_lines > 0 && wire.role === "pipe");
 
-      if (selected) {
-        const halo = PathBuilder.stroke(Math.max(2.5, strokeW * 2.8))
+      if (isKnifeCut || isInsertTarget || selected) {
+        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : WHITE;
+        const halo = PathBuilder.stroke(Math.max(2.5, strokeW * 3.0))
           .move_to(p0.x, p0.y)
           .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
           .build();
-        if (halo) out.push(window.paint_path(halo, alpha(WHITE, 0.36)).absolute().left(0).top(0).w(w).h(hPx));
+        if (halo) out.push(window.paint_path(halo, alpha(hiCol, 0.42)).absolute().left(0).top(0).w(w).h(hPx));
 
-        const core = PathBuilder.stroke(Math.max(1.3, strokeW * 1.35))
+        const core = PathBuilder.stroke(Math.max(1.3, strokeW * 1.4))
           .move_to(p0.x, p0.y)
           .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
           .build();
-        if (core) out.push(window.paint_path(core, WHITE).absolute().left(0).top(0).w(w).h(hPx));
+        if (core) out.push(window.paint_path(core, hiCol).absolute().left(0).top(0).w(w).h(hPx));
 
         const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
         const tri = PathBuilder.fill()
           .add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, Math.max(2.8, arrowSz * 1.15)), true)
           .build();
-        if (tri) out.push(window.paint_path(tri, WHITE).absolute().left(0).top(0).w(w).h(hPx));
+        if (tri) out.push(window.paint_path(tri, hiCol).absolute().left(0).top(0).w(w).h(hPx));
       } else {
+        // Subtle live signal glow on cables actively carrying previewed stream data!
+        if (hasLiveSignal) {
+          const glow = PathBuilder.stroke(Math.max(2.0, strokeW * 2.3))
+            .move_to(p0.x, p0.y)
+            .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
+            .build();
+          if (glow) out.push(window.paint_path(glow, alpha(color, 0.16)).absolute().left(0).top(0).w(w).h(hPx));
+        }
+
         let sb = strokeByColor.get(color);
         if (!sb) {
           sb = PathBuilder.stroke(strokeW);
@@ -273,6 +288,19 @@ export class CanvasView extends View {
     return out;
   }
 
+  portWireState(node, port, side) {
+    const h = this.host;
+    const d = h.drag;
+    if (!d || (d.kind !== "wire" && d.kind !== "unplug")) return "normal";
+    if (d.fromNodeId === node.id) return "dim";
+    const wantSide = d.fromSide === "out" ? "in" : "out";
+    if (side !== wantSide) return "dim";
+    const ok = side === "in"
+      ? kindsCompatible(d.wireKind, port.kind) && !isForbiddenPair(h.graph, d.fromNodeId, node.id)
+      : kindsCompatible(port.kind, d.wireKind) && !isForbiddenPair(h.graph, node.id, d.fromNodeId);
+    return ok ? "valid" : "dim";
+  }
+
   renderNodeCard(node, rect, cam) {
     const h = this.host;
     const z = cam.zoom;
@@ -282,6 +310,7 @@ export class CanvasView extends View {
     const portsIn = staticPortsForNode(node, "in");
     const portsOut = staticPortsForNode(node, "out");
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
+    const isScopeNode = node.node_type === "probe";
 
     // Pure Bitwig 1:1 uniform vector proportions across 15%–300% zoom!
     const cardRadius = Math.max(2, 9 * z);
@@ -394,16 +423,16 @@ export class CanvasView extends View {
                 .px(Math.max(1.5, 5 * z))
                 .py(Math.max(0.5, 1 * z))
                 .rounded(Math.max(1, 3 * z))
-                .bg(alpha(eff.color, 0.14))
+                .bg(alpha(isScopeNode ? CYAN : eff.color, 0.16))
                 .text_size(tagFs)
-                .font_weight(500)
-                .text_color(eff.color)
-                .child(eff.label)
+                .font_weight(600)
+                .text_color(isScopeNode ? CYAN : eff.color)
+                .child(isScopeNode ? "scope" : eff.label)
             )
           )
       );
 
-    // 3-column uniform-scaled flex body (ports + live controls always proportional & never overflow!)
+    // 3-column uniform-scaled flex body (ports + live controls/micro-scope always proportional!)
     const leftPortCol = v_flex()
       .flex_none()
       .h_full()
@@ -414,6 +443,7 @@ export class CanvasView extends View {
     for (let i = 0; i < portsIn.length; i++) {
       const p = portsIn[i];
       const pCol = sigColor(p.kind);
+      const wState = this.portWireState(node, p, "in");
       leftPortCol.child(
         h_flex()
           .id(`mx-port-${node.id}-in-${p.id}`)
@@ -424,14 +454,16 @@ export class CanvasView extends View {
             cx.stop_propagation();
             h.onPortMouseDown(node, p, "in", ev, cx);
           })
-          .child(portJack(dotSize, dotBorder, pCol, p.connected))
-          .child(
-            div()
-              .text_size(portFs)
-              .font_weight(500)
-              .text_color(p.connected ? WHITE : MUTED)
-              .whitespace_nowrap()
-              .child(p.label)
+          .child(portJack(dotSize, dotBorder, pCol, p.connected, wState))
+          .when(!isScopeNode, el =>
+            el.child(
+              div()
+                .text_size(portFs)
+                .font_weight(wState === "valid" ? 700 : 500)
+                .text_color(wState === "dim" ? alpha(DIM, 0.35) : wState === "valid" ? WHITE : p.connected ? WHITE : MUTED)
+                .whitespace_nowrap()
+                .child(p.label)
+            )
           )
       );
     }
@@ -447,6 +479,7 @@ export class CanvasView extends View {
     for (let i = 0; i < portsOut.length; i++) {
       const p = portsOut[i];
       const pCol = sigColor(p.kind);
+      const wState = this.portWireState(node, p, "out");
       rightPortCol.child(
         h_flex()
           .id(`mx-port-${node.id}-out-${p.id}`)
@@ -457,19 +490,23 @@ export class CanvasView extends View {
             cx.stop_propagation();
             h.onPortMouseDown(node, p, "out", ev, cx);
           })
-          .child(
-            div()
-              .text_size(portFs)
-              .font_weight(500)
-              .text_color(p.connected ? WHITE : MUTED)
-              .whitespace_nowrap()
-              .child(p.label)
+          .when(!isScopeNode, el =>
+            el.child(
+              div()
+                .text_size(portFs)
+                .font_weight(wState === "valid" ? 700 : 500)
+                .text_color(wState === "dim" ? alpha(DIM, 0.35) : wState === "valid" ? WHITE : p.connected ? WHITE : MUTED)
+                .whitespace_nowrap()
+                .child(p.label)
+            )
           )
-          .child(portJack(dotSize, dotBorder, pCol, p.connected))
+          .child(portJack(dotSize, dotBorder, pCol, p.connected, wState))
       );
     }
 
-    const centerBody = this.renderCenterControls(node, cam, famCol);
+    const centerBody = isScopeNode
+      ? this.renderScopeFaceplate(node, cam, scope)
+      : this.renderCenterControls(node, cam, famCol, scope);
 
     const bodyRow = h_flex()
       .flex_1()
@@ -481,25 +518,57 @@ export class CanvasView extends View {
       .child(centerBody)
       .when(portsOut.length > 0, el => el.child(rightPortCol));
 
-    // Footer status strip (transparent over CARD_BG so bottom curved corners stay crisp!)
-    const statusText = node.badge || (scope ? scope.status_text : truncate(node.bash, 32));
-    const statusCol = node.effect === "changes" ? ORANGE : scope?.out_lines > 0 ? GREEN : DIM;
+    // Footer status strip with live exit-code telemetry LED + timing!
+    const hasErr = Boolean(scope?.stderr_head?.length) || (scope?.exit_code != null && scope.exit_code !== 0);
+    const ledCol = scope?.pinned
+      ? CYAN
+      : node.effect === "changes"
+        ? ORANGE
+        : hasErr
+          ? RED
+          : scope?.exit_code === 0
+            ? GREEN
+            : DIM;
+    const msText = scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
+    const statusText = scope?.status_text || node.badge || truncate(node.bash, 30);
+    const statusCol = hasErr ? RED : node.effect === "changes" ? ORANGE : scope?.out_lines > 0 ? GREEN : DIM;
+    const ledSz = Math.max(2, 6 * z);
+
     const footer = h_flex()
       .w_full()
       .h(footerH)
       .flex_none()
-      .px(Math.max(2, 9 * z))
+      .px(Math.max(2, 8 * z))
+      .gap(Math.max(1.5, 5 * z))
       .items_center()
+      .justify_between()
       .border_t(Math.max(0.5, 1 * z))
       .border_color(BORDER_SUBTLE)
       .child(
-        div()
+        h_flex()
           .flex_1()
           .min_w(0)
-          .truncate()
-          .text_size(footFs)
-          .text_color(statusCol)
-          .child(statusText || node.bash || "")
+          .items_center()
+          .gap(Math.max(1.5, 5 * z))
+          .child(div().w(ledSz).h(ledSz).flex_none().rounded_full().bg(ledCol))
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
+              .text_size(footFs)
+              .text_color(statusCol)
+              .child(statusText || node.bash || "")
+          )
+      )
+      .when(Boolean(msText), el =>
+        el.child(
+          div()
+            .flex_none()
+            .text_size(Math.max(2, 8.5 * z))
+            .text_color(DIM)
+            .child(msText)
+        )
       );
 
     return div()
@@ -510,9 +579,9 @@ export class CanvasView extends View {
       .w(Math.max(16, Math.round(rect.w)))
       .h(Math.max(10, Math.round(rect.h)))
       .rounded(cardRadius)
-      .bg(selected ? CARD_SEL : node.is_frame ? alpha("#151123", 0.96) : CARD_BG)
+      .bg(selected ? CARD_SEL : isScopeNode ? "#09130e" : node.is_frame ? alpha("#151123", 0.96) : CARD_BG)
       .border(cardBorder)
-      .border_color(selected ? WHITE : node.is_frame ? alpha(VIOLET, 0.65) : alpha(famCol, 0.48))
+      .border_color(selected ? WHITE : isScopeNode ? alpha(CYAN, 0.72) : node.is_frame ? alpha(VIOLET, 0.65) : alpha(famCol, 0.48))
       .overflow_hidden()
       .cursor_pointer()
       .on_mouse_down("left", (ev, cx) => {
@@ -530,7 +599,105 @@ export class CanvasView extends View {
       );
   }
 
-  renderCenterControls(node, cam, famCol) {
+  /**
+   * Bitwig-style live Oscilloscope / Output Monitor faceplate for `Scope` (`probe`) nodes!
+   */
+  renderScopeFaceplate(node, cam, scope) {
+    const z = cam.zoom;
+    const padX = Math.max(2, 7 * z);
+    const padY = Math.max(1.5, 5 * z);
+    const lineFs = Math.max(2, 10 * z);
+    const metaFs = Math.max(2, 8.5 * z);
+    const outLines = scope?.out_head || [];
+    const errLines = scope?.stderr_head || [];
+    const code = scope?.exit_code;
+    const bytesTxt = scope ? formatBytes(scope.out_bytes || 0) : "";
+
+    const screen = v_flex()
+      .flex_1()
+      .w_full()
+      .min_h(0)
+      .px(padX)
+      .py(padY)
+      .gap(Math.max(0.5, 2 * z))
+      .rounded(Math.max(1.5, 5 * z))
+      .bg("#050a07")
+      .border(Math.max(0.5, 1 * z))
+      .border_color(alpha(CYAN, 0.32))
+      .overflow_hidden();
+
+    // Top mini telemetry header inside the oscilloscope screen
+    screen.child(
+      h_flex()
+        .w_full()
+        .justify_between()
+        .items_center()
+        .pb(Math.max(0.5, 2 * z))
+        .border_b(Math.max(0.5, 0.8 * z))
+        .border_color(BORDER_SUBTLE)
+        .child(
+          div()
+            .text_size(metaFs)
+            .font_weight(700)
+            .text_color(code === 0 ? GREEN : code != null ? RED : DIM)
+            .child(code != null ? `EXIT ${code}` : "IDLE")
+        )
+        .child(
+          div()
+            .text_size(metaFs)
+            .text_color(CYAN)
+            .child(scope && scope.out_lines > 0 ? `${scope.out_lines} ln · ${bytesTxt}` : "0 ln")
+        )
+    );
+
+    if (errLines.length > 0) {
+      for (let i = 0; i < Math.min(3, errLines.length); i++) {
+        screen.child(
+          div()
+            .w_full()
+            .truncate()
+            .text_size(lineFs)
+            .text_color(RED)
+            .child(truncate(errLines[i], 38))
+        );
+      }
+    }
+
+    if (outLines.length > 0) {
+      const limit = errLines.length > 0 ? 4 : 7;
+      for (let i = 0; i < Math.min(limit, outLines.length); i++) {
+        screen.child(
+          div()
+            .w_full()
+            .truncate()
+            .text_size(lineFs)
+            .text_color(FG)
+            .child(truncate(outLines[i], 42))
+        );
+      }
+    } else if (errLines.length === 0) {
+      screen.child(
+        div()
+          .flex_1()
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(lineFs)
+          .text_color(DIM)
+          .child("Drop onto any wire or connect stdout →")
+      );
+    }
+
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .py(Math.max(1.5, 5 * z))
+      .px(Math.max(1, 3 * z))
+      .child(screen);
+  }
+
+  renderCenterControls(node, cam, famCol, scope) {
     const h = this.host;
     const z = cam.zoom;
     const ctrls = node.controls || [];
@@ -579,15 +746,15 @@ export class CanvasView extends View {
       .h_full()
       .px(Math.max(1.5, 5 * z))
       .py(Math.max(1, 4 * z))
-      .gap(Math.max(1, 4 * z))
+      .gap(Math.max(1, 3.5 * z))
       .justify_center()
       .overflow_hidden();
 
-    // Clean summary face for multi-field primitives (`set-var`, `if-cond`, `replace-text`)
     const ctrlFs = Math.max(2, 11 * z);
     const pillFs = Math.max(2, 9.5 * z);
+    const microFs = Math.max(2, 9 * z);
     const padX = Math.max(1.5, 6.5 * z);
-    const padY = Math.max(1, 3.5 * z);
+    const padY = Math.max(1, 3 * z);
     const rSm = Math.max(1, 4.5 * z);
     const bSm = Math.max(0.5, 1 * z);
 
@@ -645,7 +812,7 @@ export class CanvasView extends View {
             div()
               .id(`mx-sw-${node.id}-${c.field}`)
               .px(Math.max(1.5, 6 * z))
-              .py(Math.max(0.5, 2.5 * z))
+              .py(Math.max(0.5, 2.2 * z))
               .rounded(Math.max(1, 4 * z))
               .bg(on ? alpha(famCol, 0.25) : INPUT_BG)
               .border(bSm)
@@ -671,7 +838,7 @@ export class CanvasView extends View {
               .items_center()
               .gap(Math.max(1, 4.5 * z))
               .px(Math.max(1.5, 5.5 * z))
-              .py(Math.max(0.5, 2.5 * z))
+              .py(Math.max(0.5, 2.2 * z))
               .rounded(rSm)
               .bg(INPUT_BG)
               .border(bSm)
@@ -714,6 +881,27 @@ export class CanvasView extends View {
         }
       }
       inner.child(row);
+    }
+
+    // Inline Bitwig-style Micro-Visualizer strip (live 1-line stdout or stderr peek right on the faceplate!)
+    const microErr = scope?.stderr_head?.[0];
+    const microOut = scope?.out_head?.[0];
+    if (microErr || microOut) {
+      inner.child(
+        div()
+          .w_full()
+          .px(Math.max(1.5, 5 * z))
+          .py(Math.max(0.5, 2 * z))
+          .rounded(Math.max(1, 3.5 * z))
+          .bg(microErr ? alpha(RED, 0.12) : "#050b08")
+          .border(bSm)
+          .border_color(microErr ? alpha(RED, 0.45) : alpha(GREEN, 0.25))
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .text_size(microFs)
+          .text_color(microErr ? RED : GREEN)
+          .child(truncate(microErr ? `✕ ${microErr}` : `▸ ${microOut}`, 20))
+      );
     }
 
     return inner;
@@ -778,7 +966,27 @@ export class CanvasView extends View {
   }
 }
 
-function portJack(size, borderW, col, connected) {
+function portJack(size, borderW, col, connected, wireState) {
+  if (wireState === "dim") {
+    return div()
+      .w(size)
+      .h(size)
+      .flex_none()
+      .rounded_full()
+      .bg("#060b08")
+      .border(borderW)
+      .border_color(alpha(col, 0.25));
+  }
+  if (wireState === "valid") {
+    return div()
+      .w(size)
+      .h(size)
+      .flex_none()
+      .rounded_full()
+      .bg(alpha(col, 0.45))
+      .border(borderW)
+      .border_color(WHITE);
+  }
   return div()
     .w(size)
     .h(size)

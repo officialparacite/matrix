@@ -1,14 +1,13 @@
 // Transparent 60 FPS overlay:
 //   - Owns window mouse move/up listeners ONLY while dragging (0 idle overhead!)
-//   - Repaints ONLY itself (<1 ms) during drags
-//   - Live grid-snapped ghosts (all 4 quadrants), non-snapping port highlights,
-//     wire-only vs node marquee live pill, minimap drag, inspector resize,
-//     and centered modal confirmation dialog for deleting custom nodes!
+//   - Live grid-snapped ghosts, non-snapping port highlights, Drag-to-Insert wire highlights,
+//     wire-only vs node marquee live pills, right-drag red knife wire cutter,
+//     contextual Quick-Add fuzzy popup at cursor, and centered custom-node delete modal!
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  CARD_BG, CARD_HEAD, INPUT_BG, BORDER, WHITE, CYAN, AMBER, FG, MUTED, DIM, RED, GRID_UNIT,
-  sigColor, familyColor, alpha, wireControlPoints,
+  CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE, WHITE, CYAN, AMBER, GREEN, FG, MUTED, DIM, RED, GRID_UNIT,
+  sigColor, familyColor, alpha, clamp, wireControlPoints,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest,
 } from "./theme.js";
 
@@ -21,9 +20,10 @@ export class OverlayView extends View {
     const h = this.host;
     const drag = h.drag;
     const modal = h.deleteModal;
+    const quickAdd = h.quickAdd;
 
-    // Zero-size idle stub when neither dragging nor showing a modal
-    if (!drag && !modal) {
+    // Zero-size idle stub when nothing is active
+    if (!drag && !modal && !quickAdd) {
       return div().w(0).h(0);
     }
 
@@ -77,7 +77,40 @@ export class OverlayView extends View {
       }
     }
 
-    // 2. Live wire drag or Bitwig Ctrl-unplug amber rubbery wire
+    // 2. Right-drag red laser knife cutter (cuts all crossed wires in one stroke!)
+    if (drag?.kind === "knife" && drag.moved) {
+      const glow = PathBuilder.stroke(6)
+        .move_to(drag.startX, drag.startY)
+        .line_to(drag.sx, drag.sy)
+        .build();
+      if (glow) layers.push(window.paint_path(glow, alpha(RED, 0.28)).absolute().left(0).top(0).w(w).h(hPx));
+
+      const blade = PathBuilder.stroke(2.2)
+        .move_to(drag.startX, drag.startY)
+        .line_to(drag.sx, drag.sy)
+        .build();
+      if (blade) layers.push(window.paint_path(blade, RED).absolute().left(0).top(0).w(w).h(hPx));
+
+      const nHit = (drag.hitWireIds || []).length;
+      layers.push(
+        div()
+          .absolute()
+          .left(clamp(Math.round(drag.sx + 12), 8, w - 160))
+          .top(clamp(Math.round(drag.sy - 26), 8, hPx - 30))
+          .px(8)
+          .py(3)
+          .rounded(4)
+          .bg("#1d0c0d")
+          .border(1)
+          .border_color(RED)
+          .text_size(10.5)
+          .font_weight(600)
+          .text_color(RED)
+          .child(nHit > 0 ? `✂ Cut ${nHit} ${nHit === 1 ? "wire" : "wires"}` : "✂ Drag across wires to cut")
+      );
+    }
+
+    // 3. Live wire drag or Bitwig Ctrl-unplug amber rubbery wire
     if (drag && (drag.kind === "wire" || drag.kind === "unplug")) {
       const isUnplug = drag.kind === "unplug";
       const endPos = { x: drag.sx, y: drag.sy };
@@ -102,32 +135,34 @@ export class OverlayView extends View {
       const tri = PathBuilder.fill().add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, 7.5), true).build();
       if (tri) layers.push(window.paint_path(tri, col).absolute().left(0).top(0).w(w).h(hPx));
 
-      if (isUnplug && !drag.highlight) {
+      if (!drag.highlight) {
         layers.push(
           div()
             .absolute()
-            .left(Math.round(drag.sx + 16))
-            .top(Math.round(drag.sy - 28))
+            .left(clamp(Math.round(drag.sx + 16), 8, w - 260))
+            .top(clamp(Math.round(drag.sy - 28), 8, hPx - 30))
             .px(9)
             .py(4)
             .rounded(4)
-            .bg("#1a150a")
+            .bg(isUnplug ? "#1a150a" : "#0b1712")
             .border(1)
-            .border_color(AMBER)
-            .text_size(11)
-            .text_color(AMBER)
-            .child("Drop on port to re-route · Release here to unplug")
+            .border_color(isUnplug ? AMBER : CYAN)
+            .text_size(10.5)
+            .text_color(isUnplug ? AMBER : CYAN)
+            .child(isUnplug ? "Drop on port to re-route · Release here to unplug" : "Drop on glowing port · Release in space for Quick-Add")
         );
       }
     }
 
-    // 3. Dragged palette ghost card (LIVE grid-snapped; inset accent pill matching canvas cards!)
+    // 4. Dragged palette ghost card (LIVE grid-snapped; inset accent pill matching canvas cards!)
     if (drag?.kind === "palette" && drag.moved && drag.sy >= 0) {
       const z = h.camera.zoom;
       const node = drag.paletteNode;
       const famCol = familyColor(node.family);
-      const gwPx = Math.round(16 * GRID_UNIT * z);
-      const ghPx = Math.round(9 * GRID_UNIT * z);
+      const gwU = node.node_type === "probe" ? 22 : node.mini_widget === "frame" || node.node_type === "script" ? 18 : 16;
+      const ghU = node.node_type === "probe" ? 13 : node.mini_widget === "frame" || node.node_type === "script" ? 10 : 9;
+      const gwPx = Math.round(gwU * GRID_UNIT * z);
+      const ghPx = Math.round(ghU * GRID_UNIT * z);
       const pos = drag.snapGx != null
         ? worldToScreen(drag.snapGx * GRID_UNIT, drag.snapGy * GRID_UNIT, h.camera)
         : { x: drag.sx - gwPx / 2, y: drag.sy - ghPx / 2 };
@@ -142,7 +177,7 @@ export class OverlayView extends View {
           .rounded(Math.max(2, 9 * z))
           .bg(alpha(CARD_BG, 0.9))
           .border(Math.max(1, 2 * z))
-          .border_color(drag.highlight ? WHITE : famCol)
+          .border_color(drag.highlight || drag.wireTarget ? WHITE : famCol)
           .overflow_hidden()
           .child(
             div()
@@ -178,8 +213,8 @@ export class OverlayView extends View {
       if (drag.highlight) {
         const hl = drag.highlight;
         const cardAnchor = hl.side === "out"
-          ? { x: pos.x + 11 * h.camera.zoom, y: pos.y + ghPx / 2 }
-          : { x: pos.x + gwPx - 11 * h.camera.zoom, y: pos.y + ghPx / 2 };
+          ? { x: pos.x + 11.5 * z, y: pos.y + ghPx / 2 }
+          : { x: pos.x + gwPx - 11.5 * z, y: pos.y + ghPx / 2 };
         const p0 = hl.side === "out" ? { x: hl.x, y: hl.y } : cardAnchor;
         const p1 = hl.side === "out" ? cardAnchor : { x: hl.x, y: hl.y };
         const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
@@ -192,11 +227,12 @@ export class OverlayView extends View {
       }
     }
 
-    // 4. Existing node drag ghost (LIVE grid-snapped across all 4 quadrants!)
+    // 5. Existing node drag ghost (LIVE grid-snapped across all 4 quadrants!)
     if (drag?.kind === "node" && drag.moved && drag.node) {
+      const z = h.camera.zoom;
       const n = drag.node;
-      const gwPx = Math.round(Math.max(14, n.gw || 16) * GRID_UNIT * h.camera.zoom);
-      const ghPx = Math.round(Math.max(8, n.gh || 9) * GRID_UNIT * h.camera.zoom);
+      const gwPx = Math.round(Math.max(14, n.gw || 16) * GRID_UNIT * z);
+      const ghPx = Math.round(Math.max(8, n.gh || 9) * GRID_UNIT * z);
       const gx = drag.snapGx ?? n.gx;
       const gy = drag.snapGy ?? n.gy;
       const pos = worldToScreen(gx * GRID_UNIT, gy * GRID_UNIT, h.camera);
@@ -209,17 +245,17 @@ export class OverlayView extends View {
           .top(Math.round(pos.y))
           .w(gwPx)
           .h(ghPx)
-          .rounded(8)
+          .rounded(Math.max(2, 9 * z))
           .bg(alpha(famCol, 0.16))
-          .border(2)
-          .border_color(drag.highlight ? WHITE : famCol)
+          .border(Math.max(1, 2 * z))
+          .border_color(drag.highlight || drag.wireTarget ? WHITE : famCol)
       );
 
       if (drag.highlight) {
         const hl = drag.highlight;
         const cardAnchor = hl.side === "out"
-          ? { x: pos.x + 11 * h.camera.zoom, y: pos.y + ghPx / 2 }
-          : { x: pos.x + gwPx - 11 * h.camera.zoom, y: pos.y + ghPx / 2 };
+          ? { x: pos.x + 11.5 * z, y: pos.y + ghPx / 2 }
+          : { x: pos.x + gwPx - 11.5 * z, y: pos.y + ghPx / 2 };
         const p0 = hl.side === "out" ? { x: hl.x, y: hl.y } : cardAnchor;
         const p1 = hl.side === "out" ? cardAnchor : { x: hl.x, y: hl.y };
         const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1);
@@ -232,7 +268,47 @@ export class OverlayView extends View {
       }
     }
 
-    // 5. Non-snapping port HIGHLIGHT ring + tooltip
+    // 6. Drag-to-Insert wire target ring + tooltip
+    if (drag?.wireTarget && !drag.highlight) {
+      const wt = drag.wireTarget;
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(wt.x - 13))
+          .top(Math.round(wt.y - 13))
+          .w(26)
+          .h(26)
+          .rounded_full()
+          .bg(alpha(CYAN, 0.28))
+          .border(2)
+          .border_color(WHITE)
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(14)
+          .font_weight(700)
+          .text_color(WHITE)
+          .child("+")
+      );
+      layers.push(
+        div()
+          .absolute()
+          .left(clamp(Math.round(wt.x - 105), 8, w - 230))
+          .top(Math.max(8, Math.round(wt.y - 44)))
+          .px(9)
+          .py(4)
+          .rounded(5)
+          .bg("#0a1510")
+          .border(1)
+          .border_color(CYAN)
+          .text_size(11)
+          .font_weight(600)
+          .text_color(WHITE)
+          .child(`Release to insert into ${wt.fromNode.name} → ${wt.toNode.name}`)
+      );
+    }
+
+    // 7. Non-snapping port HIGHLIGHT ring + tooltip
     if (drag?.highlight) {
       const s = drag.highlight;
       const rSize = 24;
@@ -264,7 +340,7 @@ export class OverlayView extends View {
       layers.push(
         div()
           .absolute()
-          .left(Math.max(8, Math.round(s.x - 95)))
+          .left(clamp(Math.round(s.x - 95), 8, w - 220))
           .top(Math.max(8, Math.round(s.y - 46)))
           .px(9)
           .py(4)
@@ -279,7 +355,130 @@ export class OverlayView extends View {
       );
     }
 
-    // 6. Centered Modal Confirmation Dialog for deleting custom nodes
+    // 8. Contextual Quick-Add Fuzzy Popup at cursor (Double-click canvas or Drop wire in space!)
+    if (quickAdd) {
+      const items = h.getQuickAddItems();
+      const popW = 290;
+      const popH = Math.min(320, 78 + Math.max(1, items.length) * 30);
+      const px = clamp(Math.round(quickAdd.x), 12, Math.max(12, w - popW - 12));
+      const py = clamp(Math.round(quickAdd.y), 12, Math.max(12, hPx - popH - 12));
+      const q = quickAdd.query || "";
+      const selIdx = clamp(quickAdd.selectedIdx || 0, 0, Math.max(0, items.length - 1));
+
+      const listEl = v_flex().w_full().gap(2);
+      if (items.length === 0) {
+        listEl.child(
+          div()
+            .px(8)
+            .py(10)
+            .text_size(11)
+            .text_color(DIM)
+            .child(`No matching module for "${q}"`)
+        );
+      } else {
+        for (let i = 0; i < items.length; i++) {
+          const item = items[i];
+          const isSel = i === selIdx;
+          const famCol = familyColor(item.family);
+          listEl.child(
+            h_flex()
+              .id(`mx-qa-item-${item.node_type}`)
+              .w_full()
+              .h(28)
+              .px(8)
+              .gap(7)
+              .rounded(5)
+              .items_center()
+              .justify_between()
+              .bg(isSel ? alpha(CYAN, 0.2) : "#00000000")
+              .border(1)
+              .border_color(isSel ? alpha(CYAN, 0.65) : "#00000000")
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                cx.stop_propagation();
+                h.commitQuickAdd(item, cx);
+              })
+              .child(
+                h_flex()
+                  .flex_1()
+                  .min_w(0)
+                  .items_center()
+                  .gap(7)
+                  .child(div().w(7).h(7).flex_none().rounded_full().bg(famCol))
+                  .child(div().flex_none().text_size(12).font_weight(700).text_color(WHITE).child(item.name))
+                  .child(div().flex_1().min_w(0).truncate().text_size(10.5).text_color(MUTED).child(item.summary || ""))
+              )
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(9.5)
+                  .text_color(famCol)
+                  .child(item.family)
+              )
+          );
+        }
+      }
+
+      layers.push(
+        div()
+          .id("mx-qa-backdrop")
+          .absolute()
+          .left(0)
+          .top(0)
+          .size_full()
+          .bg("#00000033")
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            h.closeQuickAdd(cx);
+          })
+          .child(
+            v_flex()
+              .id("mx-qa-box")
+              .absolute()
+              .left(px)
+              .top(py)
+              .w(popW)
+              .p(10)
+              .gap(7)
+              .rounded(9)
+              .bg("#0c1611f5")
+              .border(1.5)
+              .border_color(CYAN)
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                h_flex()
+                  .justify_between()
+                  .items_center()
+                  .child(
+                    div()
+                      .text_size(11)
+                      .font_weight(700)
+                      .text_color(CYAN)
+                      .child(quickAdd.pendingWire ? "⚡ Quick-Add & Auto-Wire" : "⚡ Quick-Add Module")
+                  )
+                  .child(div().text_size(10).text_color(DIM).child("↑↓ · ↵ · Esc"))
+              )
+              .child(
+                div()
+                  .w_full()
+                  .px(9)
+                  .py(5)
+                  .rounded(5)
+                  .bg(INPUT_BG)
+                  .border(1)
+                  .border_color(CYAN)
+                  .text_size(12)
+                  .text_color(WHITE)
+                  .whitespace_nowrap()
+                  .overflow_hidden()
+                  .child(q ? `${q}▌` : "Type scope, grep, sed, if, for…▌")
+              )
+              .child(listEl)
+          )
+      );
+    }
+
+    // 9. Centered Modal Confirmation Dialog for deleting custom nodes
     if (modal) {
       layers.push(
         div()
@@ -392,7 +591,8 @@ export class OverlayView extends View {
       root = root
         .on_window_mouse_move((ev, cx) => h.onStageWindowMove(ev, cx))
         .on_window_mouse_up("left", (ev, cx) => h.onStageWindowUp(ev, cx))
-        .on_window_mouse_up("middle", (ev, cx) => h.onStageWindowUp(ev, cx));
+        .on_window_mouse_up("middle", (ev, cx) => h.onStageWindowUp(ev, cx))
+        .on_window_mouse_up("right", (ev, cx) => h.onStageWindowUp(ev, cx));
       if (drag.kind === "pan") root = root.cursor_grabbing();
       else if (drag.kind === "resize_inspector") root = root.cursor_col_resize();
     }

@@ -16,8 +16,8 @@ import {
   MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, KB_TOOK_KEY,
   KEY_CONTEXT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, alpha, clamp, gridSpecForZoom, snapGridUnits,
-  screenToWorld, nodeScreenRect, findPortHighlightTarget,
-  hitTestWire, marqueeHitTest, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
+  screenToWorld, nodeScreenRect, findPortHighlightTarget, findWireInsertTarget,
+  hitTestWire, marqueeHitTest, knifeHitWires, kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
 } from "./theme.js";
 import { PaletteView } from "./palette.js";
 import { CanvasView } from "./canvas.js";
@@ -53,6 +53,9 @@ export default class MatrixView extends View {
     this.panReady = false;
     this.showGrid = true;
     this.tomlScrollLine = 0;
+    this.quickAdd = null;
+    this.lastEmptyClickAt = 0;
+    this.lastEmptyClickPt = null;
     this.deleteModal = null;
     this.textEdit = null;
     this.saveNodeNameDraft = "my-node";
@@ -89,6 +92,7 @@ export default class MatrixView extends View {
     this.handle = null;
     this.graph = null;
     this.drag = null;
+    this.quickAdd = null;
     this.deleteModal = null;
     this.textEdit = null;
     this.openReq = null;
@@ -172,6 +176,7 @@ export default class MatrixView extends View {
     this.sessionId = sid;
     this.sel = { nodeIds: [], wireIds: [] };
     this.drag = null;
+    this.quickAdd = null;
     this.deleteModal = null;
     this.textEdit = null;
     this.guardConfirm = false;
@@ -345,6 +350,12 @@ export default class MatrixView extends View {
       }
       if (msg.deleteModal) this.deleteModal = msg.deleteModal;
       else if (msg.deleteModal === null) this.deleteModal = null;
+      if (msg.quickAdd === true) {
+        this.openQuickAdd(Math.round((this.canvasSize.w || 960) * 0.45), Math.round((this.canvasSize.h || 520) * 0.32), null, cx);
+        return;
+      } else if (msg.quickAdd === false) {
+        this.quickAdd = null;
+      }
       if (msg.fit) this.fitView();
       this.notifyAll(cx);
       return;
@@ -672,8 +683,183 @@ export default class MatrixView extends View {
     this.notifyOverlayOnly(cx);
   }
 
+  dropScopeQuick(cx) {
+    const nodes = this.graph?.nodes || [];
+    if (nodes.length > 0) {
+      // Attach Scope directly onto the rightmost node with a stdout port!
+      let target = null;
+      for (let i = 0; i < nodes.length; i++) {
+        const n = nodes[i];
+        if (n.node_type !== "probe" && (n.ports_out || []).some(p => p.id === "out")) {
+          if (!target || n.gx >= target.gx) target = n;
+        }
+      }
+      if (target) {
+        this.dispatchCmd({
+          op: "drop_node_on_port",
+          node_type: "probe",
+          target_node: target.id,
+          target_port: "out",
+          target_side: "out",
+          gx: target.gx + (target.gw || 16) + 4,
+          gy: target.gy,
+        }, cx, () => {
+          this.fitView();
+        });
+        return;
+      }
+    }
+    const c = screenToWorld((this.canvasSize.w || 960) / 2, (this.canvasSize.h || 520) / 2, this.camera);
+    const gx = snapGridUnits((c.x - 11 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+    const gy = snapGridUnits((c.y - 6.5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+    this.dispatchCmd({ op: "drop_node_on_canvas", node_type: "probe", gx, gy }, cx);
+  }
+
+  openQuickAdd(sx, sy, pendingWire, cx) {
+    this.commitActiveTextEdit(cx);
+    const wpt = screenToWorld(sx, sy, this.camera);
+    const gx = snapGridUnits((wpt.x - 8 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+    const gy = snapGridUnits((wpt.y - 4.5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+    this.quickAdd = {
+      x: sx,
+      y: sy,
+      gx,
+      gy,
+      query: "",
+      selectedIdx: 0,
+      pendingWire: pendingWire || null,
+    };
+    this.focusSelf(cx);
+    this.notifyOverlayOnly(cx);
+  }
+
+  closeQuickAdd(cx) {
+    if (!this.quickAdd) return;
+    this.quickAdd = null;
+    this.notifyOverlayOnly(cx);
+  }
+
+  getQuickAddItems() {
+    const qa = this.quickAdd;
+    const cats = this.graph?.palette || [];
+    const all = [];
+    for (let i = 0; i < cats.length; i++) {
+      const list = cats[i].nodes || [];
+      for (let j = 0; j < list.length; j++) all.push(list[j]);
+    }
+    let filtered = all;
+    if (qa?.pendingWire) {
+      const pw = qa.pendingWire;
+      filtered = filtered.filter(n => {
+        if (pw.fromSide === "out") {
+          return (n.ports_in || []).some(k => kindsCompatible(pw.wireKind, k));
+        }
+        return (n.ports_out || []).some(k => kindsCompatible(k, pw.wireKind));
+      });
+    }
+    const q = (qa?.query || "").trim().toLowerCase();
+    if (q) {
+      filtered = filtered.filter(n => {
+        const hay = [n.name, n.node_type, n.summary, n.cmd_hint, n.family, ...(n.words || [])].join(" ").toLowerCase();
+        return hay.includes(q);
+      });
+    }
+    return filtered.slice(0, 8);
+  }
+
+  commitQuickAdd(item, cx) {
+    const qa = this.quickAdd;
+    if (!qa || !item) return;
+    this.quickAdd = null;
+    this.notifyOverlayOnly(cx);
+    if (qa.pendingWire) {
+      const pw = qa.pendingWire;
+      this.dispatchCmd({
+        op: "drop_node_on_port",
+        node_type: item.node_type,
+        target_node: pw.fromNodeId,
+        target_port: pw.fromPortId,
+        target_side: pw.fromSide,
+        gx: qa.gx,
+        gy: qa.gy,
+      }, cx);
+    } else {
+      this.dispatchCmd({
+        op: "drop_node_on_canvas",
+        node_type: item.node_type,
+        gx: qa.gx,
+        gy: qa.gy,
+      }, cx);
+    }
+  }
+
+  nudgeSelection(dxUnits, dyUnits, cx) {
+    if (!this.sel.nodeIds.length || !this.graph?.nodes) return;
+    const moves = [];
+    for (let i = 0; i < this.graph.nodes.length; i++) {
+      const n = this.graph.nodes[i];
+      if (this.sel.nodeIds.includes(n.id)) {
+        moves.push([n.id, n.gx + dxUnits, n.gy + dyUnits]);
+      }
+    }
+    if (moves.length > 0) {
+      this.dispatchCmd({ op: "move_nodes", moves }, cx);
+    }
+  }
+
+  duplicateSelection(cx) {
+    if (!this.sel.nodeIds.length) return;
+    const prevIds = new Set((this.graph?.nodes || []).map(n => n.id));
+    this.dispatchCmd({ op: "duplicate_selection", node_ids: [...this.sel.nodeIds] }, cx, view => {
+      const added = (view?.nodes || []).filter(n => !prevIds.has(n.id)).map(n => n.id);
+      if (added.length > 0) this.sel = { nodeIds: added, wireIds: [] };
+    });
+  }
+
+  autoPanNearEdge(sp, cx) {
+    const w = this.canvasSize.w || 960;
+    const hPx = this.canvasSize.h || 520;
+    const margin = 42;
+    let pdx = 0;
+    let pdy = 0;
+    if (sp.x > 0 && sp.x < margin) pdx = Math.round(((margin - sp.x) / margin) * 12);
+    else if (sp.x > w - margin && sp.x < w) pdx = -Math.round(((sp.x - (w - margin)) / margin) * 12);
+    if (sp.y > 0 && sp.y < margin) pdy = Math.round(((margin - sp.y) / margin) * 12);
+    else if (sp.y > hPx - margin && sp.y < hPx) pdy = -Math.round(((sp.y - (hPx - margin)) / margin) * 12);
+    if (pdx !== 0 || pdy !== 0) {
+      this.camera.panX += pdx;
+      this.camera.panY += pdy;
+      if (this.drag && (this.drag.kind === "wire" || this.drag.kind === "unplug")) {
+        this.drag.originX += pdx;
+        this.drag.originY += pdy;
+      }
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
+  }
+
+  onStageRightDown(ev, cx) {
+    this.commitActiveTextEdit(cx);
+    this.closeQuickAdd(cx);
+    this.focusSelf(cx);
+    const sp = this.stagePtFromEvent(ev);
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "knife",
+      startWinX: wp.x,
+      startWinY: wp.y,
+      startX: sp.x,
+      startY: sp.y,
+      sx: sp.x,
+      sy: sp.y,
+      moved: false,
+      hitWireIds: [],
+    };
+    this.notifyOverlayOnly(cx);
+  }
+
   onPortMouseDown(node, port, side, ev, cx) {
     this.commitActiveTextEdit(cx);
+    this.closeQuickAdd(cx);
     this.focusSelf(cx);
 
     if (side === "in" && Boolean(ev?.modifiers?.control)) {
@@ -730,11 +916,13 @@ export default class MatrixView extends View {
       moved: true,
       highlight: null,
     };
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     this.notifyOverlayOnly(cx);
   }
 
   onStageMouseDown(ev, cx) {
     this.commitActiveTextEdit(cx);
+    this.closeQuickAdd(cx);
     this.focusSelf(cx);
     const sp = this.stagePtFromEvent(ev);
     const wp = this.winPt(ev);
@@ -758,10 +946,25 @@ export default class MatrixView extends View {
     const hitWire = hitTestWire(this.graph, this.camera, sp.x, sp.y);
     if (hitWire) {
       this.sel = { nodeIds: [], wireIds: [hitWire.id] };
+      this.lastEmptyClickAt = 0;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
       try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
       return;
     }
+
+    // Double-click empty canvas -> Contextual Quick-Add Fuzzy Popup right at cursor!
+    const now = Date.now();
+    if (
+      now - this.lastEmptyClickAt < 340 &&
+      this.lastEmptyClickPt &&
+      Math.hypot(sp.x - this.lastEmptyClickPt.x, sp.y - this.lastEmptyClickPt.y) < 18
+    ) {
+      this.lastEmptyClickAt = 0;
+      this.openQuickAdd(sp.x, sp.y, null, cx);
+      return;
+    }
+    this.lastEmptyClickAt = now;
+    this.lastEmptyClickPt = { x: sp.x, y: sp.y };
 
     // Empty canvas click: clear selection and start marquee (supports wire-only OR node marquee!)
     this.sel = { nodeIds: [], wireIds: [] };
@@ -784,7 +987,7 @@ export default class MatrixView extends View {
   onStageWindowMove(ev, cx) {
     const d = this.drag;
     if (!d) return;
-    if (ev?.pressed_button !== "left" && ev?.pressed_button !== "middle") {
+    if (ev?.pressed_button !== "left" && ev?.pressed_button !== "middle" && ev?.pressed_button !== "right") {
       this.cancelDrag(cx);
       return;
     }
@@ -816,6 +1019,20 @@ export default class MatrixView extends View {
       return;
     }
 
+    if (d.kind === "knife") {
+      d.sx = d.startX + wdx;
+      d.sy = d.startY + wdy;
+      if (Math.hypot(wdx, wdy) >= 6) d.moved = true;
+      const hits = d.moved ? knifeHitWires(this.graph, this.camera, d.startX, d.startY, d.sx, d.sy) : [];
+      const changed = hits.length !== (d.hitWireIds || []).length || hits.some((id, idx) => id !== d.hitWireIds[idx]);
+      d.hitWireIds = hits;
+      if (changed) {
+        try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      }
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
     if (d.kind === "marquee") {
       d.sx = d.startX + wdx;
       d.sy = d.startY + wdy;
@@ -830,8 +1047,9 @@ export default class MatrixView extends View {
       d.sx = sp.x;
       d.sy = sp.y;
       if (d.moved && sp.y >= 0 && sp.x >= 0) {
-        const cardW = 16 * GRID_UNIT;
-        const cardH = 9 * GRID_UNIT;
+        this.autoPanNearEdge(sp, cx);
+        const cardW = (d.paletteNode.node_type === "probe" ? 22 : 16) * GRID_UNIT;
+        const cardH = (d.paletteNode.node_type === "probe" ? 13 : 9) * GRID_UNIT;
         const wpt = screenToWorld(sp.x, sp.y, this.camera);
         d.snapGx = snapGridUnits((wpt.x - cardW / 2) / GRID_UNIT, this.camera.zoom);
         d.snapGy = snapGridUnits((wpt.y - cardH / 2) / GRID_UNIT, this.camera.zoom);
@@ -840,10 +1058,17 @@ export default class MatrixView extends View {
           sourceKindsIn: d.paletteNode.ports_in || [],
           sourceKindsOut: d.paletteNode.ports_out || [],
         });
+        const prevWtId = d.wireTarget?.wire?.id ?? null;
+        const canSplice = (d.paletteNode.ports_in || []).length > 0 && (d.paletteNode.ports_out || []).length > 0;
+        d.wireTarget = !d.highlight && canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, null) : null;
+        if ((d.wireTarget?.wire?.id ?? null) !== prevWtId) {
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        }
       } else {
         d.snapGx = null;
         d.snapGy = null;
         d.highlight = null;
+        d.wireTarget = null;
       }
       this.notifyOverlayOnly(cx);
       return;
@@ -854,17 +1079,24 @@ export default class MatrixView extends View {
       d.sx = d.startX + wdx;
       d.sy = d.startY + wdy;
       if (d.moved) {
+        const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
+        this.autoPanNearEdge(sp, cx);
         const deltaUnitsX = wdx / (this.camera.zoom * GRID_UNIT);
         const deltaUnitsY = wdy / (this.camera.zoom * GRID_UNIT);
         d.snapGx = snapGridUnits(d.node.gx + deltaUnitsX, this.camera.zoom);
         d.snapGy = snapGridUnits(d.node.gy + deltaUnitsY, this.camera.zoom);
-        const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
         d.highlight = findPortHighlightTarget(this.graph, this.camera, sp.x, sp.y, {
           wantSide: "either",
           sourceKindsIn: (d.node.ports_in || []).map(p => p.kind),
           sourceKindsOut: (d.node.ports_out || []).map(p => p.kind),
           excludeNodeId: d.node.id,
         });
+        const prevWtId = d.wireTarget?.wire?.id ?? null;
+        const canSplice = (d.node.ports_in || []).length > 0 && (d.node.ports_out || []).length > 0;
+        d.wireTarget = !d.highlight && canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, d.node.id) : null;
+        if ((d.wireTarget?.wire?.id ?? null) !== prevWtId) {
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        }
       }
       this.notifyOverlayOnly(cx);
       return;
@@ -873,6 +1105,7 @@ export default class MatrixView extends View {
     if (d.kind === "wire" || d.kind === "unplug") {
       d.sx = d.startX + wdx;
       d.sy = d.startY + wdy;
+      this.autoPanNearEdge({ x: d.sx, y: d.sy }, cx);
       d.highlight = findPortHighlightTarget(this.graph, this.camera, d.sx, d.sy, {
         wantSide: d.fromSide === "out" ? "in" : "out",
         wireKind: d.wireKind,
@@ -889,9 +1122,19 @@ export default class MatrixView extends View {
     if (!d) return;
     this.drag = null;
     this.notifyOverlayOnly(cx);
+    if (d.kind === "wire" || d.kind === "unplug" || d.kind === "knife" || d.wireTarget) {
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
 
     if (d.kind === "pan" || d.kind === "minimap" || d.kind === "resize_inspector") {
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      return;
+    }
+
+    if (d.kind === "knife") {
+      if (d.moved && (d.hitWireIds || []).length > 0) {
+        this.dispatchCmd({ op: "delete_selection", node_ids: [], wire_ids: d.hitWireIds }, cx);
+      }
       return;
     }
 
@@ -906,6 +1149,14 @@ export default class MatrixView extends View {
           gx: d.snapGx ?? null,
           gy: d.snapGy ?? null,
         }, cx);
+      } else if (d.moved && d.wireTarget) {
+        this.dispatchCmd({
+          op: "insert_node_on_wire",
+          node_type: d.paletteNode.node_type,
+          wire_id: d.wireTarget.wire.id,
+          gx: d.snapGx ?? null,
+          gy: d.snapGy ?? null,
+        }, cx);
       } else {
         let gx = 2;
         let gy = 2;
@@ -913,7 +1164,6 @@ export default class MatrixView extends View {
           gx = d.snapGx;
           gy = d.snapGy;
         } else {
-          // Click on palette card -> place neatly inside current viewport!
           const nodes = this.graph?.nodes || [];
           if (nodes.length === 0) {
             const c = screenToWorld((this.canvasSize.w || 960) / 2, (this.canvasSize.h || 520) / 2, this.camera);
@@ -955,6 +1205,14 @@ export default class MatrixView extends View {
           gx: d.snapGx ?? null,
           gy: d.snapGy ?? null,
         }, cx);
+      } else if (d.wireTarget) {
+        this.dispatchCmd({
+          op: "move_node_onto_wire",
+          node_id: d.node.id,
+          wire_id: d.wireTarget.wire.id,
+          gx: d.snapGx ?? null,
+          gy: d.snapGy ?? null,
+        }, cx);
       } else if (d.snapGx != null && d.snapGy != null && (d.snapGx !== d.node.gx || d.snapGy !== d.node.gy)) {
         this.dispatchCmd({ op: "move_node", node_id: d.node.id, gx: d.snapGx, gy: d.snapGy }, cx);
       }
@@ -968,6 +1226,14 @@ export default class MatrixView extends View {
         const to_node = d.fromSide === "out" ? d.highlight.node.id : d.fromNodeId;
         const to_port = d.fromSide === "out" ? d.highlight.port.id : d.fromPortId;
         this.dispatchCmd({ op: "connect", from_node, from_port, to_node, to_port }, cx);
+      } else if (Math.hypot(d.sx - d.originX, d.sy - d.originY) >= 28) {
+        // Bitwig gesture: releasing a dragged wire in empty space opens Quick-Add & auto-wires!
+        this.openQuickAdd(d.sx, d.sy, {
+          fromNodeId: d.fromNodeId,
+          fromPortId: d.fromPortId,
+          fromSide: d.fromSide,
+          wireKind: d.wireKind,
+        }, cx);
       }
       return;
     }
@@ -1001,7 +1267,12 @@ export default class MatrixView extends View {
 
   cancelDrag(cx) {
     if (!this.drag) return;
-    const needCanvas = this.drag.kind === "unplug" || this.drag.kind === "pan";
+    const needCanvas =
+      this.drag.kind === "unplug" ||
+      this.drag.kind === "pan" ||
+      this.drag.kind === "wire" ||
+      this.drag.kind === "knife" ||
+      Boolean(this.drag.wireTarget);
     this.drag = null;
     this.notifyOverlayOnly(cx);
     if (needCanvas) {
@@ -1142,6 +1413,46 @@ export default class MatrixView extends View {
         this.closeDeleteModal(cx);
       } else if (key === "enter") {
         this.confirmDeleteModal(cx);
+      }
+      return;
+    }
+
+    if (this.quickAdd) {
+      const qa = this.quickAdd;
+      const items = this.getQuickAddItems();
+      if (key === "escape") {
+        this.closeQuickAdd(cx);
+        return;
+      }
+      if (key === "enter") {
+        const pick = items[clamp(qa.selectedIdx || 0, 0, Math.max(0, items.length - 1))];
+        if (pick) this.commitQuickAdd(pick, cx);
+        else this.closeQuickAdd(cx);
+        return;
+      }
+      if (key === "up") {
+        qa.selectedIdx = Math.max(0, (qa.selectedIdx || 0) - 1);
+        this.notifyOverlayOnly(cx);
+        return;
+      }
+      if (key === "down") {
+        qa.selectedIdx = Math.min(Math.max(0, items.length - 1), (qa.selectedIdx || 0) + 1);
+        this.notifyOverlayOnly(cx);
+        return;
+      }
+      if (key === "backspace") {
+        qa.query = (qa.query || "").slice(0, -1);
+        qa.selectedIdx = 0;
+        this.notifyOverlayOnly(cx);
+        return;
+      }
+      const ch = typeof ev?.key_char === "string" && ev.key_char.length > 0
+        ? ev.key_char
+        : (key === "space" ? " " : key.length === 1 ? key : "");
+      if (ch && !ctrl && !mod.alt && !mod.platform) {
+        qa.query = (qa.query || "") + ch;
+        qa.selectedIdx = 0;
+        this.notifyOverlayOnly(cx);
       }
       return;
     }
@@ -1322,6 +1633,15 @@ export default class MatrixView extends View {
         try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         cx.notify();
         return;
+      }
+      if (key === "left" || key === "right" || key === "up" || key === "down") {
+        if (this.sel.nodeIds.length > 0) {
+          const step = gridSpecForZoom(this.camera.zoom).snapUnits;
+          const dx = key === "left" ? -step : key === "right" ? step : 0;
+          const dy = key === "up" ? -step : key === "down" ? step : 0;
+          this.nudgeSelection(dx, dy, cx);
+          return;
+        }
       }
       if (key === "enter" && this.sel.nodeIds.length === 1) {
         const node = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
@@ -1685,6 +2005,8 @@ export default class MatrixView extends View {
       .on_action("matrix.escape", (_e, cx) => {
         if (this.deleteModal) {
           this.closeDeleteModal(cx);
+        } else if (this.quickAdd) {
+          this.closeQuickAdd(cx);
         } else if (this.drag) {
           this.cancelDrag(cx);
         } else if (this.textEdit) {
@@ -1701,6 +2023,10 @@ export default class MatrixView extends View {
       .on_action("matrix.run", (_e, cx) => {
         if (this.deleteModal) {
           this.confirmDeleteModal(cx);
+        } else if (this.quickAdd) {
+          const items = this.getQuickAddItems();
+          const pick = items[clamp(this.quickAdd.selectedIdx || 0, 0, Math.max(0, items.length - 1))];
+          if (pick) this.commitQuickAdd(pick, cx);
         } else if (this.textEdit) {
           if (this.textEdit.kind === "toml") {
             this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
@@ -1712,29 +2038,36 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.undo", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
+        if (!this.textEdit && !this.deleteModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
       })
       .on_action("matrix.redo", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
+        if (!this.textEdit && !this.deleteModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
       })
       .on_action("matrix.backspace", (_e, cx) => {
         if (this.deleteModal) return;
-        if (this.textEdit) {
+        if (this.quickAdd) {
+          this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
+        } else if (this.textEdit) {
           this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
         } else {
           this.deleteSelection(cx);
         }
       })
       .on_action("matrix.delete", (_e, cx) => {
-        if (this.deleteModal) return;
+        if (this.deleteModal || this.quickAdd) return;
         if (this.textEdit) {
           this.onKeyDown({ key: "delete", modifiers: {} }, cx);
         } else {
           this.deleteSelection(cx);
         }
       })
+      .on_action("matrix.duplicate", (_e, cx) => {
+        if (!this.textEdit && !this.deleteModal && !this.quickAdd) {
+          this.duplicateSelection(cx);
+        }
+      })
       .on_action("matrix.select_all", (_e, cx) => {
-        if (this.deleteModal) return;
+        if (this.deleteModal || this.quickAdd) return;
         if (this.textEdit) {
           this.textEdit.cursor = 0;
           this.notifyAll(cx);

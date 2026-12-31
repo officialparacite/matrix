@@ -96,6 +96,9 @@ pub enum MatrixCommand {
         gx: i32,
         gy: i32,
     },
+    MoveNodes {
+        moves: Vec<(u32, i32, i32)>,
+    },
     MoveNodeOntoPort {
         node_id: u32,
         target_node: u32,
@@ -105,6 +108,25 @@ pub enum MatrixCommand {
         gx: Option<i32>,
         #[serde(default)]
         gy: Option<i32>,
+    },
+    InsertNodeOnWire {
+        node_type: String,
+        wire_id: u32,
+        #[serde(default)]
+        gx: Option<i32>,
+        #[serde(default)]
+        gy: Option<i32>,
+    },
+    MoveNodeOntoWire {
+        node_id: u32,
+        wire_id: u32,
+        #[serde(default)]
+        gx: Option<i32>,
+        #[serde(default)]
+        gy: Option<i32>,
+    },
+    DuplicateSelection {
+        node_ids: Vec<u32>,
     },
     Connect {
         from_node: u32,
@@ -306,8 +328,12 @@ pub struct SnapRules {
 pub struct NodeScope {
     pub in_lines: usize,
     pub out_lines: usize,
+    #[serde(default)]
+    pub out_bytes: usize,
     pub in_head: Vec<String>,
     pub out_head: Vec<String>,
+    #[serde(default)]
+    pub stderr_head: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
     #[serde(skip_serializing_if = "Option::is_none")]

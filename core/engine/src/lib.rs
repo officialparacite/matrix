@@ -579,4 +579,82 @@ echo "done"
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn scope_probe_transparent_passthrough_live_preview_wire_insert_autopush_and_duplicate() {
+        // 1. Scratch pipeline (NO pinned spool!) `echo hello_world | grep -i hello` previews LIVE automatically!
+        let (mut sess, mut reg) = make_sess("echo hello_world | grep -i hello", false);
+        let mut probs = Vec::new();
+        let v0 = build_view(&sess, &reg, Vec::new());
+        let grep_id = v0.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let grep_sc = v0.scopes.get(&grep_id).expect("scratch live preview must run on echo -> grep");
+        assert_eq!(grep_sc.out_lines, 1);
+        assert_eq!(grep_sc.out_head.first().map(|s| s.as_str()), Some("hello_world"));
+        assert_eq!(grep_sc.exit_code, Some(0));
+
+        // 2. Drag-to-Insert `probe` (Scope oscilloscope) directly onto the wire between echo -> grep!
+        let w_eg = sess.graph.wires[0].id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::InsertNodeOnWire {
+                node_type: "probe".into(),
+                wire_id: w_eg,
+                gx: Some(12),
+                gy: Some(2),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(probs.is_empty());
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let probe_n = v1.nodes.iter().find(|n| n.node_type == "probe").expect("probe inserted");
+        // Scope shows live stdout, bytes, and exit code!
+        let psc = v1.scopes.get(&probe_n.id).expect("probe scope");
+        assert_eq!(psc.out_lines, 1);
+        assert!(psc.out_bytes >= 11);
+        assert_eq!(psc.out_head.first().map(|s| s.as_str()), Some("hello_world"));
+        // Transparent zero-overhead bash: emitted bash does NOT contain `cat` or `probe`!
+        assert_eq!(v1.bash, "echo hello_world | grep -i hello");
+
+        // 3. Auto-push overlap prevention: dropping another node right on top of `echo` pushes without overlapping!
+        let echo_pos = (v1.nodes[0].gx, v1.nodes[0].gy);
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "count-lines".into(),
+                gx: echo_pos.0,
+                gy: echo_pos.1,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        for i in 0..v2.nodes.len() {
+            for j in (i + 1)..v2.nodes.len() {
+                let a = &v2.nodes[i];
+                let b = &v2.nodes[j];
+                let ox = a.gx < b.gx + b.gw && a.gx + a.gw > b.gx;
+                let oy = a.gy < b.gy + b.gh && a.gy + a.gh > b.gy;
+                assert!(!(ox && oy), "auto-push failed to resolve overlap: {} vs {}", a.node_type, b.node_type);
+            }
+        }
+
+        // 4. Duplicate selection (`Ctrl+D`) clones nodes + internal wire cleanly without overlap!
+        let before_n = v2.nodes.len();
+        let before_w = v2.wires.len();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DuplicateSelection {
+                node_ids: vec![v2.nodes[0].id, probe_n.id],
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v3.nodes.len(), before_n + 2);
+        assert_eq!(v3.wires.len(), before_w + 1);
+    }
 }

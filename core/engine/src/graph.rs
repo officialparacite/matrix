@@ -373,14 +373,17 @@ impl<'a> BashEmitter<'a> {
         let mut first = true;
         loop {
             self.consumed.insert(cur);
-            let mut cmd = self.render_single_node(cur);
-            if first {
-                if let Some(in_var) = stdin_redir {
-                    cmd = attach_stdin_redir(&cmd, in_var);
+            let is_probe = self.graph.node(cur).map(|n| n.node_type == "probe").unwrap_or(false);
+            if !is_probe {
+                let mut cmd = self.render_single_node(cur);
+                if first {
+                    if let Some(in_var) = stdin_redir {
+                        cmd = attach_stdin_redir(&cmd, in_var);
+                    }
+                    first = false;
                 }
-                first = false;
+                parts.push(cmd);
             }
-            parts.push(cmd);
             if stop_at == Some(cur) {
                 break;
             }
@@ -410,14 +413,18 @@ impl<'a> BashEmitter<'a> {
                 break;
             }
             self.consumed.insert(cur);
-            let mut cmd = self.render_single_node(cur);
-            if first {
-                if let Some(in_var) = stdin_redir {
-                    cmd = attach_stdin_redir(&cmd, in_var);
+            // Transparent zero-overhead Scope (`probe`): inspects live stream without polluting emitted bash!
+            let is_probe = self.graph.node(cur).map(|n| n.node_type == "probe").unwrap_or(false);
+            if !is_probe {
+                let mut cmd = self.render_single_node(cur);
+                if first {
+                    if let Some(in_var) = stdin_redir {
+                        cmd = attach_stdin_redir(&cmd, in_var);
+                    }
+                    first = false;
                 }
-                first = false;
+                pipe_parts.push(cmd);
             }
-            pipe_parts.push(cmd);
 
             let mut pipe_outs: Vec<GraphWire> = self
                 .graph
@@ -438,7 +445,7 @@ impl<'a> BashEmitter<'a> {
                 continue;
             }
 
-            if pipe_outs.len() >= 2 {
+            if pipe_outs.len() >= 2 && !pipe_parts.is_empty() {
                 // Deterministic stream fan-out: scoped subshell with temp file + EXIT trap!
                 self.temp_idx += 1;
                 let tvar = format!("_m{}", self.temp_idx);
