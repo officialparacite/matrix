@@ -162,9 +162,10 @@ export class PaletteView extends View {
     ];
     for (let i = 0; i < cats.length; i++) {
       const c = cats[i];
+      const shortLbl = c.id === "variables" ? "Vars" : c.id === "conditions" ? "Logic" : c.label;
       gridItems.push({
         id: c.id,
-        label: c.label,
+        label: shortLbl,
         count: (c.nodes || []).length,
         color: familyColor(c.id),
       });
@@ -173,10 +174,10 @@ export class PaletteView extends View {
     const catBar = h_flex()
       .id("mx-pal-cats")
       .w_full()
-      .h(34)
+      .h(36)
       .flex_none()
       .px(10)
-      .gap(5)
+      .gap(6)
       .items_center()
       .bg("#0a120e")
       .border_b(1)
@@ -189,31 +190,41 @@ export class PaletteView extends View {
       catBar.child(
         h_flex()
           .id(`mx-cat-${item.id}`)
-          .flex_none()
-          .h(24)
-          .px(8)
-          .gap(5)
+          .flex_1()
+          .min_w(0)
+          .h(26)
+          .px(7)
+          .gap(4)
           .rounded(5)
           .items_center()
-          .bg(selected ? alpha(item.color, 0.22) : "#111b15")
+          .justify_between()
+          .bg(selected ? alpha(item.color, 0.24) : "#111c16")
           .border(1)
-          .border_color(selected ? item.color : BORDER_SUBTLE)
+          .border_color(selected ? item.color : BORDER)
           .cursor_pointer()
           .on_mouse_down("left", (_e, cx) => {
             h.setActiveCategory(item.id, cx);
           })
           .child(
             div()
+              .flex_1()
+              .min_w(0)
+              .truncate()
               .text_size(11.5)
-              .font_weight(selected ? 700 : 500)
+              .font_weight(selected ? 700 : 600)
               .text_color(selected ? WHITE : FG)
-              .whitespace_nowrap()
               .child(item.label)
           )
           .child(
             div()
+              .flex_none()
+              .px(5)
+              .py(0.5)
+              .rounded(4)
+              .bg(selected ? alpha(item.color, 0.25) : INPUT_BG)
               .text_size(10.5)
-              .text_color(selected ? item.color : DIM)
+              .font_weight(700)
+              .text_color(selected ? WHITE : MUTED)
               .child(String(item.count))
           )
       );

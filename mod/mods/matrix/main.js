@@ -933,6 +933,8 @@ export default class MatrixView extends View {
       draggedNodes,
       startWinX: wp.x,
       startWinY: wp.y,
+      startPanX: this.camera.panX,
+      startPanY: this.camera.panY,
       startX: r.x + r.w / 2,
       startY: r.y + r.h / 2,
       sx: r.x + r.w / 2,
@@ -1405,19 +1407,28 @@ export default class MatrixView extends View {
       if (d.moved) {
         const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
         this.autoPanNearEdge(sp, cx);
-        const deltaUnitsX = wdx / (this.camera.zoom * GRID_UNIT);
-        const deltaUnitsY = wdy / (this.camera.zoom * GRID_UNIT);
-        d.snapGx = snapGridUnits(d.node.gx + deltaUnitsX, this.camera.zoom);
-        d.snapGy = snapGridUnits(d.node.gy + deltaUnitsY, this.camera.zoom);
-        d.dgx = d.snapGx - d.node.gx;
-        d.dgy = d.snapGy - d.node.gy;
+        // Smooth fine grid stepping (1 unit = 20px, or 2 units when zoomed far out) + pan compensation!
+        const panDx = (d.startPanX ?? this.camera.panX) - this.camera.panX;
+        const panDy = (d.startPanY ?? this.camera.panY) - this.camera.panY;
+        const deltaUnitsX = (wdx + panDx) / (this.camera.zoom * GRID_UNIT);
+        const deltaUnitsY = (wdy + panDy) / (this.camera.zoom * GRID_UNIT);
+        const dragStep = this.camera.zoom >= 0.45 ? 1 : 2;
+        d.dgx = Math.round(deltaUnitsX / dragStep) * dragStep;
+        d.dgy = Math.round(deltaUnitsY / dragStep) * dragStep;
+        d.snapGx = clamp(d.node.gx + d.dgx, -10000, 10000);
+        d.snapGy = clamp(d.node.gy + d.dgy, -10000, 10000);
         for (let i = 0; i < d.draggedNodes.length; i++) {
           const dn = d.draggedNodes[i];
           dn.gx = clamp(dn.origGx + d.dgx, -10000, 10000);
           dn.gy = clamp(dn.origGy + d.dgy, -10000, 10000);
         }
+
+        // Only auto-splice / port-highlight when dragging an UNCONNECTED node (never steal a normal move!)
         const single = d.draggedNodes.length === 1;
-        d.highlight = single
+        const isUnwired = single && !(this.graph?.wires || []).some(
+          w => w.from_node === d.node.id || w.to_node === d.node.id
+        );
+        d.highlight = isUnwired
           ? findPortHighlightTarget(this.graph, this.camera, sp.x, sp.y, {
               wantSide: "either",
               sourceKindsIn: (d.node.ports_in || []).map(p => p.kind),
@@ -1425,7 +1436,7 @@ export default class MatrixView extends View {
               excludeNodeId: d.node.id,
             })
           : null;
-        const canSplice = single && (d.node.ports_in || []).length > 0 && (d.node.ports_out || []).length > 0;
+        const canSplice = isUnwired && (d.node.ports_in || []).length > 0 && (d.node.ports_out || []).length > 0;
         d.wireTarget = !d.highlight && canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, d.node.id) : null;
 
         // Live Bitwig grid-quantized positions + live auto-push neighbor slides + live flexing wires!
@@ -1471,6 +1482,18 @@ export default class MatrixView extends View {
   onStageWindowUp(_ev, cx) {
     const d = this.drag;
     if (!d) return;
+    // Optimistically apply final dragged/pushed positions BEFORE clearing `this.drag`
+    // so the node & wires NEVER flash back to their old position while `matrix-core` saves!
+    if (d.kind === "node" && d.moved && d.livePositions && this.graph?.nodes) {
+      for (let i = 0; i < this.graph.nodes.length; i++) {
+        const gn = this.graph.nodes[i];
+        const lp = d.livePositions.get(gn.id);
+        if (lp) {
+          gn.gx = lp.gx;
+          gn.gy = lp.gy;
+        }
+      }
+    }
     this.drag = null;
     this.notifyOverlayOnly(cx);
     if (d.kind === "wire" || d.kind === "unplug" || d.kind === "knife" || d.kind === "node" || d.livePositions || d.wireTarget) {
@@ -1603,7 +1626,7 @@ export default class MatrixView extends View {
           gx: d.snapGx ?? null,
           gy: d.snapGy ?? null,
         }, cx);
-      } else if (d.snapGx != null && d.snapGy != null && (d.snapGx !== d.node.gx || d.snapGy !== d.node.gy)) {
+      } else if (d.snapGx != null && d.snapGy != null && (d.dgx !== 0 || d.dgy !== 0)) {
         this.dispatchCmd({ op: "move_node", node_id: d.node.id, gx: d.snapGx, gy: d.snapGy }, cx);
       }
       return;
