@@ -540,6 +540,85 @@ def test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp):
     print("[PASS] Milestones A & B + formatted var= strings (Block Sub-Grid, Solo, Universal Scope, Pre-Cords, var= format)")
 
 
+def test_dock_module_flush_splice_and_shift_suppress(tmp):
+    sid = f"e2e-dock-{os.getpid()}"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "scratch",
+        "cwd": tmp,
+        "cmd": "echo alpha | wc -l",
+        "start_collapsed": False,
+    })
+    echo_n = next(n for n in v["nodes"] if n["node_type"] == "print")
+    wc_n = next(n for n in v["nodes"] if n["node_type"] == "count-lines")
+
+    # 1. Left-drop `keep-lines` onto `wc -l` -> flush abutment + splice `echo -> grep -> wc -l`!
+    v = run_cmd(sid, {
+        "op": "dock_module",
+        "node_id": None,
+        "node_type": "keep-lines",
+        "target_node": wc_n["id"],
+        "side": "left",
+        "auto_wire": True,
+    })
+    grep_n = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    wc_after = next(n for n in v["nodes"] if n["id"] == wc_n["id"])
+    assert wc_after["gx"] == grep_n["gx"] + grep_n["gw"], (grep_n, wc_after)
+    assert any(w["from_node"] == echo_n["id"] and w["to_node"] == grep_n["id"] for w in v["wires"]), v["wires"]
+    assert any(w["from_node"] == grep_n["id"] and w["to_node"] == wc_n["id"] for w in v["wires"]), v["wires"]
+
+    # Single atomic undo restores original 2-node pipeline!
+    v = run_cmd(sid, {"op": "undo"})
+    assert len(v["nodes"]) == 2 and v["bash"] == "echo alpha | wc -l", v["bash"]
+    wires_before = len(v["wires"])
+
+    # 2. Right-drop with `auto_wire: False` (Shift suppress) -> flush right, zero new wires!
+    v = run_cmd(sid, {
+        "op": "dock_module",
+        "node_id": None,
+        "node_type": "keep-lines",
+        "target_node": echo_n["id"],
+        "side": "right",
+        "auto_wire": False,
+    })
+    g2 = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    assert g2["gx"] == echo_n["gx"] + echo_n["gw"], (echo_n, g2)
+    assert len(v["wires"]) == wires_before, v["wires"]
+
+    # 3. Existing unwired node docked right onto `echo` -> splices `echo -> grep -> wc -l`!
+    v = run_cmd(sid, {
+        "op": "dock_module",
+        "node_id": g2["id"],
+        "node_type": None,
+        "target_node": echo_n["id"],
+        "side": "right",
+        "auto_wire": True,
+    })
+    wc3 = next(n for n in v["nodes"] if n["id"] == wc_n["id"])
+    g3 = next(n for n in v["nodes"] if n["id"] == g2["id"])
+    assert wc3["gx"] >= g3["gx"] + g3["gw"], (g3, wc3)
+    assert any(w["from_node"] == echo_n["id"] and w["to_node"] == g3["id"] for w in v["wires"]), v["wires"]
+    assert any(w["from_node"] == g3["id"] and w["to_node"] == wc3["id"] for w in v["wires"]), v["wires"]
+
+    # 4. Right-drop transparent Scope (`probe`) onto `echo` -> splices `echo -> probe -> grep` with zero bash pollution!
+    v = run_cmd(sid, {
+        "op": "dock_module",
+        "node_id": None,
+        "node_type": "probe",
+        "target_node": echo_n["id"],
+        "side": "right",
+        "auto_wire": True,
+    })
+    pr = next(n for n in v["nodes"] if n["node_type"] == "probe")
+    assert any(w["from_node"] == echo_n["id"] and w["to_node"] == pr["id"] for w in v["wires"]), v["wires"]
+    assert any(w["from_node"] == pr["id"] and w["to_node"] == g3["id"] for w in v["wires"]), v["wires"]
+    assert "mktemp" not in v["bash"] and "probe" not in v["bash"], v["bash"]
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Bitwig module-on-module docking (flush abutment, left/right splice, Scope tap, Shift suppress, single undo)")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -551,6 +630,7 @@ def main():
         test_huge_script_and_factory_reset(tmp)
         test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp)
         test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp)
+        test_dock_module_flush_splice_and_shift_suppress(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

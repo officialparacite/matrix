@@ -968,4 +968,121 @@ echo "done"
         let vlit = build_view(&sess_fmt, &reg_fmt, Vec::new());
         assert!(vlit.bash.contains("URL='https://$HOST:$PORT/v1'"), "literal var bash={}", vlit.bash);
     }
+
+    #[test]
+    fn module_on_module_docking_right_left_splice_and_shift_suppress() {
+        let (mut sess, mut reg) = make_sess("echo alpha | wc -l", false);
+        let mut probs = Vec::new();
+        let v0 = build_view(&sess, &reg, Vec::new());
+        let echo_n = v0.nodes.iter().find(|n| n.node_type == "print").unwrap().clone();
+        let wc_n = v0.nodes.iter().find(|n| n.node_type == "count-lines").unwrap().clone();
+
+        // 1. Left-drop `keep-lines` onto `wc -l`: splices `echo -> grep -> wc -l` and pushes `wc -l` flush right!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DockModule {
+                node_id: None,
+                node_type: Some("keep-lines".into()),
+                target_node: wc_n.id,
+                side: "left".into(),
+                auto_wire: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let grep_n = v1.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        let wc_after = v1.nodes.iter().find(|n| n.id == wc_n.id).unwrap();
+        assert_eq!(wc_after.gx, grep_n.gx + grep_n.gw, "wc must sit flush right of spliced grep");
+        assert!(v1.wires.iter().any(|w| w.from_node == echo_n.id && w.to_node == grep_n.id), "wires={:?}", v1.wires);
+        assert!(v1.wires.iter().any(|w| w.from_node == grep_n.id && w.to_node == wc_n.id), "wires={:?}", v1.wires);
+
+        // Single undo reverts splice + push + insert atomically!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
+        let vu = build_view(&sess, &reg, Vec::new());
+        assert_eq!(vu.nodes.len(), 2);
+        assert_eq!(vu.bash, "echo alpha | wc -l");
+
+        // 2. Right-drop `keep-lines` onto `echo` with `auto_wire: false` (Shift suppress): flush, zero new wire!
+        let wires_before = vu.wires.len();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DockModule {
+                node_id: None,
+                node_type: Some("keep-lines".into()),
+                target_node: echo_n.id,
+                side: "right".into(),
+                auto_wire: false,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        let g2 = v2.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        assert_eq!(g2.gx, echo_n.gx + echo_n.gw, "must dock flush right of echo");
+        assert_eq!(v2.wires.len(), wires_before, "Shift-suppress must NOT auto-wire");
+
+        // 3. Existing unwired node (`g2`) docked right onto `echo` with `auto_wire: true`:
+        //    splices `echo -> grep -> wc -l` and pushes `wc -l` flush right!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DockModule {
+                node_id: Some(g2.id),
+                node_type: None,
+                target_node: echo_n.id,
+                side: "right".into(),
+                auto_wire: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        let wc3 = v3.nodes.iter().find(|n| n.id == wc_n.id).unwrap();
+        let g3 = v3.nodes.iter().find(|n| n.id == g2.id).unwrap();
+        assert_eq!(g3.gx, echo_n.gx + echo_n.gw);
+        assert!(wc3.gx >= g3.gx + g3.gw, "downstream wc must be pushed clear of docked grep");
+        assert!(v3.wires.iter().any(|w| w.from_node == echo_n.id && w.to_node == g3.id));
+        assert!(v3.wires.iter().any(|w| w.from_node == g3.id && w.to_node == wc3.id));
+
+        // 4. Right-drop transparent Scope (`probe`) onto `echo` -> splices `echo -> probe -> grep` with zero bash pollution!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DockModule {
+                node_id: None,
+                node_type: Some("probe".into()),
+                target_node: echo_n.id,
+                side: "right".into(),
+                auto_wire: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v4 = build_view(&sess, &reg, Vec::new());
+        let probe_n = v4.nodes.iter().find(|n| n.node_type == "probe").unwrap();
+        assert!(v4.wires.iter().any(|w| w.from_node == echo_n.id && w.to_node == probe_n.id));
+        assert!(v4.wires.iter().any(|w| w.from_node == probe_n.id && w.to_node == g3.id));
+        assert!(!v4.bash.contains("mktemp") && !v4.bash.contains("probe"), "bash={}", v4.bash);
+
+        // 5. Already-wired node docked onto another node NEVER adds unexpected wires!
+        let wires_v4 = v4.wires.len();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DockModule {
+                node_id: Some(g3.id),
+                node_type: None,
+                target_node: wc3.id,
+                side: "right".into(),
+                auto_wire: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v5 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v5.wires.len(), wires_v4, "already-wired node must NOT auto-wire on dock");
+    }
 }

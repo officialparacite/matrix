@@ -8,7 +8,7 @@ import { h_flex, v_flex, Input } from "gpui-base";
 import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
-  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, VIOLET, RED,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
   MATRIX_TERM_BLOCKS_KEY,
   sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META, safeText, truncate,
 } from "./theme.js";
@@ -342,32 +342,23 @@ export class PaletteView extends View {
       .flex_none()
       .rounded(9)
       .bg(CARD_BG)
-      .border(1)
-      .border_color(alpha(AMBER, 0.55))
+      .border(2.2)
+      .border_color(alpha(AMBER, 0.86))
       .overflow_hidden()
       .cursor_grab()
       .on_mouse_down("left", (ev, cx) => {
         h.startTerminalBlockDrag(tb, ev, cx);
       })
       .child(
-        div()
-          .w_full()
-          .px(11)
-          .pt(5)
-          .pb(1)
-          .flex_none()
-          .child(div().w_full().h(3).rounded_full().bg(AMBER))
-      )
-      .child(
         h_flex()
           .w_full()
-          .h(25)
+          .h(28)
           .px(10)
           .gap(6)
           .items_center()
           .justify_between()
           .border_b(1)
-          .border_color(BORDER_SUBTLE)
+          .border_color(alpha(AMBER, 0.24))
           .child(
             div()
               .flex_1()
@@ -476,33 +467,23 @@ export class PaletteView extends View {
       .flex_none()
       .rounded(9)
       .bg(CARD_BG)
-      .border(1)
-      .border_color(alpha(famCol, 0.45))
+      .border(2.2)
+      .border_color(node.effect === "changes" ? alpha(ORANGE, 0.9) : alpha(famCol, 0.84))
       .overflow_hidden()
       .cursor_grab()
       .on_mouse_down("left", (ev, cx) => {
         h.startPaletteDrag(node, ev, cx);
       })
-      // Inset rounded family bar INSIDE the card so all 4 curved corners stay crisp!
-      .child(
-        div()
-          .w_full()
-          .px(11)
-          .pt(5)
-          .pb(1)
-          .flex_none()
-          .child(div().w_full().h(3).rounded_full().bg(famCol))
-      )
       .child(
         h_flex()
           .w_full()
-          .h(25)
+          .h(28)
           .px(10)
           .gap(6)
           .items_center()
           .justify_between()
           .border_b(1)
-          .border_color(BORDER_SUBTLE)
+          .border_color(alpha(famCol, 0.24))
           .child(
             div()
               .flex_1()

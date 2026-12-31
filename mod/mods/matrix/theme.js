@@ -107,8 +107,8 @@ export const U = 1.25;
 
 // World micro-grid unit: 1 unit = 20px (16 * 1.25 -> standard 16x9 card = 320x180 px at 100% zoom)
 export const GRID_UNIT = 20;
-export const CARD_TOP_H = 9;
-export const CARD_HEADER_H = 33;
+export const CARD_TOP_H = 0;
+export const CARD_HEADER_H = 34;
 export const CARD_FOOTER_H = 24;
 export const CARD_PORT_INSET = 14;
 export const HIGHLIGHT_RADIUS = 46;
@@ -574,6 +574,282 @@ export function previewCollisionShifts(graph, anchorRects) {
     }
   }
   return shifts;
+}
+
+/**
+ * 1D rightward auto-push preview for Bitwig module-on-module flush docking
+ * (matches Rust `resolve_collisions_rightward` 1:1).
+ */
+export function previewRightwardShifts(graph, anchorRects) {
+  const nodes = graph?.nodes || [];
+  if (!nodes.length || !Array.isArray(anchorRects) || anchorRects.length === 0) return new Map();
+  const anchorIds = new Set(anchorRects.map(a => a.id));
+  const all = [];
+  for (let i = 0; i < anchorRects.length; i++) {
+    const a = anchorRects[i];
+    all.push({
+      isAnchor: true,
+      id: a.id,
+      gx: a.gx,
+      gy: a.gy,
+      origGx: a.origGx ?? a.gx,
+      origGy: a.origGy ?? a.gy,
+      gw: Math.max(14, a.gw || 16),
+      gh: Math.max(8, a.gh || 9),
+      node: a.node || null,
+    });
+  }
+  const firstNonAnchor = all.length;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (anchorIds.has(n.id)) continue;
+    all.push({
+      isAnchor: false,
+      id: n.id,
+      gx: n.gx,
+      gy: n.gy,
+      origGx: n.gx,
+      origGy: n.gy,
+      gw: Math.max(14, n.gw || 16),
+      gh: Math.max(8, n.gh || 9),
+      node: n,
+    });
+  }
+  for (let pass = 0; pass < 32; pass++) {
+    let moved = false;
+    for (let i = 0; i < all.length; i++) {
+      const a = all[i];
+      for (let j = firstNonAnchor; j < all.length; j++) {
+        if (i === j) continue;
+        const b = all[j];
+        if (!a.isAnchor && a.id > b.id) continue;
+        const ox = a.gx < b.gx + b.gw && a.gx + a.gw > b.gx;
+        const oy = a.gy < b.gy + b.gh && a.gy + a.gh > b.gy;
+        if (ox && oy) {
+          const nextX = clamp(a.gx + a.gw, -10000, 10000);
+          if (b.gx !== nextX) {
+            b.gx = nextX;
+            moved = true;
+          }
+        }
+      }
+    }
+    if (!moved) break;
+  }
+  const shifts = new Map();
+  for (let i = firstNonAnchor; i < all.length; i++) {
+    const item = all[i];
+    if (item.gx !== item.origGx || item.gy !== item.origGy) {
+      shifts.set(item.id, { gx: item.gx, gy: item.gy, node: item.node });
+    }
+  }
+  return shifts;
+}
+
+export function portPairPriority(outKind, inKind, outId, inId) {
+  let base = 20;
+  if (
+    (outKind === "stream" && (inKind === "stream" || inKind === "any")) ||
+    (outKind === "any" && inKind === "stream")
+  ) {
+    base = 100;
+  } else if (
+    (outKind === "value" && (inKind === "value" || inKind === "any")) ||
+    (outKind === "list" && (inKind === "list" || inKind === "any"))
+  ) {
+    base = 85;
+  } else if (
+    (outKind === "stream" && (inKind === "value" || inKind === "list")) ||
+    (outKind === "value" && inKind === "stream")
+  ) {
+    base = 70;
+  } else if (
+    (outKind === "status" && (inKind === "status" || inKind === "trigger" || inKind === "any")) ||
+    (outKind === "trigger" && (inKind === "trigger" || inKind === "any"))
+  ) {
+    base = 55;
+  } else if (outKind === "stderr" && (inKind === "stderr" || inKind === "any")) {
+    base = 40;
+  } else if (outKind === "stderr" && inKind === "stream") {
+    base = 25;
+  }
+  return base + (outId === "out" ? 4 : 0) + (inId === "in" ? 4 : 0);
+}
+
+function normalizePortList(ports, isOut) {
+  if (!Array.isArray(ports)) return [];
+  return ports.map(p => {
+    if (typeof p === "string") {
+      return { id: isOut ? "out" : "in", kind: p, label: p };
+    }
+    const lbl = p.label || p.id || p.kind || (isOut ? "stdout" : "stdin");
+    const id = p.id || (lbl === "stdin" ? "in" : lbl === "stdout" ? "out" : lbl);
+    return { id, kind: p.kind || "stream", label: lbl, connected: Boolean(p.connected) };
+  });
+}
+
+/**
+ * Bitwig module-on-module drop detector:
+ *  - Detects when dragging a palette card or unwired single node over stationary node `A`
+ *  - Splits Left Half vs Right Half at `A`'s center X
+ *  - Computes flush abutment coordinates + live auto-wire / splice preview
+ */
+export function findModuleDropTarget(graph, cam, sx, sy, opts) {
+  const nodes = graph?.nodes || [];
+  if (!nodes.length) return null;
+  const {
+    dragName,
+    dragGw = 16,
+    dragGh = 9,
+    dragPortsIn = [],
+    dragPortsOut = [],
+    excludeNodeId = null,
+    autoWire = true,
+  } = opts || {};
+
+  const wpt = screenToWorld(sx, sy, cam);
+  const pad = 10; // 0.5 grid unit generous catch halo around target node
+  let target = null;
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i];
+    if (excludeNodeId != null && n.id === excludeNodeId) continue;
+    const r = nodeWorldRect(n);
+    if (wpt.x >= r.x - pad && wpt.x <= r.x + r.w + pad && wpt.y >= r.y - pad && wpt.y <= r.y + r.h + pad) {
+      target = n;
+      break;
+    }
+  }
+  if (!target) return null;
+
+  const tr = nodeWorldRect(target);
+  const side = wpt.x < tr.x + tr.w / 2 ? "left" : "right";
+  const tw = Math.max(14, target.gw || 16);
+  const th = Math.max(8, target.gh || 9);
+  const targetGx = side === "left" ? target.gx : clamp(target.gx + tw, -10000, 10000);
+  const targetGy = target.gy;
+
+  const bIns = normalizePortList(dragPortsIn, false);
+  const bOuts = normalizePortList(dragPortsOut, true);
+  const tIns = normalizePortList(target.ports_in || [], false);
+  const tOuts = normalizePortList(target.ports_out || [], true);
+  const wires = graph?.wires || [];
+  const nodeById = new Map();
+  for (let i = 0; i < nodes.length; i++) nodeById.set(nodes[i].id, nodes[i]);
+
+  let wirePreview = null;
+  if (side === "left" && bIns.length > 0 && bOuts.length > 0) {
+    // Check Left-Drop Splice (`X -> A` becomes `X -> B -> A`)
+    let bestScore = -1;
+    for (let i = 0; i < wires.length; i++) {
+      const w = wires[i];
+      if (w.to_node !== target.id || w.from_node === excludeNodeId) continue;
+      const tIn = tIns.find(p => p.id === w.to_port);
+      const tInKind = tIn?.kind || w.kind;
+      const bestIn = bIns
+        .filter(p => kindsCompatible(w.kind, p.kind))
+        .sort((a, b) => portPairPriority(w.kind, b.kind, w.from_port, b.id) - portPairPriority(w.kind, a.kind, w.from_port, a.id))[0];
+      const bestOut = bOuts
+        .filter(p => kindsCompatible(p.kind, tInKind))
+        .sort((a, b) => portPairPriority(b.kind, tInKind, b.id, w.to_port) - portPairPriority(a.kind, tInKind, a.id, w.to_port))[0];
+      if (!bestIn || !bestOut) continue;
+      if (excludeNodeId != null && (isForbiddenPair(graph, w.from_node, excludeNodeId) || isForbiddenPair(graph, excludeNodeId, target.id))) continue;
+      const score = portPairPriority(w.kind, bestIn.kind, w.from_port, bestIn.id) + portPairPriority(bestOut.kind, tInKind, bestOut.id, w.to_port);
+      if (score > bestScore) {
+        bestScore = score;
+        wirePreview = {
+          mode: "splice_left",
+          kind: bestOut.kind === "any" ? tInKind : bestOut.kind,
+          srcNode: nodeById.get(w.from_node) || null,
+          dstNode: target,
+          outLabel: bestOut.label,
+          inLabel: tIn?.label || w.to_port,
+        };
+      }
+    }
+  } else if (side === "right" && bIns.length > 0 && bOuts.length > 0) {
+    // Check Right-Drop Splice (`A -> Y` becomes `A -> B -> Y` when A has 1 unambiguous outgoing wire)
+    const outWires = wires.filter(w => w.from_node === target.id && w.to_node !== excludeNodeId);
+    if (outWires.length === 1) {
+      const w = outWires[0];
+      const dst = nodeById.get(w.to_node);
+      if (dst) {
+        const dstIns = normalizePortList(dst.ports_in || [], false);
+        const dIn = dstIns.find(p => p.id === w.to_port);
+        const dInKind = dIn?.kind || w.kind;
+        const bestIn = bIns
+          .filter(p => kindsCompatible(w.kind, p.kind))
+          .sort((a, b) => portPairPriority(w.kind, b.kind, w.from_port, b.id) - portPairPriority(w.kind, a.kind, w.from_port, a.id))[0];
+        const bestOut = bOuts
+          .filter(p => kindsCompatible(p.kind, dInKind))
+          .sort((a, b) => portPairPriority(b.kind, dInKind, b.id, w.to_port) - portPairPriority(a.kind, dInKind, a.id, w.to_port))[0];
+        if (
+          bestIn &&
+          bestOut &&
+          (excludeNodeId == null || (!isForbiddenPair(graph, target.id, excludeNodeId) && !isForbiddenPair(graph, excludeNodeId, dst.id)))
+        ) {
+          wirePreview = {
+            mode: "splice_right",
+            kind: w.kind,
+            srcNode: target,
+            dstNode: dst,
+            outLabel: w.from_port,
+            inLabel: bestIn.label,
+          };
+        }
+      }
+    }
+  }
+
+  if (!wirePreview) {
+    // Direct smart auto-wire between facing edges
+    const leftPorts = side === "left" ? bOuts : tOuts;
+    const rightPorts = side === "left" ? tIns : bIns;
+    const rightNodeId = side === "left" ? target.id : excludeNodeId;
+    const cycleBlocked = excludeNodeId != null && (
+      side === "left"
+        ? isForbiddenPair(graph, excludeNodeId, target.id)
+        : isForbiddenPair(graph, target.id, excludeNodeId)
+    );
+    if (!cycleBlocked) {
+      let bestScore = -1;
+      for (let oi = 0; oi < leftPorts.length; oi++) {
+        const op = leftPorts[oi];
+        for (let ii = 0; ii < rightPorts.length; ii++) {
+          const ip = rightPorts[ii];
+          if (!kindsCompatible(op.kind, ip.kind)) continue;
+          if (rightNodeId != null && wires.some(w => w.to_node === rightNodeId && w.to_port === ip.id)) continue;
+          const score = portPairPriority(op.kind, ip.kind, op.id, ip.id);
+          if (score > bestScore) {
+            bestScore = score;
+            wirePreview = {
+              mode: "connect",
+              kind: op.kind === "any" ? ip.kind : op.kind,
+              srcNode: side === "left" ? null : target,
+              dstNode: side === "left" ? target : null,
+              outLabel: op.label,
+              inLabel: ip.label,
+            };
+          }
+        }
+      }
+    }
+  }
+
+  const seamGx = side === "left" ? targetGx + dragGw : target.gx + tw;
+  const seamGy = targetGy + Math.min(th, dragGh) * 0.5;
+  return {
+    targetNode: target,
+    side,
+    targetGx,
+    targetGy,
+    dragName: dragName || "module",
+    dragGw,
+    dragGh,
+    seamGx,
+    seamGy,
+    wirePreview,
+    autoWire: Boolean(autoWire),
+  };
 }
 
 function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {

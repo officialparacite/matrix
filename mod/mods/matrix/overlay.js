@@ -6,7 +6,7 @@
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  CARD_BG, INPUT_BG, BORDER, WHITE, CYAN, AMBER, GREEN, FG, MUTED, DIM, RED,
+  CARD_BG, INPUT_BG, BORDER, WHITE, CYAN, AMBER, GREEN, ORANGE, FG, MUTED, DIM, RED,
   GRID_UNIT, CARD_HEADER_H, CARD_PORT_INSET,
   sigColor, familyColor, alpha, clamp, wireControlPoints,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,
@@ -185,19 +185,11 @@ export class OverlayView extends View {
           .top(Math.round(pos.y))
           .w(Math.max(24, gwPx))
           .h(Math.max(14, ghPx))
-          .rounded(Math.max(2.5, 10.5 * z))
+          .rounded(Math.max(2.5, 11 * z))
           .bg(alpha(CARD_BG, 0.92))
-          .border(Math.max(1, 2.2 * z))
-          .border_color(drag.highlight || drag.wireTarget ? WHITE : famCol)
+          .border(Math.max(1.5, 2.8 * z))
+          .border_color(drag.dockTarget || drag.highlight || drag.wireTarget ? WHITE : node.effect === "changes" ? ORANGE : famCol)
           .overflow_hidden()
-          .child(
-            div()
-              .w_full()
-              .px(Math.max(2.5, 12 * z))
-              .pt(Math.max(1.2, 5.2 * z))
-              .flex_none()
-              .child(div().w_full().h(Math.max(1.2, 3.3 * z)).rounded_full().bg(famCol))
-          )
           .child(
             h_flex()
               .w_full()
@@ -205,7 +197,7 @@ export class OverlayView extends View {
               .px(Math.max(2.5, 10 * z))
               .items_center()
               .border_b(Math.max(0.5, 1 * z))
-              .border_color(BORDER)
+              .border_color(alpha(famCol, 0.35))
               .child(div().text_size(Math.max(2.8, 15 * z)).font_weight(700).text_color(WHITE).child(safeText(node.name)))
           )
           .child(
@@ -264,8 +256,73 @@ export class OverlayView extends View {
       if (preview) layers.push(window.paint_path(preview, alpha(col, 0.88)).absolute().left(0).top(0).w(w).h(hPx));
     }
 
+    // 5b. Bitwig Module-on-Module Flush Docking Preview Bridge Pill & Tooltip!
+    if (drag?.dockTarget && drag.moved) {
+      const dt = drag.dockTarget;
+      const z = h.camera.zoom;
+      const seam = worldToScreen(dt.seamGx * GRID_UNIT, dt.seamGy * GRID_UNIT, h.camera);
+      const wp = dt.wirePreview;
+      const pillCol = dt.autoWire && wp ? sigColor(wp.kind) : DIM;
+      const bridgeW = Math.max(12, Math.round(28 * z));
+      const bridgeH = Math.max(6, Math.round(12 * z));
+
+      if (dt.autoWire && wp) {
+        layers.push(
+          div()
+            .absolute()
+            .left(Math.round(seam.x - bridgeW * 0.72))
+            .top(Math.round(seam.y - bridgeH * 0.78))
+            .w(Math.round(bridgeW * 1.44))
+            .h(Math.round(bridgeH * 1.56))
+            .rounded_full()
+            .bg(alpha(pillCol, 0.34))
+        );
+      }
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(seam.x - bridgeW / 2))
+          .top(Math.round(seam.y - bridgeH / 2))
+          .w(bridgeW)
+          .h(bridgeH)
+          .rounded_full()
+          .bg(dt.autoWire && wp ? pillCol : "#132019")
+          .border(Math.max(1.2, 2 * z))
+          .border_color(dt.autoWire && wp ? WHITE : alpha(MUTED, 0.75))
+      );
+
+      let dockMsg = `Dock ${dt.side} of ${safeText(dt.targetNode.name)} · flush`;
+      if (!dt.autoWire) {
+        dockMsg = `Dock ${dt.side} of ${safeText(dt.targetNode.name)} · flush (Shift: no wire)`;
+      } else if (wp?.mode === "splice_left") {
+        const srcName = wp.srcNode ? `${safeText(wp.srcNode.name)} → ` : "";
+        dockMsg = `⚡ Splice left of ${safeText(dt.targetNode.name)} · ${srcName}${safeText(dt.dragName)} → ${safeText(dt.targetNode.name)} (Shift = no wire)`;
+      } else if (wp?.mode === "splice_right") {
+        const dstName = wp.dstNode ? ` → ${safeText(wp.dstNode.name)}` : "";
+        dockMsg = `⚡ Splice right of ${safeText(dt.targetNode.name)} · ${safeText(dt.targetNode.name)} → ${safeText(dt.dragName)}${dstName} (Shift = no wire)`;
+      } else if (wp) {
+        dockMsg = `⚡ Dock ${dt.side} of ${safeText(dt.targetNode.name)} · ${safeText(wp.outLabel)} → ${safeText(wp.inLabel)} (Shift = no wire)`;
+      }
+      layers.push(
+        div()
+          .absolute()
+          .left(clamp(Math.round(seam.x - 160), 8, Math.max(8, w - 340)))
+          .top(Math.max(8, Math.round(seam.y - 54)))
+          .px(10)
+          .py(5)
+          .rounded(6)
+          .bg("#0a1610")
+          .border(1.5)
+          .border_color(dt.autoWire && wp ? pillCol : BORDER)
+          .text_size(12)
+          .font_weight(600)
+          .text_color(dt.autoWire && wp ? WHITE : MUTED)
+          .child(dockMsg)
+      );
+    }
+
     // 6. Drag-to-Insert wire target ring + tooltip
-    if (drag?.wireTarget && !drag.highlight) {
+    if (drag?.wireTarget && !drag.highlight && !drag.dockTarget) {
       const wt = drag.wireTarget;
       layers.push(
         div()

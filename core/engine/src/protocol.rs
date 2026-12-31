@@ -135,6 +135,18 @@ pub enum MatrixCommand {
         #[serde(default)]
         gy: Option<i32>,
     },
+    /// Bitwig module-on-module Auto-Push + Flush Abutment Docking + Smart Auto-Wire (atomic undo!).
+    DockModule {
+        #[serde(default)]
+        node_id: Option<u32>,
+        #[serde(default)]
+        node_type: Option<String>,
+        target_node: u32,
+        /// `"left"` or `"right"` half of `target_node`.
+        side: String,
+        #[serde(default = "default_true_flag")]
+        auto_wire: bool,
+    },
     DuplicateSelection {
         node_ids: Vec<u32>,
     },
@@ -395,6 +407,10 @@ pub struct NodeScope {
     pub lifecycle: String,
     #[serde(default)]
     pub scope_mode: String,
+}
+
+fn default_true_flag() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

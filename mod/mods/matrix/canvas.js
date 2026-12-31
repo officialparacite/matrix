@@ -10,7 +10,7 @@ import { h_flex, v_flex, Input } from "gpui-base";
 import {
   CANVAS_BG, CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
-  GRID_UNIT, CARD_TOP_H, CARD_HEADER_H, CARD_FOOTER_H, EFFECT_META,
+  GRID_UNIT, CARD_HEADER_H, CARD_FOOTER_H, EFFECT_META,
   sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
   staticPortsForNode, portScreenPos, wireControlPoints, isFlushDocked,
   kindsCompatible, isForbiddenPair, bezierPointAndTangent, arrowTriangle,
@@ -412,12 +412,12 @@ export class CanvasView extends View {
     const famCol = isSoloed ? CYAN : isBypassed ? MUTE_ACCENT : isGated ? "#3c4b44" : rawFamCol;
 
     // Pure Bitwig 1:1 uniform vector proportions scaled to CATALYST U = 1.25!
-    const cardRadius = Math.max(2.5, 10.5 * z);
-    const cardBorder = Math.max(0.85, (isLifted ? 2.6 : isSoloed ? 2.5 : selected ? 2.2 : isPushed ? 1.8 : 1.25) * z);
-    const topBarWrapH = CARD_TOP_H * z;
-    const topBarH = Math.max(1.2, 3.3 * z);
-    const topBarPadX = Math.max(2.5, 12 * z);
-    const topBarPadT = Math.max(1.2, 5.2 * z);
+    // Full outer border carries crisp family/effect color coding (no line bar across the top!)
+    const cardRadius = Math.max(2.5, 11 * z);
+    const cardBorder = Math.max(
+      1.5,
+      (isLifted ? 3.5 : isSoloed ? 3.3 : selected ? 3.1 : isPushed ? 2.8 : node.effect === "changes" ? 2.8 : 2.4) * z
+    );
     const headerH = CARD_HEADER_H * z;
     const footerH = CARD_FOOTER_H * z;
     const dotSize = Math.max(3, 13 * z);
@@ -427,15 +427,6 @@ export class CanvasView extends View {
     const tagFs = Math.max(2.2, 11 * z);
     const portFs = Math.max(2.4, 12 * z);
     const footFs = Math.max(2.4, 11.5 * z);
-
-    // Inset rounded top accent pill INSIDE the card — all 4 curved corners remain 100% visible & crisp!
-    const insetAccent = div()
-      .w_full()
-      .h(topBarWrapH)
-      .flex_none()
-      .px(topBarPadX)
-      .pt(topBarPadT)
-      .child(div().w_full().h(topBarH).rounded_full().bg(famCol));
 
     // Clean uncluttered Header (Mute/Bypass lives in Inspector; muted cards gray out visually!)
     const header = h_flex()
@@ -447,7 +438,7 @@ export class CanvasView extends View {
       .items_center()
       .justify_between()
       .border_b(Math.max(0.5, 1 * z))
-      .border_color(selected ? alpha(famCol, 0.55) : BORDER_SUBTLE)
+      .border_color(isBypassed || isGated ? BORDER_SUBTLE : selected ? alpha(famCol, 0.65) : alpha(famCol, 0.25))
       .child(
         h_flex()
           .items_center()
@@ -711,11 +702,24 @@ export class CanvasView extends View {
                 ? GREEN
                 : DIM;
     const msText = !isBypassed && !isGated && scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
+    let effectSummary = "";
+    if (node.effect === "changes") {
+      const ctrls = node.controls || [];
+      const fileV = ctrls.find(c => c.field === "file")?.value;
+      const pathV = ctrls.find(c => c.field === "path" || c.field === "dir")?.value;
+      effectSummary = fileV
+        ? `⚡ Writes: ${truncate(fileV, 20)}`
+        : pathV
+          ? `⚡ Creates: ${truncate(pathV, 20)}`
+          : "⚡ Side effect (Ctrl+R)";
+    }
     const statusText = isBypassed
       ? "muted · pass-through"
       : isGated
         ? `⊘ ${scope?.status_text || "gated"}`
-        : (scope?.status_text || node.badge || truncate(node.bash, 30));
+        : (!hasErr && !scope?.out_lines && effectSummary)
+          ? effectSummary
+          : (scope?.status_text || node.badge || truncate(node.bash, 30));
     const statusCol = isBypassed
       ? "#5c6862"
       : isGated
@@ -785,18 +789,20 @@ export class CanvasView extends View {
       : isSoloed
         ? CYAN
         : isPushed
-          ? alpha(AMBER, 0.8)
+          ? AMBER
           : selected
             ? WHITE
             : isBypassed
               ? MUTE_BORDER
               : isGated
-                ? "#27332d"
-                : isScopeNode
-                  ? alpha(CYAN, 0.72)
-                  : node.is_frame
-                    ? alpha(VIOLET, 0.65)
-                    : alpha(famCol, 0.48);
+                ? "#2f3d36"
+                : node.effect === "changes"
+                  ? alpha(ORANGE, 0.94)
+                  : isScopeNode
+                    ? alpha(CYAN, 0.9)
+                    : node.is_frame
+                      ? alpha(VIOLET, 0.88)
+                      : alpha(famCol, 0.86);
 
     const card = div()
       .id(`mx-node-${node.id}`)
@@ -818,7 +824,6 @@ export class CanvasView extends View {
       .child(
         v_flex()
           .size_full()
-          .child(insetAccent)
           .child(header)
           .child(bodyRow)
           .child(footer)

@@ -412,6 +412,121 @@ pub fn apply_in_memory(
             sess.graph.dirty_topology = true;
         }
 
+        MatrixCommand::DockModule {
+            node_id,
+            node_type,
+            target_node,
+            side,
+            auto_wire,
+        } => {
+            let target = sess
+                .graph
+                .node(target_node)
+                .cloned()
+                .ok_or_else(|| format!("target node {target_node} not found"))?;
+            let is_left = side.eq_ignore_ascii_case("left");
+
+            let (b_type, existing_id, existing_has_wires) = if let Some(nid) = node_id {
+                if nid == target_node {
+                    return Ok(());
+                }
+                let nt = sess
+                    .graph
+                    .node(nid)
+                    .map(|n| n.node_type.clone())
+                    .ok_or_else(|| format!("node {nid} not found"))?;
+                let wired = sess
+                    .graph
+                    .wires
+                    .iter()
+                    .any(|w| w.from_node == nid || w.to_node == nid);
+                (nt, Some(nid), wired)
+            } else if let Some(nt) = node_type {
+                if reg.get(&nt).is_none() {
+                    return Err(format!("unknown node type '{nt}'"));
+                }
+                (nt, None, false)
+            } else {
+                return Err("dock_module requires node_id or node_type".into());
+            };
+
+            let (tw, _th) = node_grid_size(&target.node_type, reg);
+            let (bw, _bh) = node_grid_size(&b_type, reg);
+
+            sess.push_undo();
+
+            let (b_gx, b_gy) = if is_left {
+                (target.gx.clamp(-10000, 10000), target.gy.clamp(-10000, 10000))
+            } else {
+                ((target.gx + tw).clamp(-10000, 10000), target.gy.clamp(-10000, 10000))
+            };
+
+            let b_id = if let Some(nid) = existing_id {
+                if let Some(n) = sess.graph.node_mut(nid) {
+                    n.gx = b_gx;
+                    n.gy = b_gy;
+                }
+                nid
+            } else {
+                let nid = sess.graph.alloc_node_id();
+                sess.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: b_type.clone(),
+                    gx: b_gx,
+                    gy: b_gy,
+                    fields: reg.default_fields(&b_type),
+                    span: None,
+                    bypassed: false,
+                });
+                nid
+            };
+
+            if is_left {
+                if let Some(t) = sess.graph.node_mut(target_node) {
+                    t.gx = (b_gx + bw).clamp(-10000, 10000);
+                    t.gy = b_gy;
+                }
+                resolve_collisions_rightward(&mut sess.graph, &[b_id, target_node], reg);
+            } else {
+                resolve_collisions_rightward(&mut sess.graph, &[target_node, b_id], reg);
+            }
+
+            if auto_wire && !existing_has_wires {
+                let mut wired = false;
+                if is_left {
+                    if let Some((wid, src_node, src_port, b_in, b_out, dst_port)) =
+                        find_left_splice_wire(&sess.graph, b_id, &b_type, target_node, &target.node_type, reg)
+                    {
+                        sess.graph.wires.retain(|w| w.id != wid);
+                        add_wire_checked(&mut sess.graph, src_node, &src_port, b_id, &b_in, reg, problems);
+                        add_wire_checked(&mut sess.graph, b_id, &b_out, target_node, &dst_port, reg, problems);
+                        wired = true;
+                    }
+                } else if let Some((wid, src_port, dst_node, dst_port, b_in, b_out)) =
+                    find_right_splice_wire(&sess.graph, target_node, b_id, &b_type, reg)
+                {
+                    sess.graph.wires.retain(|w| w.id != wid);
+                    add_wire_checked(&mut sess.graph, target_node, &src_port, b_id, &b_in, reg, problems);
+                    add_wire_checked(&mut sess.graph, b_id, &b_out, dst_node, &dst_port, reg, problems);
+                    wired = true;
+                }
+                if !wired {
+                    let (left_id, left_type, right_id, right_type) = if is_left {
+                        (b_id, b_type.as_str(), target_node, target.node_type.as_str())
+                    } else {
+                        (target_node, target.node_type.as_str(), b_id, b_type.as_str())
+                    };
+                    if let Some((out_port, in_port)) =
+                        find_auto_wire_pair(&sess.graph, left_id, left_type, right_id, right_type, reg)
+                    {
+                        add_wire_checked(&mut sess.graph, left_id, &out_port, right_id, &in_port, reg, problems);
+                    }
+                }
+            }
+
+            sess.graph.dirty_topology = true;
+        }
+
         MatrixCommand::DuplicateSelection { node_ids } => {
             if node_ids.is_empty() {
                 return Ok(());
@@ -1252,6 +1367,255 @@ fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegi
             break;
         }
     }
+}
+
+/// 1D breadth-first rightward collision solver for Bitwig module-on-module docking:
+/// keeps anchored modules locked flush against each other and slides colliding downstream
+/// neighbors cleanly rightward without altering their rows.
+fn resolve_collisions_rightward(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegistry) {
+    let anchors: HashSet<u32> = anchor_ids.iter().copied().collect();
+    for _iter in 0..48 {
+        let mut pushed_any = false;
+        let len = graph.nodes.len();
+        for i in 0..len {
+            let (aid, ax, ay, aw, ah) = {
+                let a = &graph.nodes[i];
+                let (w, h) = node_grid_size(&a.node_type, reg);
+                (a.id, a.gx, a.gy, w, h)
+            };
+            for j in 0..len {
+                if i == j {
+                    continue;
+                }
+                let (bid, bx, by, bw, bh) = {
+                    let b = &graph.nodes[j];
+                    let (w, h) = node_grid_size(&b.node_type, reg);
+                    (b.id, b.gx, b.gy, w, h)
+                };
+                if anchors.contains(&bid) {
+                    continue;
+                }
+                if !anchors.contains(&aid) && aid > bid {
+                    continue;
+                }
+                let overlap_x = ax < bx + bw && ax + aw > bx;
+                let overlap_y = ay < by + bh && ay + ah > by;
+                if overlap_x && overlap_y {
+                    let next_x = (ax + aw).clamp(-10000, 10000);
+                    if graph.nodes[j].gx != next_x {
+                        graph.nodes[j].gx = next_x;
+                        pushed_any = true;
+                    }
+                }
+            }
+        }
+        if !pushed_any {
+            break;
+        }
+    }
+}
+
+fn port_kinds_compatible(out_kind: PortKind, in_kind: PortKind) -> bool {
+    if matches!(out_kind, PortKind::Any) || matches!(in_kind, PortKind::Any) {
+        return true;
+    }
+    if out_kind == in_kind {
+        return true;
+    }
+    matches!(
+        (out_kind, in_kind),
+        (PortKind::Stream, PortKind::Value | PortKind::List)
+            | (PortKind::Value, PortKind::Stream)
+            | (PortKind::Status, PortKind::Trigger)
+            | (PortKind::Stderr, PortKind::Stream)
+    )
+}
+
+fn port_pair_priority(out_kind: PortKind, in_kind: PortKind, out_id: &str, in_id: &str) -> i32 {
+    let base = match (out_kind, in_kind) {
+        (PortKind::Stream, PortKind::Stream)
+        | (PortKind::Stream, PortKind::Any)
+        | (PortKind::Any, PortKind::Stream) => 100,
+        (PortKind::Value, PortKind::Value)
+        | (PortKind::List, PortKind::List)
+        | (PortKind::Value, PortKind::Any)
+        | (PortKind::List, PortKind::Any) => 85,
+        (PortKind::Stream, PortKind::Value | PortKind::List)
+        | (PortKind::Value, PortKind::Stream) => 70,
+        (PortKind::Status, PortKind::Status | PortKind::Trigger | PortKind::Any)
+        | (PortKind::Trigger, PortKind::Trigger | PortKind::Any) => 55,
+        (PortKind::Stderr, PortKind::Stderr | PortKind::Any) => 40,
+        (PortKind::Stderr, PortKind::Stream) => 25,
+        _ => 20,
+    };
+    let primary_bonus = if out_id == "out" { 4 } else { 0 } + if in_id == "in" { 4 } else { 0 };
+    base + primary_bonus
+}
+
+fn node_out_ports(node_type: &str, reg: &NodeRegistry) -> Vec<(String, PortKind)> {
+    let Some(r) = reg.get(node_type) else {
+        return Vec::new();
+    };
+    r.spec
+        .ports
+        .outputs
+        .iter()
+        .map(|p| (p.id.clone(), p.kind))
+        .collect()
+}
+
+fn node_in_ports(node_type: &str, reg: &NodeRegistry) -> Vec<(String, PortKind)> {
+    let Some(r) = reg.get(node_type) else {
+        return Vec::new();
+    };
+    let mut out: Vec<(String, PortKind)> = r
+        .spec
+        .ports
+        .inputs
+        .iter()
+        .map(|p| (p.id.clone(), p.kind))
+        .collect();
+    for c in &r.spec.ui.controls {
+        if c.port {
+            out.push((format!("arg:{}", c.field), PortKind::Value));
+        }
+    }
+    out
+}
+
+fn find_auto_wire_pair(
+    graph: &GraphState,
+    left_id: u32,
+    left_type: &str,
+    right_id: u32,
+    right_type: &str,
+    reg: &NodeRegistry,
+) -> Option<(String, String)> {
+    if left_id == right_id || graph.would_cycle(left_id, right_id) {
+        return None;
+    }
+    let outs = node_out_ports(left_type, reg);
+    let ins = node_in_ports(right_type, reg);
+    let mut best: Option<(i32, String, String)> = None;
+    for (oid, ok) in &outs {
+        for (iid, ik) in &ins {
+            if !port_kinds_compatible(*ok, *ik) {
+                continue;
+            }
+            if graph.wires.iter().any(|w| w.to_node == right_id && w.to_port == *iid) {
+                continue;
+            }
+            let score = port_pair_priority(*ok, *ik, oid, iid);
+            if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
+                best = Some((score, oid.clone(), iid.clone()));
+            }
+        }
+    }
+    best.map(|(_, o, i)| (o, i))
+}
+
+fn find_left_splice_wire(
+    graph: &GraphState,
+    b_id: u32,
+    b_type: &str,
+    target_id: u32,
+    target_type: &str,
+    reg: &NodeRegistry,
+) -> Option<(u32, u32, String, String, String, String)> {
+    let b_ins = node_in_ports(b_type, reg);
+    let b_outs = node_out_ports(b_type, reg);
+    let target_ins = node_in_ports(target_type, reg);
+    if b_ins.is_empty() || b_outs.is_empty() {
+        return None;
+    }
+    let mut best: Option<(i32, u32, u32, String, String, String, String)> = None;
+    for w in &graph.wires {
+        if w.to_node != target_id || w.from_node == b_id {
+            continue;
+        }
+        let target_in_kind = target_ins
+            .iter()
+            .find(|(id, _)| id == &w.to_port)
+            .map(|(_, k)| *k)
+            .unwrap_or(w.kind);
+        let Some((in_score, b_in_id)) = b_ins
+            .iter()
+            .filter(|(_, bk)| port_kinds_compatible(w.kind, *bk))
+            .map(|(bid, bk)| (port_pair_priority(w.kind, *bk, &w.from_port, bid), bid.clone()))
+            .max_by_key(|(s, _)| *s)
+        else {
+            continue;
+        };
+        let Some((out_score, b_out_id)) = b_outs
+            .iter()
+            .filter(|(_, bk)| port_kinds_compatible(*bk, target_in_kind))
+            .map(|(bid, bk)| (port_pair_priority(*bk, target_in_kind, bid, &w.to_port), bid.clone()))
+            .max_by_key(|(s, _)| *s)
+        else {
+            continue;
+        };
+        if graph.would_cycle(w.from_node, b_id) || graph.would_cycle(b_id, target_id) {
+            continue;
+        }
+        let total = in_score + out_score;
+        if best.as_ref().map(|x| total > x.0).unwrap_or(true) {
+            best = Some((
+                total,
+                w.id,
+                w.from_node,
+                w.from_port.clone(),
+                b_in_id,
+                b_out_id,
+                w.to_port.clone(),
+            ));
+        }
+    }
+    best.map(|(_, wid, src, sp, bi, bo, dp)| (wid, src, sp, bi, bo, dp))
+}
+
+fn find_right_splice_wire(
+    graph: &GraphState,
+    target_id: u32,
+    b_id: u32,
+    b_type: &str,
+    reg: &NodeRegistry,
+) -> Option<(u32, String, u32, String, String, String)> {
+    let b_ins = node_in_ports(b_type, reg);
+    let b_outs = node_out_ports(b_type, reg);
+    if b_ins.is_empty() || b_outs.is_empty() {
+        return None;
+    }
+    let out_wires: Vec<&GraphWire> = graph
+        .wires
+        .iter()
+        .filter(|w| w.from_node == target_id && w.to_node != b_id)
+        .collect();
+    // Only auto-splice on right-drop when the target has a single unambiguous downstream wire!
+    if out_wires.len() != 1 {
+        return None;
+    }
+    let w = out_wires[0];
+    let dst_type = graph.node(w.to_node)?.node_type.as_str();
+    let dst_ins = node_in_ports(dst_type, reg);
+    let dst_in_kind = dst_ins
+        .iter()
+        .find(|(id, _)| id == &w.to_port)
+        .map(|(_, k)| *k)
+        .unwrap_or(w.kind);
+    let b_in_id = b_ins
+        .iter()
+        .filter(|(_, bk)| port_kinds_compatible(w.kind, *bk))
+        .max_by_key(|(bid, bk)| port_pair_priority(w.kind, *bk, &w.from_port, bid))
+        .map(|(bid, _)| bid.clone())?;
+    let b_out_id = b_outs
+        .iter()
+        .filter(|(_, bk)| port_kinds_compatible(*bk, dst_in_kind))
+        .max_by_key(|(bid, bk)| port_pair_priority(*bk, dst_in_kind, bid, &w.to_port))
+        .map(|(bid, _)| bid.clone())?;
+    if graph.would_cycle(target_id, b_id) || graph.would_cycle(b_id, w.to_node) {
+        return None;
+    }
+    Some((w.id, w.from_port.clone(), w.to_node, w.to_port.clone(), b_in_id, b_out_id))
 }
 
 fn default_in_port(node_type: &str, reg: &NodeRegistry) -> Option<String> {
