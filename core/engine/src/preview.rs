@@ -11,7 +11,7 @@
 //!   - Enforces a 2 s timeout with full process-group (`SIGKILL`) cleanup.
 use crate::graph::GraphState;
 use crate::nodes::NodeRegistry;
-use crate::protocol::{NodeEffect, NodeScope, RunResult, WireRole};
+use crate::protocol::{NodeEffect, NodeScope, PortMode, RunResult, WireRole};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -27,13 +27,66 @@ pub const MAX_STDERR_HEAD_LINES: usize = 80;
 pub const PREVIEW_TIMEOUT_MS: u64 = 2000;
 pub const RUN_IN_MATRIX_TIMEOUT_MS: u64 = 10_000;
 
+/// Returns true if `cmd` contains a shell output redirection (`>` / `>>`) OUTSIDE
+/// quotes and OUTSIDE Bash `(( ... ))` / `$(( ... ))` arithmetic comparisons (`>`, `>=`).
+fn has_shell_redirection(cmd: &str) -> bool {
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut arith_depth: usize = 0;
+    while i < len {
+        let b = bytes[i];
+        if in_s {
+            if b == b'\'' {
+                in_s = false;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            i += 2;
+            continue;
+        }
+        if b == b'"' {
+            in_d = !in_d;
+            i += 1;
+            continue;
+        }
+        if !in_d && b == b'\'' {
+            in_s = true;
+            i += 1;
+            continue;
+        }
+        if !in_d && b == b'(' && i + 1 < len && bytes[i + 1] == b'(' {
+            arith_depth += 1;
+            i += 2;
+            continue;
+        }
+        if !in_d && arith_depth > 0 && b == b')' && i + 1 < len && bytes[i + 1] == b')' {
+            arith_depth -= 1;
+            i += 2;
+            continue;
+        }
+        if !in_d && arith_depth == 0 && b == b'>' {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
 /// Returns true if a bash snippet is free of destructive or side-effecting directives.
 pub fn is_safe_pure_bash(cmd: &str) -> bool {
+    if has_shell_redirection(cmd) {
+        return false;
+    }
     let low = cmd.to_ascii_lowercase();
     for forbidden in [
         "rm ", "mv ", "cp ", "tee ", "mkdir ", "rmdir ", "touch ", "chmod ", "chown ",
         "curl ", "wget ", "ssh ", "scp ", "rsync ", "sudo ", "dd ", "kill ", "pkill ",
-        "git commit", "git push", "git reset", "git checkout", ">", ">>",
+        "git commit", "git push", "git reset", "git checkout",
     ] {
         if low.contains(forbidden) {
             return false;
@@ -963,7 +1016,7 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Collect wired scalar args if upstream data is already available
+            // Collect wired scalar/int args if upstream data is already available
             let mut wired_args = HashMap::new();
             let mut missing_arg = false;
             for cw in graph
@@ -974,7 +1027,13 @@ pub fn evaluate_live_preview(
                 if let Some(arg_bytes) = data_out.get(&cw.from_node) {
                     let s = String::from_utf8_lossy(arg_bytes).trim_end_matches(&['\r', '\n'][..]).to_string();
                     let field = cw.to_port.strip_prefix("arg:").unwrap_or(&cw.to_port).to_string();
-                    wired_args.insert(field, crate::quoting::quote_arg(&s));
+                    let mode = reg.input_port_mode(&n.node_type, &cw.to_port);
+                    if mode == PortMode::Int {
+                        let num = s.trim().parse::<i64>().unwrap_or(0);
+                        wired_args.insert(field, num.to_string());
+                    } else {
+                        wired_args.insert(field, crate::quoting::quote_arg(&s));
+                    }
                 } else {
                     missing_arg = true;
                 }
@@ -1014,7 +1073,17 @@ pub fn evaluate_live_preview(
             }
             live_execs += 1;
 
-            match run_pure_stage(&cmd, cwd, &in_bytes) {
+            let exec_cmd = if cmd.contains('$') && !var_env.is_empty() {
+                let mut prelude = String::new();
+                for (k, v) in &var_env {
+                    prelude.push_str(&format!("{k}={}; ", crate::quoting::quote_arg(v)));
+                }
+                format!("{prelude}{cmd}")
+            } else {
+                cmd.clone()
+            };
+
+            match run_pure_stage(&exec_cmd, cwd, &in_bytes) {
                 Ok((out_bytes, err_bytes, code, ms)) => {
                     let out_lines = count_lines(&out_bytes);
                     let out_len = out_bytes.len();
@@ -1024,6 +1093,13 @@ pub fn evaluate_live_preview(
                         .and_then(|r| r.spec.exit.get(&code.to_string()))
                         .map(|ex| ex.means.clone())
                         .unwrap_or_else(|| format!("exit {code}"));
+                    let smode = if n.node_type == "compare" {
+                        "status"
+                    } else if n.node_type == "math" {
+                        "value"
+                    } else {
+                        "stream"
+                    };
                     scopes.insert(
                         n.id,
                         NodeScope {
@@ -1038,7 +1114,7 @@ pub fn evaluate_live_preview(
                             status_text,
                             pinned: false,
                             lifecycle: if code == 0 && err_head.is_empty() { "done_ok" } else { "done_err" }.into(),
-                            scope_mode: "stream".into(),
+                            scope_mode: smode.into(),
                         },
                     );
                     data_out.insert(n.id, out_bytes);

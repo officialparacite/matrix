@@ -1,0 +1,51 @@
+version = 1
+id = "math"
+name = "math"
+family = "variables"
+effect = "pure"
+summary = "Integer arithmetic $(( a op b ))"
+words = ["math", "calc", "arithmetic", "add", "sub", "mul", "div", "mod", "number", "int", "$(("]
+
+[ports]
+in = []
+out = [
+  { id = "out", kind = "value", help = "computed integer result" },
+  { id = "status", kind = "status", help = "exit status" },
+]
+
+[bash]
+run = "echo $(( {a} {op} {b} ))"
+arithmetic = true
+
+[ui]
+badge = "math"
+
+[[ui.control]]
+field = "a"
+label = "a"
+widget = "text"
+default = "0"
+port = true
+mode = "int"
+help = "left integer, $VAR, or wired stream (e.g. wc -l)"
+
+[[ui.control]]
+field = "op"
+label = "op"
+widget = "select"
+default = "+"
+options = ["+", "-", "*", "/", "%"]
+help = "integer arithmetic operator"
+
+[[ui.control]]
+field = "b"
+label = "b"
+widget = "text"
+default = "1"
+port = true
+mode = "int"
+help = "right integer, $VAR, or wired stream"
+
+[exit]
+0 = { means = "computed", failed = false }
+1 = { means = "math error", failed = true }

@@ -36,14 +36,14 @@ def test_doctor_and_nodes():
     for need in (
         "read-file", "print", "save-copy", "probe",
         "keep-lines", "replace-text", "sort-lines", "take-lines", "count-lines",
-        "set-var", "if-cond", "and-then", "or-else",
+        "set-var", "math", "if-cond", "compare", "and-then", "or-else",
         "for-each", "while-lines", "find-files", "make-dir",
         "script", "top-errors",
     ):
         assert need in all_ids, f"missing starter node {need} in {all_ids}"
     cat_ids = [c["id"] for c in cats]
     assert cat_ids == ["io", "text", "variables", "conditions", "loops", "files", "shell", "yours"], f"unexpected categories: {cat_ids}"
-    print("[PASS] doctor & 8 programmatic categories / 19 primitive blocks (incl. Scope)")
+    print("[PASS] doctor & 8 programmatic categories / 21 primitive blocks (incl. Scope, math, compare)")
 
 
 def test_law1_and_law2_real_bash(tmp):
@@ -619,6 +619,58 @@ def test_dock_module_flush_splice_and_shift_suppress(tmp):
     print("[PASS] Bitwig module-on-module docking (flush abutment, left/right splice, Scope tap, Shift suppress, single undo)")
 
 
+def test_port_modes_var_hoisting_math_and_compare(tmp):
+    sid = f"e2e-modes-{os.getpid()}"
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "scratch",
+        "cwd": tmp,
+        "cmd": "printf 'a\\nb\\nc\\n' | wc -l",
+        "start_collapsed": False,
+    })
+    wc_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "count-lines")
+    # Wire `wc -l` -> `set-var` (`COUNT`) -> `math` (`* 2`) + `compare` (`> 2`) -> `&&` -> `echo ok_over`
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "set-var", "gx": 40, "gy": 2})
+    cnt_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "set-var")
+    run_cmd(sid, {"op": "set_field", "node_id": cnt_id, "field": "name", "value": "COUNT"})
+    run_cmd(sid, {"op": "connect", "from_node": wc_id, "from_port": "out", "to_node": cnt_id, "to_port": "arg:value"})
+
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "math", "gx": 60, "gy": 2})
+    math_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "math")
+    run_cmd(sid, {"op": "set_field", "node_id": math_id, "field": "op", "value": "*"})
+    run_cmd(sid, {"op": "set_field", "node_id": math_id, "field": "b", "value": "2"})
+    run_cmd(sid, {"op": "connect", "from_node": cnt_id, "from_port": "value", "to_node": math_id, "to_port": "arg:a"})
+
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "compare", "gx": 60, "gy": 14})
+    cmp_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "compare")
+    run_cmd(sid, {"op": "set_field", "node_id": cmp_id, "field": "op", "value": ">"})
+    run_cmd(sid, {"op": "set_field", "node_id": cmp_id, "field": "b", "value": "2"})
+    run_cmd(sid, {"op": "connect", "from_node": cnt_id, "from_port": "value", "to_node": cmp_id, "to_port": "arg:a"})
+
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "and-then", "gx": 80, "gy": 14})
+    and_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "and-then")
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "print", "gx": 80, "gy": 26})
+    pr_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "print")
+    run_cmd(sid, {"op": "set_field", "node_id": pr_id, "field": "text", "value": "ok_over"})
+    run_cmd(sid, {"op": "connect", "from_node": cmp_id, "from_port": "status", "to_node": and_id, "to_port": "first"})
+    v = run_cmd(sid, {"op": "connect", "from_node": pr_id, "from_port": "status", "to_node": and_id, "to_port": "then"})
+
+    assert 'COUNT="$(printf \'a\\nb\\nc\\n\' | wc -l)"' in v["bash"], v["bash"]
+    assert "echo $(( ${COUNT:-0} * 2 ))" in v["bash"], v["bash"]
+    assert "(( ${COUNT:-0} > 2 )) && echo ok_over" in v["bash"], v["bash"]
+    assert "/dev/null" not in v["bash"], v["bash"]
+    assert v["scopes"][str(math_id)]["out_head"] == ["6"], v["scopes"]
+    assert v["scopes"][str(cmp_id)]["exit_code"] == 0, v["scopes"]
+
+    # Execute generated Bash verbatim in real bash 5.3!
+    out = subprocess.check_output(["bash", "-c", v["bash"]], cwd=tmp, text=True)
+    assert out.splitlines() == ["6", "ok_over"], repr(out)
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] PortMode (arg/int), set-var hoisting, math & compare nodes + real bash execution")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -631,6 +683,7 @@ def main():
         test_scope_oscilloscope_wire_insert_autopush_and_duplicate(tmp)
         test_milestone_a_and_b_subgrid_solo_scope_and_precords(tmp)
         test_dock_module_flush_splice_and_shift_suppress(tmp)
+        test_port_modes_var_hoisting_math_and_compare(tmp)
         print("ALL MATRIX E2E TESTS PASSED!")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

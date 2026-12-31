@@ -2,7 +2,7 @@
 //!
 //! Supports inline `[bash].run` templates and confined external `[bash].script`
 //! files (`./file.sh` inside the node's own directory). Hard-bounded to 256 nodes.
-use crate::protocol::{NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint, PortKind};
+use crate::protocol::{NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint, PortKind, PortMode};
 use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -25,8 +25,10 @@ const FACTORY_TOMLS: &[(&str, &str)] = &[
     ("count-lines", include_str!("../../../nodes/math/count-lines.toml")),
     // Variables
     ("set-var", include_str!("../../../nodes/variables/set-var.toml")),
+    ("math", include_str!("../../../nodes/math/math.toml")),
     // Conditions
     ("if-cond", include_str!("../../../nodes/logic/if-cond.toml")),
+    ("compare", include_str!("../../../nodes/logic/compare.toml")),
     ("and-then", include_str!("../../../nodes/logic/and-then.toml")),
     ("or-else", include_str!("../../../nodes/logic/or-else.toml")),
     // Loops
@@ -88,6 +90,8 @@ pub struct PortSpec {
     pub id: String,
     pub kind: PortKind,
     #[serde(default)]
+    pub mode: Option<PortMode>,
+    #[serde(default)]
     pub help: String,
 }
 
@@ -111,6 +115,8 @@ pub struct BashSpec {
     pub args: Vec<String>,
     #[serde(default)]
     pub end_of_options: Option<String>,
+    #[serde(default)]
+    pub arithmetic: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -141,7 +147,11 @@ pub struct ControlSpec {
     #[serde(default)]
     pub max: Option<i64>,
     #[serde(default)]
+    pub options: Vec<String>,
+    #[serde(default)]
     pub port: bool,
+    #[serde(default)]
+    pub mode: Option<PortMode>,
     #[serde(default)]
     pub help: String,
 }
@@ -301,6 +311,42 @@ impl NodeRegistry {
 
     pub fn all(&self) -> impl Iterator<Item = &RegisteredNode> {
         self.order.iter().filter_map(|id| self.nodes.get(id))
+    }
+
+    /// Resolve how a receiving input port consumes an incoming wire when compiling to Bash.
+    /// Defaults cleanly by PortKind / control widget so every existing `.toml` remains compatible.
+    pub fn input_port_mode(&self, node_type: &str, port_id: &str) -> PortMode {
+        let Some(r) = self.get(node_type) else {
+            return if port_id.starts_with("arg:") { PortMode::Arg } else { PortMode::Stdin };
+        };
+        if let Some(p) = r.spec.ports.inputs.iter().find(|p| p.id == port_id) {
+            return p.mode.unwrap_or_else(|| match p.kind {
+                PortKind::Stream | PortKind::Stderr | PortKind::Any => PortMode::Stdin,
+                PortKind::Value => PortMode::Arg,
+                PortKind::List => PortMode::EachLine,
+                PortKind::Status | PortKind::Trigger => PortMode::Trigger,
+            });
+        }
+        let field = port_id.strip_prefix("arg:").unwrap_or(port_id);
+        if let Some(c) = r.spec.ui.controls.iter().find(|c| c.field == field) {
+            return c.mode.unwrap_or_else(|| {
+                if c.widget == "stepper" {
+                    PortMode::Int
+                } else {
+                    PortMode::Arg
+                }
+            });
+        }
+        if port_id.starts_with("arg:") {
+            PortMode::Arg
+        } else {
+            PortMode::Stdin
+        }
+    }
+
+    /// True when a node's `[bash]` template already evaluates inside Bash `$(( ... ))` or `(( ... ))`.
+    pub fn is_arithmetic_node(&self, node_type: &str) -> bool {
+        self.get(node_type).map(|r| r.spec.bash.arithmetic).unwrap_or(false)
     }
 
     pub fn default_fields(&self, node_type: &str) -> HashMap<String, Value> {
@@ -552,18 +598,35 @@ impl NodeRegistry {
                             let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
                             quote_glob(s)
                         }
+                        "select" => {
+                            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
+                            let chosen = if c.options.iter().any(|o| o == raw) {
+                                raw
+                            } else {
+                                c.options.first().map(|s| s.as_str()).unwrap_or(raw)
+                            };
+                            if spec.bash.arithmetic {
+                                chosen.to_string()
+                            } else {
+                                quote_arg(chosen)
+                            }
+                        }
                         _ => {
                             let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
-                            let q = quote_arg(s);
-                            if let Some(eoo) = &spec.bash.end_of_options {
-                                if !inserted_eoo && needs_end_of_options(s) {
-                                    inserted_eoo = true;
-                                    format!("{eoo} {q}")
+                            if spec.bash.arithmetic || c.mode == Some(PortMode::Int) {
+                                sanitize_arith_operand(s)
+                            } else {
+                                let q = quote_arg(s);
+                                if let Some(eoo) = &spec.bash.end_of_options {
+                                    if !inserted_eoo && needs_end_of_options(s) {
+                                        inserted_eoo = true;
+                                        format!("{eoo} {q}")
+                                    } else {
+                                        q
+                                    }
                                 } else {
                                     q
                                 }
-                            } else {
-                                q
                             }
                         }
                     }
@@ -702,6 +765,26 @@ impl NodeRegistry {
             })
             .collect()
     }
+}
+
+fn sanitize_arith_operand(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "0".to_string();
+    }
+    if t.parse::<i64>().is_ok() {
+        return t.to_string();
+    }
+    // Accept `$VAR`, `${VAR}`, or bare `VAR` safely as `${VAR:-0}` inside Bash arithmetic!
+    let inner = t
+        .strip_prefix("${")
+        .and_then(|s| s.strip_suffix('}'))
+        .or_else(|| t.strip_prefix('$'))
+        .unwrap_or(t);
+    if is_valid_ident(inner) {
+        return format!("${{{inner}:-0}}");
+    }
+    "0".to_string()
 }
 
 fn format_control_value(

@@ -7,7 +7,8 @@
 //!     `_vN=$(...)`), triggers (`&&`/`||`), `For each`, and deterministic subshell stream
 //!     fan-out (`( _m1=$(mktemp); trap 'rm -f "$_m1"' EXIT; ... )`) all round-trip cleanly.
 use crate::nodes::NodeRegistry;
-use crate::protocol::{PortKind, WireRole};
+use crate::protocol::{PortKind, PortMode, WireRole};
+use crate::quoting::is_valid_ident;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -258,8 +259,57 @@ struct BashEmitter<'a> {
 }
 
 impl<'a> BashEmitter<'a> {
+    fn ensure_hoisted_var(&mut self, nid: u32, visiting: &mut HashSet<u32>) -> Option<String> {
+        if let Some(existing) = self.var_names.get(&nid) {
+            return Some(existing.clone());
+        }
+        if !visiting.insert(nid) {
+            return None;
+        }
+        let n = self.graph.node(nid)?;
+        if n.node_type != "set-var" {
+            return None;
+        }
+        // Hoist any upstream `set-var` feeding this `set-var` first (preserves topological order!)
+        let up_caps: Vec<u32> = self
+            .graph
+            .wires
+            .iter()
+            .filter(|w| w.to_node == nid && w.role == WireRole::Capture)
+            .map(|w| w.from_node)
+            .collect();
+        for uid in up_caps {
+            self.ensure_hoisted_var(uid, visiting);
+        }
+        let raw_name = n
+            .fields
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("VAR")
+            .trim();
+        let vname = if is_valid_ident(raw_name) {
+            raw_name.to_string()
+        } else {
+            "VAR".to_string()
+        };
+        let assign = self.render_single_node(nid);
+        self.prefix_stmts.push(assign);
+        self.var_names.insert(nid, vname.clone());
+        let also_pipes = self
+            .graph
+            .wires
+            .iter()
+            .any(|w| w.from_node == nid && matches!(w.role, WireRole::Pipe | WireRole::List));
+        if !also_pipes {
+            self.consumed.insert(nid);
+        }
+        Some(vname)
+    }
+
     fn emit_all(&mut self) -> String {
-        // 1. Find any producer whose output feeds >=2 Capture (scalar arg) wires -> hoist `_vN=$(...)`!
+        // 1. Find any producer whose output feeds Capture (`arg`/`int`) wires:
+        //    - `set-var` nodes with >=1 Capture wire hoist cleanly as `VAR=...` (never `"$(VAR=...)"`!)
+        //    - Command streams with >=2 Capture wires hoist once as `_vN=$(...)` so they never execute twice!
         let mut capture_fanout: HashMap<u32, usize> = HashMap::new();
         for w in &self.graph.wires {
             if w.role == WireRole::Capture {
@@ -270,7 +320,14 @@ impl<'a> BashEmitter<'a> {
         ordered_nodes.sort_by_key(|n| (n.gy, n.gx, n.id));
 
         for n in &ordered_nodes {
-            if capture_fanout.get(&n.id).copied().unwrap_or(0) >= 2 && !self.consumed.contains(&n.id) {
+            let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
+            if cap_deg >= 1 && n.node_type == "set-var" {
+                self.ensure_hoisted_var(n.id, &mut HashSet::new());
+            }
+        }
+        for n in &ordered_nodes {
+            let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
+            if cap_deg >= 2 && n.node_type != "set-var" && !self.consumed.contains(&n.id) && !self.var_names.contains_key(&n.id) {
                 let root = self.chain_root(n.id);
                 let expr = self.emit_chain_until(root, Some(n.id), None);
                 self.var_idx += 1;
@@ -280,11 +337,11 @@ impl<'a> BashEmitter<'a> {
             }
         }
 
-        // 2. Identify nodes owned by a single Capture wire OR owned as inputs to a Logic gate (`&&` / `||`)
+        // 2. Identify nodes owned inline by a single Capture wire OR owned as inputs to a Logic gate (`&&` / `||`)
         let mut owned_inline: HashSet<u32> = HashSet::new();
         for n in &ordered_nodes {
             let outs: Vec<&GraphWire> = self.graph.wires.iter().filter(|w| w.from_node == n.id).collect();
-            if outs.len() == 1 && outs[0].role == WireRole::Capture {
+            if outs.len() == 1 && outs[0].role == WireRole::Capture && n.node_type != "set-var" {
                 owned_inline.insert(n.id);
             }
             if !outs.is_empty()
@@ -412,14 +469,24 @@ impl<'a> BashEmitter<'a> {
             .filter(|w| w.to_node == nid && w.role == WireRole::Capture)
             .cloned()
             .collect();
+        let is_arith = self.reg.is_arithmetic_node(&n.node_type);
         for cw in cap_wires {
             let field = cw.to_port.strip_prefix("arg:").unwrap_or(&cw.to_port).to_string();
-            let expr = if let Some(vname) = self.var_names.get(&cw.from_node) {
-                format!("\" ${vname}\"").replace("\" $", "\"$")
+            let mode = self.reg.input_port_mode(&n.node_type, &cw.to_port);
+            let expr = if let Some(vname) = self.var_names.get(&cw.from_node).cloned() {
+                match (mode, is_arith) {
+                    (PortMode::Int, true) => format!("${{{vname}:-0}}"),
+                    (PortMode::Int, false) => format!("\"$(( ${{{vname}:-0}} ))\""),
+                    _ => format!("\"${vname}\""),
+                }
             } else {
                 let root = self.chain_root(cw.from_node);
                 let inner = self.emit_chain_until(root, Some(cw.from_node), None);
-                format!("\"$({inner})\"")
+                match (mode, is_arith) {
+                    (PortMode::Int, true) => format!("$({inner})"),
+                    (PortMode::Int, false) => format!("\"$(( $({inner}) ))\""),
+                    _ => format!("\"$({inner})\""),
+                }
             };
             wired_args.insert(field, expr);
         }
@@ -484,22 +551,33 @@ impl<'a> BashEmitter<'a> {
                 .unwrap_or(false);
             if !skip_stage {
                 let mut cmd = self.render_single_node(cur);
-                // Implicit auto-adapter: value (`set-var`) -> stream pipe emits `printf '%s\n' "$VAR"`!
+                // Implicit auto-adapter: value (`set-var`) -> stream/list pipe emits `printf '%s\n' "$VAR"`!
                 let pipes_into_stream = self
                     .graph
                     .wires
                     .iter()
-                    .any(|w| w.from_node == cur && w.role == WireRole::Pipe);
+                    .any(|w| w.from_node == cur && matches!(w.role, WireRole::Pipe | WireRole::List));
                 if pipes_into_stream
                     && self.graph.node(cur).map(|n| n.node_type == "set-var").unwrap_or(false)
                 {
                     let vname = self
-                        .graph
-                        .node(cur)
-                        .and_then(|n| n.fields.get("name"))
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("VAR");
-                    cmd = format!("{{ {cmd}; printf '%s\\n' \"${vname}\"; }}");
+                        .var_names
+                        .get(&cur)
+                        .cloned()
+                        .unwrap_or_else(|| {
+                            self.graph
+                                .node(cur)
+                                .and_then(|n| n.fields.get("name"))
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("VAR")
+                                .to_string()
+                        });
+                    if self.var_names.contains_key(&cur) {
+                        // Already hoisted above in `prefix_stmts` -> emit clean `printf` without duplicating assignment!
+                        cmd = format!("printf '%s\\n' \"${vname}\"");
+                    } else {
+                        cmd = format!("{{ {cmd}; printf '%s\\n' \"${vname}\"; }}");
+                    }
                 }
                 if first {
                     if let Some(in_var) = stdin_redir {
@@ -552,6 +630,37 @@ impl<'a> BashEmitter<'a> {
         }
 
         let mut stmt = pipe_parts.join(" | ");
+
+        // Follow outgoing `each_line` (WireRole::List) wires from tail node `cur`
+        let list_outs: Vec<GraphWire> = self
+            .graph
+            .wires
+            .iter()
+            .filter(|w| {
+                w.from_node == cur
+                    && w.role == WireRole::List
+                    && !self.graph.node(w.to_node).map(|n| n.node_type == "probe").unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        for lw in list_outs {
+            if self.consumed.contains(&lw.to_node) {
+                continue;
+            }
+            let is_while = self
+                .graph
+                .node(lw.to_node)
+                .map(|n| n.node_type == "while-lines")
+                .unwrap_or(false);
+            let rhs = self.emit_chain_from(lw.to_node, None);
+            if !rhs.is_empty() {
+                if is_while {
+                    stmt = format!("{stmt} | {rhs}");
+                } else {
+                    stmt = format!("{stmt} | while IFS= read -r item; do {rhs}; done");
+                }
+            }
+        }
 
         // Follow outgoing Trigger (`&&` / `||`) wires from the tail node `cur` (ignoring Scope taps)
         let mut triggers: Vec<GraphWire> = self

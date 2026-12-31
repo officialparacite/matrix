@@ -1136,6 +1136,68 @@ export class CanvasView extends View {
           .child(div().flex_none().text_size(ctrlFs).text_color(DIM).child("→"))
           .child(inlineBox("replace", rv, Boolean(rc?.wired), 10, true))
       );
+    } else if (node.node_type === "math" || node.node_type === "compare") {
+      const ac = ctrls.find(c => c.field === "a");
+      const oc = ctrls.find(c => c.field === "op");
+      const bc = ctrls.find(c => c.field === "b");
+      const av = ac?.wired ? "← wired" : String(ac?.value ?? "0");
+      const bv = bc?.wired ? "← wired" : String(bc?.value ?? "0");
+      const opVal = String(oc?.value ?? (node.node_type === "math" ? "+" : ">"));
+      const opts = Array.isArray(oc?.options) && oc.options.length > 0
+        ? oc.options
+        : node.node_type === "math"
+          ? ["+", "-", "*", "/", "%"]
+          : ["==", "!=", ">", ">=", "<", "<="];
+      inner.child(
+        h_flex()
+          .w_full()
+          .items_center()
+          .gap(Math.max(2, 4 * z))
+          .child(inlineBox("a", av, Boolean(ac?.wired), 9, true))
+          .child(
+            div()
+              .id(`mx-op-${node.id}`)
+              .flex_none()
+              .px(Math.max(3, 8 * z))
+              .py(padY)
+              .rounded(rSm)
+              .bg(alpha(famCol, 0.24))
+              .border(bSm)
+              .border_color(famCol)
+              .text_size(ctrlFs)
+              .font_weight(700)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (ev, cx) => {
+                if (ev?.modifiers?.alt || isBypassed) return;
+                cx.stop_propagation();
+                const idx = opts.indexOf(opVal);
+                const next = opts[(idx + 1) % opts.length];
+                h.setNodeField(node.id, "op", next, cx);
+              })
+              .child(safeText(opVal))
+          )
+          .child(inlineBox("b", bv, Boolean(bc?.wired), 9, true))
+      );
+      if (!isBypassed && node.node_type === "compare" && scope?.exit_code != null) {
+        const ok = scope.exit_code === 0;
+        inner.child(
+          h_flex()
+            .w_full()
+            .px(padX)
+            .py(Math.max(1, 2.5 * z))
+            .rounded(rSm)
+            .bg(alpha(ok ? GREEN : RED, 0.14))
+            .border(bSm)
+            .border_color(alpha(ok ? GREEN : RED, 0.45))
+            .items_center()
+            .justify_center()
+            .text_size(microFs)
+            .font_weight(700)
+            .text_color(ok ? GREEN : RED)
+            .child(ok ? "● true (exit 0)" : "✕ false (exit 1)")
+        );
+      }
     } else if (node.node_type === "if-cond") {
       const cc = ctrls.find(c => c.field === "cond");
       const cond = String(cc?.value ?? "") || "[ ... ]";

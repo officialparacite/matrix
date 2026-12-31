@@ -846,6 +846,54 @@ export class InspectorView extends View {
         );
     }
 
+    if (c.widget === "select" && Array.isArray(c.options) && c.options.length > 0) {
+      const cur = String(c.value ?? c.options[0]);
+      const optRow = h_flex().w_full().gap(6).flex_wrap();
+      for (let i = 0; i < c.options.length; i++) {
+        const opt = String(c.options[i]);
+        const active = opt === cur;
+        optRow.child(
+          div()
+            .id(`mx-isel-${node.id}-${c.field}-${i}`)
+            .flex_1()
+            .min_w(36)
+            .px(8)
+            .py(6)
+            .rounded(5)
+            .bg(active ? alpha(famCol, 0.28) : INPUT_BG)
+            .border(1)
+            .border_color(active ? famCol : BORDER)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(13)
+            .font_weight(700)
+            .text_color(active ? WHITE : MUTED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.setNodeField(node.id, c.field, opt, cx);
+            })
+            .child(safeText(opt))
+        );
+      }
+      return v_flex()
+        .w_full()
+        .gap(6)
+        .p(10)
+        .rounded(7)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(BORDER_SUBTLE)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .child(div().text_size(13).font_weight(600).text_color(FG).child(safeText(c.label)))
+            .child(div().text_size(11.5).text_color(DIM).child(safeText(c.help || "")))
+        )
+        .child(optRow);
+    }
+
     const editing =
       h.textEdit &&
       h.textEdit.kind === "field" &&

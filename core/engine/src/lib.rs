@@ -1085,4 +1085,104 @@ echo "done"
         let v5 = build_view(&sess, &reg, Vec::new());
         assert_eq!(v5.wires.len(), wires_v4, "already-wired node must NOT auto-wire on dock");
     }
+
+    #[test]
+    fn port_modes_set_var_hoisting_math_compare_and_fanout_real_bash() {
+        let mut probs = Vec::new();
+
+        // 0. Pure safety allows `(( 15 > 10 ))` arithmetic while strictly blocking file redirects!
+        assert!(crate::preview::is_safe_pure_bash("(( 15 > 10 ))"));
+        assert!(crate::preview::is_safe_pure_bash("echo $(( ${COUNT:-0} * 2 ))"));
+        assert!(!crate::preview::is_safe_pure_bash("echo hi > /tmp/pwn.txt"));
+        assert!(!crate::preview::is_safe_pure_bash("(( 1 > 0 )) && echo hi > /tmp/pwn.txt"));
+
+        // 1. `set-var` -> `grep` (`arg` mode) hoists `HOST='api.local'` and passes `"$HOST"` (never `"$(HOST=...)"`!)
+        let (mut sess1, mut reg1) = make_sess("", false);
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 2, gy: 2 }, &mut probs).unwrap();
+        let var_id = sess1.graph.nodes[0].id;
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::SetField { node_id: var_id, field: "name".into(), value: Value::String("HOST".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::SetField { node_id: var_id, field: "value".into(), value: Value::String("api.local".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::DropNodeOnCanvas { node_type: "print".into(), gx: 2, gy: 14 }, &mut probs).unwrap();
+        let pr_id = sess1.graph.nodes[1].id;
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::SetField { node_id: pr_id, field: "text".into(), value: Value::String("hit api.local ok".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::DropNodeOnCanvas { node_type: "keep-lines".into(), gx: 22, gy: 14 }, &mut probs).unwrap();
+        let gr_id = sess1.graph.nodes[2].id;
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::Connect { from_node: pr_id, from_port: "out".into(), to_node: gr_id, to_port: "in".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut sess1, &mut reg1, MatrixCommand::Connect { from_node: var_id, from_port: "value".into(), to_node: gr_id, to_port: "arg:text".into() }, &mut probs).unwrap();
+        let v1 = build_view(&sess1, &reg1, Vec::new());
+        assert!(v1.bash.starts_with("HOST=api.local\n"), "expected hoisted HOST, got: {}", v1.bash);
+        assert!(v1.bash.contains("\"$HOST\"") && !v1.bash.contains("$(HOST="), "bash={}", v1.bash);
+        let vw = v1.wires.iter().find(|w| w.from_node == var_id).unwrap();
+        assert_eq!(vw.adapter_label.as_deref(), Some("$VAR"));
+        let out1 = std::process::Command::new("bash").arg("-c").arg(&v1.bash).output().unwrap();
+        assert!(out1.status.success());
+        assert_eq!(String::from_utf8_lossy(&out1.stdout).trim(), "hit api.local ok");
+
+        // 2. `set-var` (`LIMIT=2`) -> `head` (`mode = "int"`) hoists `LIMIT` and emits `"$(( ${LIMIT:-0} ))"`!
+        let (mut sess2, mut reg2) = make_sess("printf 'a\\nb\\nc\\n' | head -n 10", false);
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 2, gy: 16 }, &mut probs).unwrap();
+        let lim_id = sess2.graph.nodes.iter().find(|n| n.node_type == "set-var").unwrap().id;
+        let head_id = sess2.graph.nodes.iter().find(|n| n.node_type == "take-lines").unwrap().id;
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::SetField { node_id: lim_id, field: "name".into(), value: Value::String("LIMIT".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::SetField { node_id: lim_id, field: "value".into(), value: Value::String("2".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::Connect { from_node: lim_id, from_port: "value".into(), to_node: head_id, to_port: "arg:count".into() }, &mut probs).unwrap();
+        let v2 = build_view(&sess2, &reg2, Vec::new());
+        assert!(v2.bash.contains("LIMIT=2\n") && v2.bash.contains("head -n \"$(( ${LIMIT:-0} ))\""), "bash={}", v2.bash);
+        assert_eq!(v2.wires.iter().find(|w| w.from_node == lim_id).unwrap().adapter_label.as_deref(), Some("$((VAR))"));
+        let out2 = std::process::Command::new("bash").arg("-c").arg(&v2.bash).output().unwrap();
+        assert_eq!(String::from_utf8_lossy(&out2.stdout), "a\nb\n");
+
+        // 3. Stream fan-out (`wc -l` -> `math * 2` AND `compare > 2`): hoists `_v1=$(...)` ONCE + previews live!
+        let (mut sess3, mut reg3) = make_sess("printf 'a\\nb\\nc\\n' | wc -l", false);
+        let wc_id = sess3.graph.nodes.iter().find(|n| n.node_type == "count-lines").unwrap().id;
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::DropNodeOnCanvas { node_type: "math".into(), gx: 44, gy: 2 }, &mut probs).unwrap();
+        let math_id = sess3.graph.nodes.iter().find(|n| n.node_type == "math").unwrap().id;
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::SetField { node_id: math_id, field: "op".into(), value: Value::String("*".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::SetField { node_id: math_id, field: "b".into(), value: Value::String("2".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::DropNodeOnCanvas { node_type: "compare".into(), gx: 44, gy: 14 }, &mut probs).unwrap();
+        let cmp_id = sess3.graph.nodes.iter().find(|n| n.node_type == "compare").unwrap().id;
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::SetField { node_id: cmp_id, field: "op".into(), value: Value::String(">".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::SetField { node_id: cmp_id, field: "b".into(), value: Value::String("2".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::Connect { from_node: wc_id, from_port: "out".into(), to_node: math_id, to_port: "arg:a".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut sess3, &mut reg3, MatrixCommand::Connect { from_node: wc_id, from_port: "out".into(), to_node: cmp_id, to_port: "arg:a".into() }, &mut probs).unwrap();
+        let v3 = build_view(&sess3, &reg3, Vec::new());
+        assert!(v3.bash.contains("_v1=$(printf 'a\\nb\\nc\\n' | wc -l)"), "fanout bash={}", v3.bash);
+        assert!(v3.bash.contains("echo $(( ${_v1:-0} * 2 ))"), "math bash={}", v3.bash);
+        assert!(v3.bash.contains("(( ${_v1:-0} > 2 ))"), "compare bash={}", v3.bash);
+        assert_eq!(v3.scopes.get(&math_id).unwrap().out_head, vec!["6"]);
+        assert_eq!(v3.scopes.get(&cmp_id).unwrap().exit_code, Some(0));
+        let out3 = std::process::Command::new("bash").arg("-c").arg(&v3.bash).output().unwrap();
+        assert!(out3.status.success());
+        assert_eq!(String::from_utf8_lossy(&out3.stdout).trim(), "6");
+
+        // 4. `wc -l` -> `set-var` (`COUNT`) -> `math` (`+ 5`) & `compare` (`> 10`) -> `&&` -> `echo 'big'`!
+        let (mut sess4, mut reg4) = make_sess("printf 'a\\nb\\nc\\n' | wc -l", false);
+        let wc4 = sess4.graph.nodes.iter().find(|n| n.node_type == "count-lines").unwrap().id;
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::DropNodeOnCanvas { node_type: "set-var".into(), gx: 40, gy: 2 }, &mut probs).unwrap();
+        let cnt_id = sess4.graph.nodes.iter().find(|n| n.node_type == "set-var").unwrap().id;
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::SetField { node_id: cnt_id, field: "name".into(), value: Value::String("COUNT".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::Connect { from_node: wc4, from_port: "out".into(), to_node: cnt_id, to_port: "arg:value".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::DropNodeOnCanvas { node_type: "math".into(), gx: 60, gy: 2 }, &mut probs).unwrap();
+        let m4 = sess4.graph.nodes.iter().find(|n| n.node_type == "math").unwrap().id;
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::SetField { node_id: m4, field: "b".into(), value: Value::String("5".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::Connect { from_node: cnt_id, from_port: "value".into(), to_node: m4, to_port: "arg:a".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::DropNodeOnCanvas { node_type: "compare".into(), gx: 60, gy: 14 }, &mut probs).unwrap();
+        let c4 = sess4.graph.nodes.iter().find(|n| n.node_type == "compare").unwrap().id;
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::Connect { from_node: cnt_id, from_port: "value".into(), to_node: c4, to_port: "arg:a".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::DropNodeOnCanvas { node_type: "and-then".into(), gx: 80, gy: 14 }, &mut probs).unwrap();
+        let and_id = sess4.graph.nodes.iter().find(|n| n.node_type == "and-then").unwrap().id;
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::DropNodeOnCanvas { node_type: "print".into(), gx: 80, gy: 26 }, &mut probs).unwrap();
+        let big_id = sess4.graph.nodes.iter().find(|n| n.node_type == "print").unwrap().id;
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::SetField { node_id: big_id, field: "text".into(), value: Value::String("big".into()) }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::Connect { from_node: c4, from_port: "status".into(), to_node: and_id, to_port: "first".into() }, &mut probs).unwrap();
+        apply_in_memory(&mut sess4, &mut reg4, MatrixCommand::Connect { from_node: big_id, from_port: "status".into(), to_node: and_id, to_port: "then".into() }, &mut probs).unwrap();
+        let v4 = build_view(&sess4, &reg4, Vec::new());
+        assert!(v4.bash.contains("COUNT=\"$(printf 'a\\nb\\nc\\n' | wc -l)\""), "bash={}", v4.bash);
+        assert!(v4.bash.contains("echo $(( ${COUNT:-0} + 5 ))"), "bash={}", v4.bash);
+        assert!(v4.bash.contains("(( ${COUNT:-0} > 10 )) && echo big"), "bash={}", v4.bash);
+        assert!(!v4.bash.contains("/dev/null"), "trigger must NEVER swallow stdout: {}", v4.bash);
+        assert_eq!(v4.scopes.get(&m4).unwrap().out_head, vec!["8"]);
+        assert_eq!(v4.scopes.get(&c4).unwrap().exit_code, Some(1));
+        assert_eq!(v4.scopes.get(&big_id).unwrap().lifecycle, "gated");
+    }
 }

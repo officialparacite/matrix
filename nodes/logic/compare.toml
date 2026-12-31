@@ -1,0 +1,50 @@
+version = 1
+id = "compare"
+name = "compare"
+family = "conditions"
+effect = "pure"
+summary = "Numeric test (( a op b ))"
+words = ["compare", "test", "gt", "lt", "eq", "ne", "ge", "le", "check", "greater", "less", "equal", "(("]
+
+[ports]
+in = []
+out = [
+  { id = "status", kind = "status", help = "exit 0 when true, 1 when false (wire to && or ||)" },
+]
+
+[bash]
+run = "(( {a} {op} {b} ))"
+arithmetic = true
+
+[ui]
+badge = "test"
+
+[[ui.control]]
+field = "a"
+label = "a"
+widget = "text"
+default = "0"
+port = true
+mode = "int"
+help = "left integer, $VAR, or wired stream (e.g. wc -l)"
+
+[[ui.control]]
+field = "op"
+label = "op"
+widget = "select"
+default = ">"
+options = ["==", "!=", ">", ">=", "<", "<="]
+help = "numeric comparison operator"
+
+[[ui.control]]
+field = "b"
+label = "b"
+widget = "text"
+default = "10"
+port = true
+mode = "int"
+help = "right integer, $VAR, or wired stream"
+
+[exit]
+0 = { means = "true", failed = false }
+1 = { means = "false", failed = true }

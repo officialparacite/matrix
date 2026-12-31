@@ -1706,20 +1706,19 @@ fn infer_wire_role(
             return (PortKind::Stream, WireRole::Pipe);
         }
     }
+    if let Some(tn) = graph.node(to_node) {
+        match reg.input_port_mode(&tn.node_type, to_port) {
+            PortMode::Arg | PortMode::Int => return (PortKind::Value, WireRole::Capture),
+            PortMode::EachLine => return (PortKind::List, WireRole::List),
+            PortMode::Trigger => return (PortKind::Status, WireRole::TriggerOk),
+            PortMode::Stdin => {}
+        }
+    }
     if from_port == "status" || to_port == "trigger" {
         return (PortKind::Status, WireRole::TriggerOk);
     }
     if to_port.starts_with("arg:") {
         return (PortKind::Value, WireRole::Capture);
-    }
-    if let Some(tn) = graph.node(to_node) {
-        if let Some(r) = reg.get(&tn.node_type) {
-            if let Some(p) = r.spec.ports.inputs.iter().find(|p| p.id == to_port) {
-                if p.kind == PortKind::List {
-                    return (PortKind::List, WireRole::List);
-                }
-            }
-        }
     }
     (PortKind::Stream, WireRole::Pipe)
 }
@@ -1868,6 +1867,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
                                 value: val,
                                 min: c.min,
                                 max: c.max,
+                                options: c.options.clone(),
                                 has_port: c.port,
                                 wired,
                                 help: c.help.clone(),
@@ -1984,7 +1984,35 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
 
             let (gw, gh) = node_grid_size(&n.node_type, reg);
 
-            let node_bash = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+            let mut preview_wired_args: HashMap<String, String> = HashMap::new();
+            let is_arith = reg.is_arithmetic_node(&n.node_type);
+            for cw in sess.graph.wires.iter().filter(|w| w.to_node == n.id && w.role == WireRole::Capture) {
+                let field = cw.to_port.strip_prefix("arg:").unwrap_or(&cw.to_port).to_string();
+                let mode = reg.input_port_mode(&n.node_type, &cw.to_port);
+                let src = sess.graph.node(cw.from_node);
+                let expr = if src.map(|s| s.node_type == "set-var").unwrap_or(false) {
+                    let vn = src
+                        .and_then(|s| s.fields.get("name"))
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("VAR");
+                    match (mode, is_arith) {
+                        (PortMode::Int, true) => format!("${{{vn}:-0}}"),
+                        (PortMode::Int, false) => format!("\"$(( ${{{vn}:-0}} ))\""),
+                        _ => format!("\"${vn}\""),
+                    }
+                } else {
+                    let src_cmd = src
+                        .map(|s| reg.render_bash(&s.node_type, &s.fields, &HashMap::new()))
+                        .unwrap_or_else(|| "…".into());
+                    match (mode, is_arith) {
+                        (PortMode::Int, true) => format!("$({src_cmd})"),
+                        (PortMode::Int, false) => format!("\"$(( $({src_cmd}) ))\""),
+                        _ => format!("\"$({src_cmd})\""),
+                    }
+                };
+                preview_wired_args.insert(field, expr);
+            }
+            let node_bash = reg.render_bash(&n.node_type, &n.fields, &preview_wired_args);
             let defined_vars: HashSet<String> = sess
                 .graph
                 .nodes
@@ -2078,10 +2106,15 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, problems: Vec<Diagnost
             };
             let from_is_var = sess.graph.node(w.from_node).map(|n| n.node_type == "set-var").unwrap_or(false);
             let to_is_probe = sess.graph.node(w.to_node).map(|n| n.node_type == "probe").unwrap_or(false);
+            let to_mode = sess.graph.node(w.to_node).map(|tn| reg.input_port_mode(&tn.node_type, &w.to_port));
             let adapter_label = if to_is_probe {
                 None
+            } else if w.role == WireRole::Capture && to_mode == Some(PortMode::Int) {
+                Some(if from_is_var { "$((VAR))".into() } else { "$((…))".into() })
             } else if w.role == WireRole::Capture && !from_is_var {
                 Some("$(…)".into())
+            } else if w.role == WireRole::Capture && from_is_var {
+                Some("$VAR".into())
             } else if w.role == WireRole::Pipe && from_is_var {
                 Some("printf".into())
             } else if w.role == WireRole::Stderr && w.to_port == "in" {
