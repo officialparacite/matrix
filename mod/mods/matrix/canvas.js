@@ -1256,9 +1256,9 @@ export class CanvasView extends View {
             )
             .when(z >= 0.45, el =>
               el
-                .child(ctrlPill(`mx-tap-wrap-${node.id}`, "↩", wrapOn, cx => h.toggleTapWrap(node.id, cx)))
+                .child(ctrlPill(`mx-tap-wrap-${node.id}`, "Wrap", wrapOn, cx => h.toggleTapWrap(node.id, cx)))
                 .child(ctrlPill(`mx-tap-ln-${node.id}`, "#", numsOn, cx => h.toggleTapLineNums(node.id, cx)))
-                .child(ctrlPill(`mx-tap-cp-${node.id}`, copiedFresh ? "✓" : "⧉", copiedFresh, cx => {
+                .child(ctrlPill(`mx-tap-cp-${node.id}`, copiedFresh ? "✓" : "Copy", copiedFresh, cx => {
                   h.copyLinesToClipboard(combined.map(r => r.text), stamp => {
                     h.tapOpts[node.id] = { ...h.getTapOpts(node.id), copiedAt: stamp };
                   }, cx);

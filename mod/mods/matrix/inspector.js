@@ -266,7 +266,49 @@ export class InspectorView extends View {
         .child("Delete [Del]")
     );
 
-    return [
+    // Multi-Select Quick Chip Strip (click any chip to narrow selection to that single node)
+    const scopes = h.graph?.scopes || {};
+    let totalMs = 0;
+    let errCount = 0;
+    let leafNode = selNodes[selNodes.length - 1];
+    const selIdSet = new Set(selNodes.map(n => n.id));
+    const hasOutInside = new Set();
+    for (const w of (h.graph?.wires || [])) {
+      if (selIdSet.has(w.from_node) && selIdSet.has(w.to_node)) hasOutInside.add(w.from_node);
+    }
+    const chipRow = h_flex().w_full().gap(5).flex_wrap();
+    for (let i = 0; i < selNodes.length; i++) {
+      const n = selNodes[i];
+      const sc = scopes[n.id] || scopes[String(n.id)];
+      if (sc?.duration_ms != null) totalMs += Number(sc.duration_ms) || 0;
+      const hasErr = Boolean(sc?.stderr_head?.length || (sc?.exit_code != null && sc.exit_code !== 0));
+      if (hasErr) errCount++;
+      if (!hasOutInside.has(n.id) && n.node_type !== "start") leafNode = n;
+      const fc = familyColor(n.family);
+      chipRow.child(
+        div()
+          .id(`mx-multi-chip-${n.id}`)
+          .px(7)
+          .py(3)
+          .rounded(4)
+          .bg(alpha(hasErr ? RED : fc, 0.16))
+          .border(1)
+          .border_color(hasErr ? RED : alpha(fc, 0.6))
+          .text_size(11.5)
+          .font_weight(600)
+          .text_color(WHITE)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.sel = { nodeIds: [n.id], wireIds: [] };
+            h.notifyAll(cx);
+          })
+          .child(safeText(n.name))
+      );
+    }
+    const leafScope = leafNode ? (scopes[leafNode.id] || scopes[String(leafNode.id)]) : null;
+    const leafLines = leafScope?.stderr_head?.length ? leafScope.stderr_head : (leafScope?.out_head || []);
+
+    const outItems = [
       v_flex()
         .w_full()
         .flex_none()
@@ -274,21 +316,35 @@ export class InspectorView extends View {
         .rounded(9)
         .bg(CARD_BG)
         .border(1)
-        .border_color(BORDER)
+        .border_color(errCount > 0 ? alpha(RED, 0.7) : BORDER)
         .gap(7)
         .child(
-          div()
-            .text_size(15)
-            .font_weight(700)
-            .text_color(WHITE)
-            .child(`${selNodes.length} nodes · ${selWires.length} wires selected`)
+          h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .child(
+              div()
+                .text_size(15)
+                .font_weight(700)
+                .text_color(WHITE)
+                .child(`${selNodes.length} nodes · ${selWires.length} wires`)
+            )
+            .when(totalMs > 0 || errCount > 0, el =>
+              el.child(
+                div()
+                  .px(6)
+                  .py(2)
+                  .rounded(4)
+                  .bg(alpha(errCount > 0 ? RED : GREEN, 0.18))
+                  .text_size(11)
+                  .font_weight(700)
+                  .text_color(errCount > 0 ? RED : GREEN)
+                  .child(errCount > 0 ? `${errCount} err · ${totalMs}ms` : `${totalMs}ms total`)
+              )
+            )
         )
-        .child(
-          div()
-            .text_size(13)
-            .text_color(MUTED)
-            .child(safeText(selNodes.map(n => n.name).join(" → ")))
-        )
+        .child(chipRow)
         .when(mutedCount > 0, el =>
           el.child(
             div()
@@ -316,14 +372,30 @@ export class InspectorView extends View {
           h.dispatchCmd({ op: "collapse_to_script", node_ids: selNodes.map(n => n.id) }, cx);
         })
         .child("Collapse selection → Script node"),
+    ];
+
+    if (leafNode && leafLines.length > 0) {
+      outItems.push(
+        this.renderScopeBlock(
+          `BOUNDARY OUTPUT · ${leafNode.name}`,
+          leafLines,
+          leafScope?.stderr_head?.length ? RED : CYAN,
+          8,
+          "live"
+        )
+      );
+    }
+
+    outItems.push(
       div()
         .w_full()
         .flex_none()
         .text_size(12)
         .text_color(DIM)
-        .child("Drag any selected card to move the whole group together · m mute · Ctrl+D duplicate · Arrows nudge."),
-      this.renderSaveAsNodeBox(selNodes.map(n => n.id), null),
-    ];
+        .child("Click a chip above to inspect one node · Drag group to move · m mute · Ctrl+D duplicate · Arrows nudge."),
+      this.renderSaveAsNodeBox(selNodes.map(n => n.id), null)
+    );
+    return outItems;
   }
 
   renderNodeInspector(node) {
@@ -1562,7 +1634,7 @@ export class InspectorView extends View {
                     h.inspOutWrap = !h.inspOutWrap;
                     cx.notify();
                   })
-                  .child(wrapOn ? "↩ Wrap" : "↩")
+                  .child("Wrap")
               )
               .child(
                 div()
@@ -1581,7 +1653,7 @@ export class InspectorView extends View {
                     cx.stop_propagation();
                     h.copyLinesToClipboard(lines, stamp => { h.inspOutCopiedAt = stamp; }, cx);
                   })
-                  .child(copiedFresh ? "✓" : "⧉")
+                  .child(copiedFresh ? "✓" : "Copy")
               )
               .when(maxS > 0, el =>
                 el

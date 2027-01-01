@@ -5,7 +5,7 @@
 //   - Interactive viewport minimap, resizable inspector splitter, wire-only marquee,
 //     and centered modal confirmation dialog for deleting custom nodes.
 import { View, div, svg } from "gpui-kit";
-import { h_flex, v_flex, InputState, Input, EditorState } from "gpui-base";
+import { h_flex, v_flex, InputState, Input, EditorState, ScrollHandle } from "gpui-base";
 import {
   shared, setShared, run, exec, nextCommand, home, spaces, checking,
 } from "herdr";
@@ -61,6 +61,7 @@ export default class MatrixView extends View {
     this.hoveredScrollbar = null;
     this.pinnedWires = new Map();
     this.floatingEditors = [];
+    this.editorPrefs = new Map();
     this.lastEditorSize = { w: 560, h: 410 };
     this.editorPollRunning = false;
     this.externalFileDrag = null;
@@ -134,10 +135,12 @@ export default class MatrixView extends View {
     this.drag = null;
     this.hoverTarget = null;
     this.hoveredScrollbar = null;
-    try { this.pinnedWires?.clear?.(); } catch (_) {}
+    this.clearPinnedWires(null, true);
     this.pinnedWires = null;
     this.closeAllFloatingEditors(null, true);
     this.floatingEditors = [];
+    try { this.editorPrefs?.clear?.(); } catch (_) {}
+    this.editorPrefs = null;
     this.editorPollRunning = false;
     this.externalFileDrag = null;
     this.pathSuggestions = [];
@@ -337,7 +340,7 @@ export default class MatrixView extends View {
     this.liveOutTab = "output";
     this.scopeScroll = {};
     this.tapOpts = {};
-    try { this.pinnedWires?.clear?.(); } catch (_) {}
+    this.clearPinnedWires(cx, true);
     this.closeAllFloatingEditors(cx, true);
     this.externalFileDrag = null;
     this.pathSuggestions = [];
@@ -480,8 +483,11 @@ export default class MatrixView extends View {
       }
     }
     if (this.pinnedWires) {
-      for (const wid of Array.from(this.pinnedWires.keys())) {
-        if (!liveWires.has(wid)) this.pinnedWires.delete(wid);
+      for (const [wid, st] of Array.from(this.pinnedWires.entries())) {
+        if (!liveWires.has(wid)) {
+          this.pinnedWires.delete(wid);
+          this.disposePinnedWireState(st, cx);
+        }
       }
     }
     if (this.scopeScroll) {
@@ -559,7 +565,14 @@ export default class MatrixView extends View {
         this.paletteQuery = msg.query;
         this.paletteScrollX = 0;
       }
+      if (msg.fit) this.fitView();
       if (typeof msg.zoom === "number") this.camera.zoom = clamp(msg.zoom, MIN_ZOOM, MAX_ZOOM);
+      if (msg.pan && typeof msg.pan === "object") {
+        if (typeof msg.pan.x === "number") this.camera.panX = msg.pan.x;
+        if (typeof msg.pan.y === "number") this.camera.panY = msg.pan.y;
+        if (typeof msg.pan.dx === "number") this.camera.panX += msg.pan.dx;
+        if (typeof msg.pan.dy === "number") this.camera.panY += msg.pan.dy;
+      }
       if (typeof msg.inspectorWidth === "number") this.inspectorWidth = clamp(msg.inspectorWidth, MIN_INSP_W, MAX_INSP_W);
       if (typeof msg.bashBar === "boolean") this.bashBarOpen = msg.bashBar;
       if (typeof msg.showGrid === "boolean") this.showGrid = msg.showGrid;
@@ -647,9 +660,81 @@ export default class MatrixView extends View {
       }
       if (msg.pinWire !== undefined) {
         if (msg.pinWire === null) {
-          this.pinnedWires?.clear?.();
+          this.clearPinnedWires(cx, true);
         } else {
           this.pinWire(Number(msg.pinWire), cx, true);
+        }
+      }
+      if (msg.pinWireOpts && typeof msg.pinWireOpts === "object") {
+        const po = msg.pinWireOpts;
+        const wid = Number(po.wireId);
+        if (wid) {
+          if (!this.pinnedWires?.has(wid)) this.pinWire(wid, cx, true);
+          const st = this.pinnedWires?.get(wid);
+          if (st) {
+            if (typeof po.w === "number") st.w = clamp(Math.round(po.w), 340, Math.max(1200, (this.canvasSize.w || 960) - 16));
+            if (typeof po.h === "number") st.h = clamp(Math.round(po.h), 210, Math.max(820, (this.canvasSize.h || 520) - 16));
+            if (typeof po.wx === "number") st.wx = Math.round(po.wx);
+            if (typeof po.wy === "number") st.wy = Math.round(po.wy);
+            if (typeof po.wrap === "boolean") st.wrap = po.wrap;
+            if (typeof po.filterMode === "boolean") st.filterMode = po.filterMode;
+            if (typeof po.maximized === "boolean") {
+              if (po.maximized !== st.maximized) this.togglePinnedWireMaximize(wid, cx);
+            }
+            if (typeof po.query === "string") {
+              st.query = po.query;
+              st.activeMatch = 0;
+              try { st.searchState?.set_value?.(po.query); } catch (_) {}
+              this.scrollPinnedWireToActiveMatch(wid);
+            }
+            if (po.focusSearch === true) {
+              this.focusPinnedWireSearch(wid, cx);
+            }
+            if (typeof po.scrollToItem === "number") {
+              try { st.scrollHandle?.scroll_to_item?.(Math.max(0, Math.round(po.scrollToItem))); } catch (_) {}
+            }
+            if (typeof po.stepMatch === "number" && po.stepMatch !== 0) {
+              this.stepPinnedWireMatch(wid, po.stepMatch, cx);
+            }
+            if (typeof po.dumpTo === "string" && po.dumpTo.startsWith("/tmp/")) {
+              let qVal = st.query || "";
+              try { if (st.searchState) qVal = st.searchState.value(); } catch (_) {}
+              let scrollOff = { x: 0, y: 0 };
+              let contentSz = { width: 0, height: 0 };
+              let vpSz = { width: 0, height: 0 };
+              try {
+                if (st.scrollHandle) {
+                  scrollOff = st.scrollHandle.offset();
+                  contentSz = st.scrollHandle.content_size();
+                  vpSz = st.scrollHandle.viewport_size();
+                }
+              } catch (_) {}
+              const lines = this.getPinnedWireLines(wid);
+              const meta = this.computePinnedWireSearch(lines, qVal, st.filterMode);
+              const payload = JSON.stringify({
+                wireId: wid,
+                wx: st.wx,
+                wy: st.wy,
+                w: st.w,
+                h: st.h,
+                maximized: st.maximized,
+                wrap: st.wrap,
+                filterMode: st.filterMode,
+                query: qVal,
+                searchFocused: Boolean(st.searchFocused),
+                totalLines: lines.length,
+                matchCount: meta.matchLineIndices.length,
+                displayCount: meta.displayRows.length,
+                activeMatch: st.activeMatch,
+                scrollOffset: scrollOff,
+                contentSize: contentSz,
+                viewportSize: vpSz,
+              });
+              try {
+                await exec("sh", ["-c", 'printf "%s" "$2" > "$1"', "--", po.dumpTo, payload], { timeout: 1000 });
+              } catch (_) {}
+            }
+          }
         }
       }
       if (msg.tapOpts && typeof msg.tapOpts === "object") {
@@ -701,10 +786,18 @@ export default class MatrixView extends View {
             }, cx);
             const cur = this.floatingEditors.find(e => e.nodeId === node.id);
             if (cur) {
-              if (typeof fe.w === "number") cur.w = clamp(Math.round(fe.w), 340, 1100);
-              if (typeof fe.h === "number") cur.h = clamp(Math.round(fe.h), 220, 760);
-              if (typeof fe.x === "number") cur.x = Math.round(fe.x);
-              if (typeof fe.y === "number") cur.y = Math.round(fe.y);
+              if (typeof fe.w === "number") cur.w = clamp(Math.round(fe.w), 340, 1400);
+              if (typeof fe.h === "number") cur.h = clamp(Math.round(fe.h), 220, 960);
+              if (typeof fe.wx === "number") cur.wx = Math.round(fe.wx);
+              if (typeof fe.wy === "number") cur.wy = Math.round(fe.wy);
+              if (typeof fe.x === "number" || typeof fe.y === "number") {
+                const z = this.camera.zoom || 1;
+                if (typeof fe.x === "number") cur.wx = Math.round((fe.x - this.camera.panX) / z);
+                if (typeof fe.y === "number") cur.wy = Math.round((fe.y - this.camera.panY) / z);
+              }
+              if (fe.focus === true) {
+                this.focusFloatingEditor(cur.key, cx);
+              }
               if (typeof fe.setBash === "string") {
                 cur.bashText = fe.setBash;
                 cur.dirty = true;
@@ -726,6 +819,7 @@ export default class MatrixView extends View {
                 let kVal = cur.kdlText;
                 try { if (cur.bashState) bVal = cur.bashState.value(); } catch (_) {}
                 try { if (cur.kdlState) kVal = cur.kdlState.value(); } catch (_) {}
+                const z = this.camera.zoom || 1;
                 const payload = JSON.stringify({
                   key: cur.key,
                   nodeType: cur.nodeType,
@@ -735,6 +829,13 @@ export default class MatrixView extends View {
                   dirty: cur.dirty,
                   error: cur.error,
                   bundleDir: cur.bundleDir,
+                  wx: cur.wx,
+                  wy: cur.wy,
+                  screenX: Math.round(cur.wx * z + this.camera.panX),
+                  screenY: Math.round(cur.wy * z + this.camera.panY),
+                  w: cur.w,
+                  h: cur.h,
+                  camera: this.camera,
                   bash: bVal,
                   kdl: kVal,
                 });
@@ -765,7 +866,6 @@ export default class MatrixView extends View {
       } else if (msg.quickAdd === false) {
         this.quickAdd = null;
       }
-      if (msg.fit) this.fitView();
       this.notifyAll(cx);
       return;
     }
@@ -956,13 +1056,67 @@ export default class MatrixView extends View {
 
   // ---- Floating Resizable Draggable Workbench (`run.sh` | `node.kdl` | `? Help`) ----
 
+  hasWorldOverlays() {
+    return (this.floatingEditors?.length > 0) || (this.pinnedWires?.size > 0) || Boolean(this.textEdit?.inline);
+  }
+
   hasActiveFloatingEditor() {
     return Array.isArray(this.floatingEditors) && this.floatingEditors.length > 0;
+  }
+
+  hasFocusedFloatingEditor() {
+    return Array.isArray(this.floatingEditors) && this.floatingEditors.some(e => Boolean(e.focused));
+  }
+
+  activePinnedWireSearch() {
+    if (!this.pinnedWires) return null;
+    for (const [wid, st] of this.pinnedWires.entries()) {
+      if (st?.searchFocused) return { wid, st };
+    }
+    return null;
+  }
+
+  isTextEditing() {
+    return Boolean(this.textEdit || this.hasFocusedFloatingEditor() || this.activePinnedWireSearch());
   }
 
   topFloatingEditor() {
     if (!this.hasActiveFloatingEditor()) return null;
     return this.floatingEditors[this.floatingEditors.length - 1];
+  }
+
+  rememberEditorPref(ed) {
+    if (!ed || ed.isNew || !this.editorPrefs) return;
+    const node = ed.nodeId != null ? (this.graph?.nodes || []).find(n => n.id === ed.nodeId) : null;
+    if (!node) return;
+    const key = `node:${node.id}`;
+    if (this.editorPrefs.size >= 64 && !this.editorPrefs.has(key)) {
+      const oldest = this.editorPrefs.keys().next().value;
+      if (oldest !== undefined) this.editorPrefs.delete(oldest);
+    }
+    this.editorPrefs.set(key, {
+      dxW: Math.round(ed.wx - node.gx * GRID_UNIT),
+      dyW: Math.round(ed.wy - node.gy * GRID_UNIT),
+      w: Math.round(ed.w),
+      h: Math.round(ed.h),
+    });
+  }
+
+  focusFloatingEditor(key, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    const vw = Math.max(320, this.canvasSize.w || 960);
+    const vh = Math.max(200, this.canvasSize.h || 520);
+    const z = 1.0;
+    const targetSx = ed.w >= vw - 24 ? 12 : Math.round((vw - ed.w) / 2);
+    const targetSy = ed.h >= vh - 24 ? 12 : Math.round((vh - ed.h) / 2);
+    this.camera.zoom = z;
+    this.camera.panX = targetSx - Math.round(ed.wx * z);
+    this.camera.panY = targetSy - Math.round(ed.wy * z);
+    this.bringFloatingEditorToFront(key, cx);
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+    cx.notify();
   }
 
   retireEditorState(st, cx = null) {
@@ -1027,6 +1181,17 @@ export default class MatrixView extends View {
             variable: AMBER,
           },
         });
+        st.on("focus", (_e, c) => {
+          if (!this.alive || ed.closed) return;
+          ed.focused = true;
+          this.bringFloatingEditorToFront(ed.key, c);
+          c.notify();
+        });
+        st.on("blur", (_e, c) => {
+          if (!this.alive || ed.closed) return;
+          ed.focused = false;
+          c.notify();
+        });
         st.on("change", (_e, c) => {
           if (!this.alive || ed.closed) return;
           let next = "";
@@ -1075,9 +1240,23 @@ export default class MatrixView extends View {
       if (typeof opts.split === "boolean") existing.split = opts.split;
       if (opts.error) existing.error = opts.error;
       this.bringFloatingEditorToFront(key, cx);
+      // If the world-space floating editor was panned out of view, smoothly frame it back!
+      const cw = Math.max(420, this.canvasSize.w || 960);
+      const ch = Math.max(280, this.canvasSize.h || 520);
+      const z = this.camera.zoom || 1;
+      const sx = existing.wx * z + this.camera.panX;
+      const sy = existing.wy * z + this.camera.panY;
+      if (sx + existing.w < 48 || sx > cw - 48 || sy + existing.h < 48 || sy > ch - 48) {
+        this.focusFloatingEditor(key, cx);
+      }
       try {
-        if (existing.tab === "kdl" && !existing.split) existing.kdlState?.focus?.();
-        else if (existing.tab === "bash" || existing.split) existing.bashState?.focus?.();
+        if (existing.tab === "kdl" && !existing.split) {
+          existing.focused = true;
+          existing.kdlState?.focus?.();
+        } else if (existing.tab === "bash" || existing.split) {
+          existing.focused = true;
+          existing.bashState?.focus?.();
+        }
       } catch (_) {}
       this.notifyAll(cx);
       return;
@@ -1096,17 +1275,33 @@ export default class MatrixView extends View {
     const cw = Math.max(420, this.canvasSize.w || 960);
     const ch = Math.max(280, this.canvasSize.h || 520);
     const wantSplit = Boolean(opts.split);
-    const baseW = wantSplit ? Math.max(700, this.lastEditorSize?.w || 560) : (this.lastEditorSize?.w || 560);
-    const baseH = this.lastEditorSize?.h || 410;
-    const w = clamp(Math.round(baseW), 340, Math.max(360, Math.floor(cw * 0.86)));
-    const h = clamp(Math.round(baseH), 220, Math.max(240, Math.floor(ch * 0.86)));
+    const pref = !isNew && node ? this.editorPrefs?.get(`node:${node.id}`) : null;
+    const baseW = pref?.w ?? (wantSplit ? Math.max(700, this.lastEditorSize?.w || 560) : (this.lastEditorSize?.w || 560));
+    const baseH = pref?.h ?? (this.lastEditorSize?.h || 410);
+    const w = clamp(Math.round(baseW), 340, Math.max(760, cw - 24));
+    const h = clamp(Math.round(baseH), 220, Math.max(520, ch - 24));
 
-    let x = Math.round((cw - w) / 2);
-    let y = Math.round((ch - h) / 2);
-    if (!isNew && node) {
+    // Anchor in true WORLD coordinates `(wx, wy)` on the infinite Matrix grid!
+    // Never clamped once placed — moves freely anywhere on the grid and pans with the canvas.
+    let wx = 0;
+    let wy = 0;
+    if (!isNew && node && pref) {
+      wx = Math.round(node.gx * GRID_UNIT + pref.dxW);
+      wy = Math.round(node.gy * GRID_UNIT + pref.dyW);
+    } else if (!isNew && node) {
       const r = nodeScreenRect(node, this.camera);
-      x = clamp(Math.round(r.x), 12, Math.max(12, cw - w - 12));
-      y = clamp(Math.round(r.y), 12, Math.max(12, ch - h - 12));
+      // Place cleanly beside the node on first open; nudge initial spawn into view without ever clamping later drags
+      const prefSx = r.x + r.w + 18 + w <= cw - 12
+        ? Math.round(r.x + r.w + 18)
+        : clamp(Math.round(r.x), 12, Math.max(12, cw - w - 12));
+      const prefSy = clamp(Math.round(r.y), 12, Math.max(12, ch - h - 12));
+      const wpt = screenToWorld(prefSx, prefSy, this.camera);
+      wx = Math.round(wpt.x);
+      wy = Math.round(wpt.y);
+    } else {
+      const wpt = screenToWorld(Math.round((cw - w) / 2), Math.round((ch - h) / 2), this.camera);
+      wx = Math.round(wpt.x);
+      wy = Math.round(wpt.y);
     }
 
     const tab = opts.tab || "bash";
@@ -1123,8 +1318,9 @@ export default class MatrixView extends View {
       tab,
       split: wantSplit && tab !== "help",
       wrap: false,
-      x,
-      y,
+      focused: tab !== "help",
+      wx,
+      wy,
       w,
       h,
       bashText: isNew
@@ -1225,10 +1421,10 @@ export default class MatrixView extends View {
       if (ed.tab === "help") ed.tab = "bash";
       const cw = Math.max(420, this.canvasSize.w || 960);
       if (ed.w < 680) {
-        ed.w = Math.min(Math.max(360, Math.floor(cw * 0.84)), 760);
-        ed.x = clamp(ed.x, 12, Math.max(12, cw - ed.w - 12));
+        ed.w = Math.min(Math.max(360, cw - 32), 760);
       }
     }
+    this.rememberEditorPref(ed);
     this.bringFloatingEditorToFront(key, cx);
     this.notifyOverlayOnly(cx);
   }
@@ -1287,13 +1483,15 @@ export default class MatrixView extends View {
     if (!ed) return;
     this.bringFloatingEditorToFront(key, cx);
     const wp = this.winPt(ev);
+    const sp = this.winToStage(wp);
+    const wpt = screenToWorld(sp.x, sp.y, this.camera);
     this.drag = {
       kind: "float_ed_move",
       key,
       startWinX: wp.x,
       startWinY: wp.y,
-      origX: ed.x,
-      origY: ed.y,
+      grabOffsetWx: wpt.x - ed.wx,
+      grabOffsetWy: wpt.y - ed.wy,
     };
     cx.notify();
   }
@@ -1307,11 +1505,10 @@ export default class MatrixView extends View {
       ed.lastCornerClickAt = 0;
       const cw = Math.max(420, this.canvasSize.w || 960);
       const ch = Math.max(280, this.canvasSize.h || 520);
-      ed.w = clamp(ed.split ? 740 : 560, 340, Math.floor(cw * 0.86));
-      ed.h = clamp(410, 220, Math.floor(ch * 0.86));
-      ed.x = clamp(ed.x, 12, Math.max(12, cw - ed.w - 12));
-      ed.y = clamp(ed.y, 12, Math.max(12, ch - ed.h - 12));
+      ed.w = clamp(ed.split ? 740 : 560, 340, Math.max(760, cw - 24));
+      ed.h = clamp(410, 220, Math.max(520, ch - 24));
       this.lastEditorSize = { w: ed.w, h: ed.h };
+      this.rememberEditorPref(ed);
       this.notifyOverlayOnly(cx);
       return;
     }
@@ -1694,38 +1891,228 @@ export default class MatrixView extends View {
     this.notifyOverlayOnly(cx);
   }
 
-  // ---- Pinned Wire Monitors (click a wire -> persistent scrollable stream monitor!) ----
+  // ---- Pinned Wire Monitors (world-space draggable, resizable, searchable, native scrollbar!) ----
+
+  disposePinnedWireState(st, cx = null) {
+    if (!st) return;
+    st.closed = true;
+    const ss = st.searchState;
+    const sh = st.scrollHandle;
+    st.searchState = null;
+    st.scrollHandle = null;
+    const cleanup = () => {
+      try { ss?.release?.(); } catch (_) {}
+      try { sh?.release?.(); } catch (_) {}
+    };
+    if (cx?.timer?.after) cx.timer.after(0, cleanup);
+    else cleanup();
+  }
+
+  clearPinnedWires(cx = null, quiet = false) {
+    if (!this.pinnedWires || this.pinnedWires.size === 0) return;
+    for (const st of this.pinnedWires.values()) {
+      this.disposePinnedWireState(st, cx);
+    }
+    this.pinnedWires.clear();
+    if (!quiet && cx) {
+      this.notifyOverlayOnly(cx);
+      cx.notify();
+    }
+  }
+
+  getPinnedWireLines(wireId) {
+    const wire = (this.graph?.wires || []).find(x => x.id === wireId);
+    if (!wire) return [];
+    const scopes = this.graph?.scopes || {};
+    const srcSc = scopes[wire.from_node] || scopes[String(wire.from_node)];
+    if (wire.kind === "stderr") return srcSc?.stderr_head || wire.peek_lines || [];
+    if (wire.kind === "status" || wire.kind === "trigger") return wire.peek_lines || [];
+    return (srcSc?.out_head?.length ? srcSc.out_head : wire.peek_lines) || [];
+  }
+
+  computePinnedWireSearch(lines, query, filterMode = true) {
+    const rawQ = String(query || "").trim();
+    const q = rawQ.toLowerCase();
+    const matchLineIndices = [];
+    const displayRows = [];
+    if (!q) {
+      for (let i = 0; i < lines.length; i++) {
+        displayRows.push({ lineIdx: i, text: lines[i] ?? "", isMatch: false, matchOrder: -1 });
+      }
+      return { query: rawQ, matchLineIndices, displayRows };
+    }
+    for (let i = 0; i < lines.length; i++) {
+      const txt = String(lines[i] ?? "");
+      const isMatch = txt.toLowerCase().includes(q);
+      if (isMatch) {
+        const order = matchLineIndices.length;
+        matchLineIndices.push(i);
+        displayRows.push({ lineIdx: i, text: txt, isMatch: true, matchOrder: order });
+      } else if (!filterMode) {
+        displayRows.push({ lineIdx: i, text: txt, isMatch: false, matchOrder: -1 });
+      }
+    }
+    return { query: rawQ, matchLineIndices, displayRows };
+  }
+
+  scrollPinnedWireToActiveMatch(wireId) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st || !st.scrollHandle) return;
+    const lines = this.getPinnedWireLines(wireId);
+    const meta = this.computePinnedWireSearch(lines, st.query, st.filterMode);
+    if (meta.matchLineIndices.length === 0) {
+      st.activeMatch = 0;
+      return;
+    }
+    st.activeMatch = clamp(st.activeMatch || 0, 0, meta.matchLineIndices.length - 1);
+    const targetLineIdx = meta.matchLineIndices[st.activeMatch];
+    const displayIdx = meta.displayRows.findIndex(r => r.lineIdx === targetLineIdx);
+    if (displayIdx >= 0) {
+      try { st.scrollHandle.scroll_to_item(displayIdx); } catch (_) {}
+    }
+  }
+
+  stepPinnedWireMatch(wireId, delta, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    const lines = this.getPinnedWireLines(wireId);
+    const meta = this.computePinnedWireSearch(lines, st.query, st.filterMode);
+    const total = meta.matchLineIndices.length;
+    if (total === 0) return;
+    st.activeMatch = ((st.activeMatch || 0) + delta + total * 1000) % total;
+    this.scrollPinnedWireToActiveMatch(wireId);
+    this.notifyOverlayOnly(cx);
+  }
+
+  bringPinnedWireToFront(wireId, cx) {
+    if (!this.pinnedWires || !this.pinnedWires.has(wireId)) return;
+    const keys = Array.from(this.pinnedWires.keys());
+    if (keys[keys.length - 1] === wireId) return;
+    const st = this.pinnedWires.get(wireId);
+    this.pinnedWires.delete(wireId);
+    this.pinnedWires.set(wireId, st);
+    if (cx) this.notifyOverlayOnly(cx);
+  }
+
+  focusPinnedWire(wireId, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    const vw = Math.max(320, this.canvasSize.w || 960);
+    const vh = Math.max(200, this.canvasSize.h || 520);
+    const z = 1.0;
+    const targetSx = st.w >= vw - 24 ? 12 : Math.round((vw - st.w) / 2);
+    const targetSy = st.h >= vh - 24 ? 12 : Math.round((vh - st.h) / 2);
+    this.camera.zoom = z;
+    this.camera.panX = targetSx - Math.round(st.wx * z);
+    this.camera.panY = targetSy - Math.round(st.wy * z);
+    this.bringPinnedWireToFront(wireId, cx);
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+    cx.notify();
+  }
 
   pinWire(wireId, cx, forcePin = false) {
     if (!this.pinnedWires) this.pinnedWires = new Map();
     if (!forcePin && this.pinnedWires.has(wireId)) {
+      const old = this.pinnedWires.get(wireId);
       this.pinnedWires.delete(wireId);
+      this.disposePinnedWireState(old, cx);
       this.notifyOverlayOnly(cx);
+      cx.notify();
       return;
     }
     if (!this.pinnedWires.has(wireId) && this.pinnedWires.size >= 4) {
       const oldest = this.pinnedWires.keys().next().value;
-      if (oldest !== undefined) this.pinnedWires.delete(oldest);
+      if (oldest !== undefined) {
+        const old = this.pinnedWires.get(oldest);
+        this.pinnedWires.delete(oldest);
+        this.disposePinnedWireState(old, cx);
+      }
     }
     if (!this.pinnedWires.has(wireId)) {
-      this.pinnedWires.set(wireId, { scroll: 0, wrap: false, copiedAt: 0 });
+      const nodes = this.graph?.nodes || [];
+      const wire = (this.graph?.wires || []).find(x => x.id === wireId);
+      const fn = wire ? nodes.find(n => n.id === wire.from_node) : null;
+      const tn = wire ? nodes.find(n => n.id === wire.to_node) : null;
+      const p0 = wire && fn ? portScreenPos(fn, wire.from_port, "out", this.camera) : { x: 240, y: 180 };
+      const p1 = wire && tn ? portScreenPos(tn, wire.to_port, "in", this.camera) : { x: 420, y: 180 };
+      const cw = Math.max(420, this.canvasSize.w || 960);
+      const ch = Math.max(280, this.canvasSize.h || 520);
+      const monW = 430;
+      const monH = 290;
+      const idx = this.pinnedWires.size;
+      const initSx = clamp(Math.round((p0.x + p1.x) / 2 - monW / 2 + idx * 24), 12, Math.max(12, cw - monW - 12));
+      const initSy = clamp(Math.round((p0.y + p1.y) / 2 + 22 + idx * 22), 12, Math.max(12, ch - monH - 12));
+      const initWpt = screenToWorld(initSx, initSy, this.camera);
+
+      let searchState = null;
+      let scrollHandle = null;
+      try {
+        searchState = InputState.new({ placeholder: "Search stream… (Enter: next)" });
+      } catch (_) {}
+      try {
+        scrollHandle = ScrollHandle.new();
+      } catch (_) {}
+
+      const st = {
+        wx: Math.round(initWpt.x),
+        wy: Math.round(initWpt.y),
+        w: monW,
+        h: monH,
+        maximized: false,
+        prevRect: null,
+        wrap: false,
+        copiedAt: 0,
+        query: "",
+        filterMode: true,
+        activeMatch: 0,
+        searchFocused: false,
+        searchState,
+        scrollHandle,
+        lastCornerClickAt: 0,
+        closed: false,
+      };
+      if (searchState) {
+        searchState.on("focus", (_e, c) => {
+          if (!this.alive || st.closed) return;
+          st.searchFocused = true;
+          this.bringPinnedWireToFront(wireId, c);
+          this.notifyOverlayOnly(c);
+          c.notify();
+        });
+        searchState.on("blur", (_e, c) => {
+          if (!this.alive || st.closed) return;
+          st.searchFocused = false;
+          this.notifyOverlayOnly(c);
+          c.notify();
+        });
+        searchState.on("change", (_e, c) => {
+          if (!this.alive || st.closed) return;
+          let next = "";
+          try { next = searchState.value(); } catch (_) { return; }
+          st.query = next;
+          st.activeMatch = 0;
+          this.scrollPinnedWireToActiveMatch(wireId);
+          this.notifyOverlayOnly(c);
+        });
+        searchState.on("submit", (ev, c) => {
+          if (!this.alive || st.closed) return;
+          this.stepPinnedWireMatch(wireId, ev?.shift ? -1 : 1, c);
+        });
+      }
+      this.pinnedWires.set(wireId, st);
+    } else {
+      this.bringPinnedWireToFront(wireId, cx);
     }
     this.notifyOverlayOnly(cx);
   }
 
   unpinWire(wireId, cx) {
+    const old = this.pinnedWires?.get(wireId);
     if (this.pinnedWires?.delete?.(wireId)) {
+      this.disposePinnedWireState(old, cx);
       this.notifyOverlayOnly(cx);
-    }
-  }
-
-  scrollPinnedWire(wireId, dy, maxS, cx) {
-    const st = this.pinnedWires?.get(wireId);
-    if (!st) return;
-    const next = clamp((st.scroll || 0) + (dy < 0 ? 2 : -2), 0, maxS);
-    if (next !== st.scroll) {
-      st.scroll = next;
-      this.notifyOverlayOnly(cx);
+      cx.notify();
     }
   }
 
@@ -1733,35 +2120,136 @@ export default class MatrixView extends View {
     const st = this.pinnedWires?.get(wireId);
     if (!st) return;
     st.wrap = !st.wrap;
-    st.scroll = 0;
     this.notifyOverlayOnly(cx);
   }
 
-  startPinnedWireScrollDrag(wireId, curS, maxS, trackH, thumbH, ev, cx) {
-    if (maxS <= 0) return;
-    const wp = this.winPt(ev);
-    const z = uiZoom();
-    let startS = curS;
-    if (ev?.local_position && Number.isFinite(ev.local_position.y)) {
-      const ly = ev.local_position.y / z;
-      const avail = Math.max(12, trackH - thumbH);
-      const curThumbY = (curS / maxS) * avail;
-      if (ly < curThumbY || ly > curThumbY + thumbH) {
-        startS = clamp(Math.round(((ly - thumbH / 2) / avail) * maxS), 0, maxS);
-        const st = this.pinnedWires?.get(wireId);
-        if (st) st.scroll = startS;
-      }
-    }
-    this.drag = {
-      kind: "scroll_pinned_wire",
-      wireId,
-      startWinY: wp.y,
-      origS: startS,
-      maxS,
-      availPx: Math.max(12, trackH - thumbH),
-    };
-    this.hoveredScrollbar = `pwire:${wireId}`;
+  togglePinnedWireFilter(wireId, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    st.filterMode = !st.filterMode;
+    this.scrollPinnedWireToActiveMatch(wireId);
     this.notifyOverlayOnly(cx);
+  }
+
+  focusPinnedWireSearch(wireId, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    this.bringPinnedWireToFront(wireId, cx);
+    st.searchFocused = true;
+    try { st.searchState?.focus?.(); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+    cx.notify();
+  }
+
+  clearOrBlurPinnedWireSearch(wireId, cx, clearOnly = false) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    if (st.query) {
+      st.query = "";
+      st.activeMatch = 0;
+      try { st.searchState?.set_value?.(""); } catch (_) {}
+      if (!clearOnly) {
+        this.notifyOverlayOnly(cx);
+        return;
+      }
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+    st.searchFocused = false;
+    try { st.searchState?.blur?.(); } catch (_) {}
+    this.focusSelf(cx);
+    this.notifyOverlayOnly(cx);
+    cx.notify();
+  }
+
+  togglePinnedWireMaximize(wireId, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    this.bringPinnedWireToFront(wireId, cx);
+    if (st.maximized) {
+      st.maximized = false;
+      if (st.prevRect) {
+        st.wx = st.prevRect.wx;
+        st.wy = st.prevRect.wy;
+        st.w = st.prevRect.w;
+        st.h = st.prevRect.h;
+        st.prevRect = null;
+      }
+    } else {
+      st.prevRect = { wx: st.wx, wy: st.wy, w: st.w, h: st.h };
+      st.maximized = true;
+    }
+    this.notifyOverlayOnly(cx);
+  }
+
+  startPinnedWireMove(wireId, ev, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    this.bringPinnedWireToFront(wireId, cx);
+    const wp = this.winPt(ev);
+    const sp = this.winToStage(wp);
+    if (st.maximized) {
+      // Dragging the header of a maximized monitor seamlessly detaches it into world-space!
+      const cw = Math.max(420, this.canvasSize.w || 960);
+      const ch = Math.max(280, this.canvasSize.h || 520);
+      const curW = Math.max(420, cw - 36);
+      const curH = Math.max(280, ch - 36);
+      const curWpt = screenToWorld(18, 18, this.camera);
+      st.wx = Math.round(curWpt.x);
+      st.wy = Math.round(curWpt.y);
+      st.w = curW;
+      st.h = curH;
+      st.maximized = false;
+      st.prevRect = null;
+    }
+    const wpt = screenToWorld(sp.x, sp.y, this.camera);
+    this.drag = {
+      kind: "pwire_move",
+      wireId,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      grabOffsetWx: wpt.x - st.wx,
+      grabOffsetWy: wpt.y - st.wy,
+    };
+    cx.notify();
+  }
+
+  startPinnedWireResize(wireId, edge, ev, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    this.bringPinnedWireToFront(wireId, cx);
+    const now = Date.now();
+    if (edge === "br" && now - (st.lastCornerClickAt || 0) < 360) {
+      st.lastCornerClickAt = 0;
+      st.maximized = false;
+      st.prevRect = null;
+      st.w = 430;
+      st.h = 290;
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+    if (edge === "br") st.lastCornerClickAt = now;
+    if (st.maximized) {
+      const cw = Math.max(420, this.canvasSize.w || 960);
+      const ch = Math.max(280, this.canvasSize.h || 520);
+      const curWpt = screenToWorld(18, 18, this.camera);
+      st.wx = Math.round(curWpt.x);
+      st.wy = Math.round(curWpt.y);
+      st.w = Math.max(420, cw - 36);
+      st.h = Math.max(280, ch - 36);
+      st.maximized = false;
+      st.prevRect = null;
+    }
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "pwire_resize",
+      wireId,
+      edge,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      origW: st.w,
+      origH: st.h,
+    };
     cx.notify();
   }
 
@@ -2108,7 +2596,7 @@ export default class MatrixView extends View {
     this.camera.panY = anchorY - ((anchorY - this.camera.panY) / oldZ) * newZ;
     this.camera.zoom = newZ;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    if (this.pinnedWires?.size > 0 || this.textEdit?.inline) this.notifyOverlayOnly(cx);
+    if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
     cx.notify();
   }
 
@@ -2134,7 +2622,7 @@ export default class MatrixView extends View {
       const stepX = (Math.abs(dx) > Math.abs(dy) ? dx : dy) * scale;
       this.camera.panX += stepX;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.pinnedWires?.size > 0 || this.textEdit?.inline) this.notifyOverlayOnly(cx);
+      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -2142,7 +2630,7 @@ export default class MatrixView extends View {
     this.camera.panX += dx * scale;
     this.camera.panY += dy * scale;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    if (this.pinnedWires?.size > 0 || this.textEdit?.inline) this.notifyOverlayOnly(cx);
+    if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
   }
 
   onModifiersChanged(ev, cx) {
@@ -2718,6 +3206,7 @@ export default class MatrixView extends View {
         this.drag.originY += pdy;
       }
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
     }
   }
 
@@ -2907,12 +3396,11 @@ export default class MatrixView extends View {
     if (d.kind === "float_ed_move") {
       const ed = this.floatingEditors.find(e => e.key === d.key);
       if (ed) {
-        const cw = Math.max(420, this.canvasSize.w || 960);
-        const ch = Math.max(280, this.canvasSize.h || 520);
-        const effW = Math.min(ed.w, Math.max(340, cw - 16));
-        const effH = Math.min(ed.h, Math.max(220, ch - 16));
-        ed.x = clamp(Math.round(d.origX + wdx), 8, Math.max(8, cw - effW - 8));
-        ed.y = clamp(Math.round(d.origY + wdy), 8, Math.max(8, ch - effH - 8));
+        const sp = this.winToStage(wp);
+        this.autoPanNearEdge(sp, cx);
+        const wpt = screenToWorld(sp.x, sp.y, this.camera);
+        ed.wx = Math.round(wpt.x - d.grabOffsetWx);
+        ed.wy = Math.round(wpt.y - d.grabOffsetWy);
         this.notifyOverlayOnly(cx);
       }
       return;
@@ -2923,8 +3411,8 @@ export default class MatrixView extends View {
       if (ed) {
         const cw = Math.max(420, this.canvasSize.w || 960);
         const ch = Math.max(280, this.canvasSize.h || 520);
-        const maxW = Math.max(360, Math.floor(cw * 0.86));
-        const maxH = Math.max(240, Math.floor(ch * 0.86));
+        const maxW = Math.max(1200, cw - 16);
+        const maxH = Math.max(820, ch - 16);
         if (d.edge === "r" || d.edge === "br") {
           ed.w = clamp(Math.round(d.origW + wdx), 340, maxW);
         }
@@ -2937,18 +3425,39 @@ export default class MatrixView extends View {
       return;
     }
 
-    if (d.kind === "wire_click") {
-      if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
+    if (d.kind === "pwire_move") {
+      const st = this.pinnedWires?.get(d.wireId);
+      if (st) {
+        const sp = this.winToStage(wp);
+        this.autoPanNearEdge(sp, cx);
+        const wpt = screenToWorld(sp.x, sp.y, this.camera);
+        st.wx = Math.round(wpt.x - d.grabOffsetWx);
+        st.wy = Math.round(wpt.y - d.grabOffsetWy);
+        this.notifyOverlayOnly(cx);
+      }
       return;
     }
 
-    if (d.kind === "scroll_pinned_wire") {
-      const next = clamp(Math.round(d.origS + (wdy / d.availPx) * d.maxS), 0, d.maxS);
+    if (d.kind === "pwire_resize") {
       const st = this.pinnedWires?.get(d.wireId);
-      if (st && st.scroll !== next) {
-        st.scroll = next;
+      if (st) {
+        const cw = Math.max(420, this.canvasSize.w || 960);
+        const ch = Math.max(280, this.canvasSize.h || 520);
+        const maxW = Math.max(1200, cw - 16);
+        const maxH = Math.max(820, ch - 16);
+        if (d.edge === "r" || d.edge === "br") {
+          st.w = clamp(Math.round(d.origW + wdx), 340, maxW);
+        }
+        if (d.edge === "b" || d.edge === "br") {
+          st.h = clamp(Math.round(d.origH + wdy), 210, maxH);
+        }
         this.notifyOverlayOnly(cx);
       }
+      return;
+    }
+
+    if (d.kind === "wire_click") {
+      if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
       return;
     }
 
@@ -3011,7 +3520,7 @@ export default class MatrixView extends View {
     if (d.kind === "minimap") {
       this.panToMinimapPoint(d.startMx + wdx, d.startMy + wdy, d.mmW, d.mmH);
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.pinnedWires?.size > 0) this.notifyOverlayOnly(cx);
+      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -3019,7 +3528,7 @@ export default class MatrixView extends View {
       this.camera.panX = d.origPanX + wdx;
       this.camera.panY = d.origPanY + wdy;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.pinnedWires?.size > 0) this.notifyOverlayOnly(cx);
+      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -3369,6 +3878,13 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "float_ed_move" || d.kind === "float_ed_resize") {
+      const ed = this.floatingEditors.find(e => e.key === d.key);
+      if (ed) this.rememberEditorPref(ed);
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
+    if (d.kind === "pwire_move" || d.kind === "pwire_resize") {
       this.notifyOverlayOnly(cx);
       return;
     }
@@ -3377,11 +3893,6 @@ export default class MatrixView extends View {
       if (!d.moved) {
         this.pinWire(d.wireId, cx);
       }
-      return;
-    }
-
-    if (d.kind === "scroll_pinned_wire") {
-      this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -3969,7 +4480,24 @@ export default class MatrixView extends View {
       return;
     }
 
-    if (this.hasActiveFloatingEditor()) {
+    const activeSearch = this.activePinnedWireSearch();
+    if (activeSearch) {
+      if (key === "escape") {
+        this.clearOrBlurPinnedWireSearch(activeSearch.wid, cx);
+      }
+      return;
+    }
+
+    if (ctrl && key === "f" && this.pinnedWires?.size > 0 && !this.hasFocusedFloatingEditor() && !this.textEdit) {
+      const keys = Array.from(this.pinnedWires.keys());
+      const topWid = keys[keys.length - 1];
+      if (topWid != null) {
+        this.focusPinnedWireSearch(topWid, cx);
+        return;
+      }
+    }
+
+    if (this.hasFocusedFloatingEditor()) {
       const top = this.topFloatingEditor();
       if (key === "escape" && top) {
         this.closeFloatingEditor(top.key, cx);
@@ -4035,6 +4563,7 @@ export default class MatrixView extends View {
       if (key === "f") {
         this.fitView();
         try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
         cx.notify();
         return;
       }
@@ -4700,10 +5229,11 @@ export default class MatrixView extends View {
       .border_color(BORDER_HI)
       .rounded(2)
       .overflow_hidden()
-      .key_context(this.textEdit || this.hasActiveFloatingEditor() ? KEY_CONTEXT_EDIT : KEY_CONTEXT)
+      .key_context(this.isTextEditing() ? KEY_CONTEXT_EDIT : KEY_CONTEXT)
       .track_focus(this.handle)
       .on_modifiers_changed((ev, cx) => this.onModifiersChanged(ev, cx))
       .on_action("matrix.escape", (_e, cx) => {
+        const activeSearch = this.activePinnedWireSearch();
         if (this.closeModal) {
           this.closeCloseModal(cx);
         } else if (this.deleteModal) {
@@ -4712,6 +5242,8 @@ export default class MatrixView extends View {
           this.closeQuickAdd(cx);
         } else if (this.drag) {
           this.cancelDrag(cx);
+        } else if (activeSearch) {
+          this.clearOrBlurPinnedWireSearch(activeSearch.wid, cx);
         } else if (this.hasActiveFloatingEditor()) {
           const top = this.topFloatingEditor();
           if (top) this.closeFloatingEditor(top.key, cx);
@@ -4742,7 +5274,7 @@ export default class MatrixView extends View {
           const items = this.getQuickAddItems();
           const pick = items[clamp(this.quickAdd.selectedIdx || 0, 0, Math.max(0, items.length - 1))];
           if (pick) this.commitQuickAdd(pick, cx);
-        } else if (this.hasActiveFloatingEditor()) {
+        } else if (this.hasFocusedFloatingEditor()) {
           const top = this.topFloatingEditor();
           if (top) this.saveFloatingEditor(top.key, cx, true);
         } else if (this.textEdit) {
@@ -4756,18 +5288,18 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.run_here", (_e, cx) => {
-        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd) {
+        if (!this.isTextEditing() && !this.deleteModal && !this.closeModal && !this.quickAdd) {
           this.runInMatrix(cx);
         }
       })
       .on_action("matrix.undo", (_e, cx) => {
-        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
+        if (!this.isTextEditing() && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
       })
       .on_action("matrix.redo", (_e, cx) => {
-        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
+        if (!this.isTextEditing() && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
       })
       .on_action("matrix.backspace", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.textEdit || this.hasActiveFloatingEditor()) return;
+        if (this.deleteModal || this.closeModal || this.isTextEditing()) return;
         if (this.quickAdd) {
           this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
         } else {
@@ -4775,16 +5307,16 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.delete", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit || this.hasActiveFloatingEditor()) return;
+        if (this.deleteModal || this.closeModal || this.quickAdd || this.isTextEditing()) return;
         this.deleteSelection(cx);
       })
       .on_action("matrix.duplicate", (_e, cx) => {
-        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd) {
+        if (!this.isTextEditing() && !this.deleteModal && !this.closeModal && !this.quickAdd) {
           this.duplicateSelection(cx);
         }
       })
       .on_action("matrix.select_all", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit || this.hasActiveFloatingEditor()) return;
+        if (this.deleteModal || this.closeModal || this.quickAdd || this.isTextEditing()) return;
         if (this.graph) {
           this.sel = {
             nodeIds: (this.graph.nodes || []).map(n => n.id),
@@ -4795,7 +5327,7 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.toggle_palette", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.textEdit || this.hasActiveFloatingEditor()) return;
+        if (this.deleteModal || this.closeModal || this.isTextEditing()) return;
         this.paletteOpen = !this.paletteOpen;
         this.notifyAll(cx);
       })
@@ -4834,11 +5366,14 @@ export default class MatrixView extends View {
       const dk = this.drag.kind;
       if (dk === "resize_inspector") root = root.cursor_col_resize();
       else if (dk === "resize_node") root = root.cursor_nwse_resize();
+      else if (dk === "float_ed_resize" || dk === "pwire_resize") {
+        root = this.drag.edge === "r" ? root.cursor_col_resize() : this.drag.edge === "b" ? root.cursor_ns_resize() : root.cursor_nwse_resize();
+      }
       else if (dk === "scrub_stepper") root = root.cursor_ns_resize();
       else if (dk === "scroll_tap" || dk === "scroll_insp_out") root = root.cursor_grabbing();
       else if (dk === "wire" || dk === "unplug") {
         root = this.drag.invalidTarget ? root.cursor_not_allowed() : root.cursor_crosshair();
-      } else if (dk === "pan" || dk === "node" || dk === "palette" || dk === "term_block" || dk === "minimap") {
+      } else if (dk === "pan" || dk === "node" || dk === "palette" || dk === "term_block" || dk === "minimap" || dk === "float_ed_move" || dk === "pwire_move") {
         root = root.cursor_grabbing();
       }
     }
