@@ -7,7 +7,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, EditorState } from "gpui-base";
 import {
-  shared, setShared, exec, nextCommand, home, checking,
+  shared, setShared, run, exec, nextCommand, home, checking,
 } from "herdr";
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
@@ -60,6 +60,9 @@ export default class MatrixView extends View {
     this.hoverKey = "";
     this.hoveredScrollbar = null;
     this.pinnedWires = new Map();
+    this.floatingEditors = [];
+    this.lastEditorSize = { w: 560, h: 410 };
+    this.editorPollRunning = false;
     this.externalFileDrag = null;
     this.pathSuggestions = [];
     this.pathSuggestGen = 0;
@@ -133,6 +136,9 @@ export default class MatrixView extends View {
     this.hoveredScrollbar = null;
     try { this.pinnedWires?.clear?.(); } catch (_) {}
     this.pinnedWires = null;
+    this.closeAllFloatingEditors(null, true);
+    this.floatingEditors = [];
+    this.editorPollRunning = false;
     this.externalFileDrag = null;
     this.pathSuggestions = [];
     this.tapOpts = {};
@@ -332,6 +338,7 @@ export default class MatrixView extends View {
     this.scopeScroll = {};
     this.tapOpts = {};
     try { this.pinnedWires?.clear?.(); } catch (_) {}
+    this.closeAllFloatingEditors(cx, true);
     this.externalFileDrag = null;
     this.pathSuggestions = [];
     this.lastPulseDataRev = 0;
@@ -676,6 +683,47 @@ export default class MatrixView extends View {
       } else if (msg.inlineEdit === false && this.textEdit?.inline) {
         this.cancelActiveTextEdit(cx);
       }
+      if (msg.floatingEditor && typeof msg.floatingEditor === "object") {
+        const fe = msg.floatingEditor;
+        if (fe.close === true) {
+          this.closeAllFloatingEditors(cx, false);
+        } else if (fe.newNode === true) {
+          this.openNewKdlMaker(cx);
+        } else if (fe.nodeId != null) {
+          const node = (this.graph?.nodes || []).find(n => n.id === Number(fe.nodeId));
+          if (node) {
+            this.openFloatingEditor(node, {
+              tab: fe.tab || "bash",
+              keepOthers: Boolean(fe.keepOthers),
+              split: Boolean(fe.split),
+              error: fe.error || null,
+            }, cx);
+            const cur = this.floatingEditors.find(e => e.nodeId === node.id);
+            if (cur) {
+              if (typeof fe.w === "number") cur.w = clamp(Math.round(fe.w), 340, 1100);
+              if (typeof fe.h === "number") cur.h = clamp(Math.round(fe.h), 220, 760);
+              if (typeof fe.x === "number") cur.x = Math.round(fe.x);
+              if (typeof fe.y === "number") cur.y = Math.round(fe.y);
+              if (typeof fe.setBash === "string") {
+                cur.bashText = fe.setBash;
+                cur.dirty = true;
+                this.rebuildFloatingEditorState(cur, "bash", cx);
+              }
+              if (typeof fe.setKdl === "string") {
+                cur.kdlText = fe.setKdl;
+                cur.dirty = true;
+                this.rebuildFloatingEditorState(cur, "kdl", cx);
+              }
+              if (fe.save === true) {
+                await this.saveFloatingEditorAwait(cur.key, cx, true);
+              }
+            }
+          }
+        }
+      }
+      if (msg.reloadBundles === true) {
+        await this.reloadOpenBundlesAwait(cx);
+      }
       if (msg.closeModal === true) {
         this.closeModal = {
           mode: this.openReq?.mode || this.graph?.mode || "block",
@@ -723,6 +771,18 @@ export default class MatrixView extends View {
   }
 
   requestClose(cx) {
+    if (this.hasActiveFloatingEditor()) {
+      const top = this.topFloatingEditor();
+      if (key === "escape" && top) {
+        this.closeFloatingEditor(top.key, cx);
+      } else if (ctrl && key === "s" && top) {
+        this.saveFloatingEditor(top.key, cx, true);
+      } else if (mod.alt && key === "z" && top) {
+        this.toggleFloatingEditorWrap(top.key, cx);
+      }
+      return;
+    }
+
     if (this.textEdit) {
       if (this.textEdit.kind === "toml") this.cancelActiveTextEdit(cx);
       else this.commitActiveTextEdit(cx);
@@ -866,19 +926,541 @@ export default class MatrixView extends View {
   }
 
   openNewKdlMaker(cx) {
-    this.inspectorOpen = true;
-    this.inspectorTab = "config";
-    this.newKdlDraft = true;
-    this.sel = { nodeIds: [], wireIds: [] };
-    this.scrollInspectorTo(0);
-    const tpl = this.graph?.starter_kdl || `node "my-node" name="my-node" family="yours" effect="pure" summary="Custom bash node" {\n  ports {\n    in "in" kind="stream"\n    out "out" kind="stream"\n  }\n  bash run="cat"\n  layout {\n    preview lines=1\n  }\n}\n`;
-    this.beginTextEdit({
-      kind: "toml",
-      nodeType: "__new__",
-      value: tpl,
-      multiLine: true,
-    }, cx);
+    this.openFloatingEditor(null, { isNew: true, tab: "bash", split: true, keepOthers: false }, cx);
+  }
+
+  // ---- Floating Resizable Draggable Workbench (`run.sh` | `node.kdl` | `? Help`) ----
+
+  hasActiveFloatingEditor() {
+    return Array.isArray(this.floatingEditors) && this.floatingEditors.length > 0;
+  }
+
+  topFloatingEditor() {
+    if (!this.hasActiveFloatingEditor()) return null;
+    return this.floatingEditors[this.floatingEditors.length - 1];
+  }
+
+  retireEditorState(st, cx = null) {
+    if (!st) return;
+    if (cx?.timer?.after) {
+      cx.timer.after(0, () => {
+        try { st.release(); } catch (_) {}
+      });
+    } else {
+      try { st.release(); } catch (_) {}
+    }
+  }
+
+  parseVarChipsFromKdl(ed) {
+    const chips = [];
+    const seen = new Set();
+    // Strip `//` line comments so commented cheatsheet examples never appear until uncommented!
+    const kdl = String(ed?.kdlText || "")
+      .split("\n")
+      .map(line => line.replace(/\/\/.*$/, ""))
+      .join("\n");
+    const re = /\b(text-input|glob-input|file-input|code-input|toggle|stepper|select)\s+"([A-Za-z_][A-Za-z0-9_]*)"([^\n]*)/g;
+    let m;
+    while ((m = re.exec(kdl)) !== null) {
+      const widget = m[1];
+      const field = m[2];
+      const rest = m[3] || "";
+      if (seen.has(field)) continue;
+      seen.add(field);
+      const isFlagToggle = widget === "toggle" && /\bflag\s*=/.test(rest);
+      chips.push({ name: field, isFlagToggle, widget });
+    }
+    if (chips.length === 0 && ed?.nodeId != null) {
+      const node = (this.graph?.nodes || []).find(n => n.id === ed.nodeId);
+      for (const c of (node?.controls || [])) {
+        if (!c?.field || seen.has(c.field)) continue;
+        seen.add(c.field);
+        chips.push({ name: c.field, isFlagToggle: c.widget === "switch", widget: c.widget });
+      }
+    }
+    return chips;
+  }
+
+  rebuildFloatingEditorState(ed, which, cx = null) {
+    const makeOne = (kind, val) => {
+      try {
+        const st = EditorState.new({
+          language: kind === "bash" ? "bash" : "toml",
+          value: String(val ?? ""),
+          line_numbers: true,
+          folding: false,
+          soft_wrap: Boolean(ed.wrap),
+          syntax: {
+            keyword: CYAN,
+            string: GREEN,
+            comment: DIM,
+            function: AMBER,
+            type: VIOLET,
+            number: ORANGE,
+            constant: SKY,
+            variable: AMBER,
+          },
+        });
+        st.on("change", (_e, c) => {
+          if (!this.alive || ed.closed) return;
+          let next = "";
+          try { next = st.value(); } catch (_) { return; }
+          if (kind === "bash") ed.bashText = next;
+          else ed.kdlText = next;
+          ed.dirty = true;
+          this.notifyOverlayOnly(c);
+          // Live debounced feedback (~360ms):
+          //   - `node.kdl`: always live-morphs card UI (keeps previous valid UI on syntax error!)
+          //   - `run.sh`: ONLY auto-previews for `pure` / `reads` nodes (NEVER auto-runs `changes`!)
+          const safeAutoBash = ed.effect === "pure" || ed.effect === "reads";
+          if (!ed.isNew && (kind === "kdl" || safeAutoBash)) {
+            const seq = (ed.debSeq || 0) + 1;
+            ed.debSeq = seq;
+            c.spawn(async c2 => {
+              await c2.sleep(360);
+              if (!this.alive || ed.closed || ed.debSeq !== seq) return;
+              await this.saveFloatingEditorAwait(ed.key, c2, false);
+            });
+          }
+        });
+        return st;
+      } catch (_) {
+        return null;
+      }
+    };
+    if (which === "bash" || which === "both") {
+      const old = ed.bashState;
+      ed.bashState = makeOne("bash", ed.bashText);
+      if (old) this.retireEditorState(old, cx);
+    }
+    if (which === "kdl" || which === "both") {
+      const old = ed.kdlState;
+      ed.kdlState = makeOne("kdl", ed.kdlText);
+      if (old) this.retireEditorState(old, cx);
+    }
+  }
+
+  openFloatingEditor(node, opts = {}, cx) {
+    const isNew = Boolean(opts.isNew || !node);
+    const key = isNew ? "__new__" : `node:${node.id}`;
+    const existing = this.floatingEditors.find(e => e.key === key);
+    if (existing) {
+      if (opts.tab) existing.tab = opts.tab;
+      if (typeof opts.split === "boolean") existing.split = opts.split;
+      if (opts.error) existing.error = opts.error;
+      this.bringFloatingEditorToFront(key, cx);
+      try {
+        if (existing.tab === "kdl" && !existing.split) existing.kdlState?.focus?.();
+        else if (existing.tab === "bash" || existing.split) existing.bashState?.focus?.();
+      } catch (_) {}
+      this.notifyAll(cx);
+      return;
+    }
+
+    if (!opts.keepOthers) {
+      this.closeAllFloatingEditors(cx, true);
+    } else if (this.floatingEditors.length >= 3) {
+      const oldest = this.floatingEditors[0];
+      if (oldest) this.closeFloatingEditor(oldest.key, cx, true);
+    }
+
+    if (this.textEdit) this.cancelActiveTextEdit(cx, true);
+    this.quickAdd = null;
+
+    const cw = Math.max(420, this.canvasSize.w || 960);
+    const ch = Math.max(280, this.canvasSize.h || 520);
+    const wantSplit = Boolean(opts.split);
+    const baseW = wantSplit ? Math.max(700, this.lastEditorSize?.w || 560) : (this.lastEditorSize?.w || 560);
+    const baseH = this.lastEditorSize?.h || 410;
+    const w = clamp(Math.round(baseW), 340, Math.max(360, Math.floor(cw * 0.86)));
+    const h = clamp(Math.round(baseH), 220, Math.max(240, Math.floor(ch * 0.86)));
+
+    let x = Math.round((cw - w) / 2);
+    let y = Math.round((ch - h) / 2);
+    if (!isNew && node) {
+      const r = nodeScreenRect(node, this.camera);
+      x = clamp(Math.round(r.x), 12, Math.max(12, cw - w - 12));
+      y = clamp(Math.round(r.y), 12, Math.max(12, ch - h - 12));
+    }
+
+    const tab = opts.tab || "bash";
+    const ed = {
+      key,
+      isNew,
+      nodeId: isNew ? null : node.id,
+      nodeType: isNew ? "my-node" : node.node_type,
+      name: isNew ? "New Node" : (node.name || node.node_type),
+      family: isNew ? "yours" : (node.family || "yours"),
+      effect: isNew ? "pure" : (node.effect || "pure"),
+      isFactoryOverride: isNew ? false : Boolean(node.is_factory_override),
+      hasFactoryDefault: isNew ? false : Boolean(node.has_factory_default),
+      tab,
+      split: wantSplit && tab !== "help",
+      wrap: false,
+      x,
+      y,
+      w,
+      h,
+      bashText: isNew
+        ? (this.graph?.starter_run_sh || "#!/usr/bin/env bash\nset -euo pipefail\ncat\n")
+        : (node.run_sh || "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"),
+      kdlText: isNew
+        ? (this.graph?.starter_kdl || "")
+        : (node.kdl_source || node.toml_source || ""),
+      readmeText: isNew
+        ? (this.graph?.starter_readme_md || "# New Custom Node\n")
+        : (node.readme_md || ""),
+      bashState: null,
+      kdlState: null,
+      dirty: isNew,
+      saving: false,
+      error: opts.error || null,
+      debSeq: 0,
+      bundleDir: isNew ? null : (node.bundle_dir || null),
+      bundlePaths: null,
+      diskMtime: "",
+      helpScroll: 0,
+      lastCornerClickAt: 0,
+      closed: false,
+    };
+
+    this.rebuildFloatingEditorState(ed, "both", cx);
+    this.floatingEditors.push(ed);
+    try {
+      if (ed.tab === "kdl" && !ed.split) ed.kdlState?.focus?.();
+      else if (ed.tab === "bash" || ed.split) ed.bashState?.focus?.();
+    } catch (_) {}
     this.notifyAll(cx);
+  }
+
+  bringFloatingEditorToFront(key, cx) {
+    const idx = this.floatingEditors.findIndex(e => e.key === key);
+    if (idx < 0 || idx === this.floatingEditors.length - 1) return;
+    const [ed] = this.floatingEditors.splice(idx, 1);
+    this.floatingEditors.push(ed);
+    this.notifyOverlayOnly(cx);
+  }
+
+  closeFloatingEditor(key, cx, quiet = false) {
+    const idx = this.floatingEditors.findIndex(e => e.key === key);
+    if (idx < 0) return;
+    const [ed] = this.floatingEditors.splice(idx, 1);
+    ed.closed = true;
+    this.retireEditorState(ed.bashState, cx);
+    this.retireEditorState(ed.kdlState, cx);
+    ed.bashState = null;
+    ed.kdlState = null;
+    if (!quiet) {
+      if (this.floatingEditors.length === 0) this.focusSelf(cx);
+      this.notifyAll(cx);
+    }
+  }
+
+  closeAllFloatingEditors(cx = null, quiet = false) {
+    if (!Array.isArray(this.floatingEditors) || this.floatingEditors.length === 0) return;
+    const list = this.floatingEditors.splice(0, this.floatingEditors.length);
+    for (const ed of list) {
+      ed.closed = true;
+      this.retireEditorState(ed.bashState, cx);
+      this.retireEditorState(ed.kdlState, cx);
+      ed.bashState = null;
+      ed.kdlState = null;
+    }
+    if (!quiet && cx) {
+      this.focusSelf(cx);
+      this.notifyAll(cx);
+    }
+  }
+
+  setFloatingEditorTab(key, tab, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    ed.tab = tab;
+    if (tab === "help") ed.split = false;
+    this.bringFloatingEditorToFront(key, cx);
+    try {
+      if (tab === "bash") ed.bashState?.focus?.();
+      else if (tab === "kdl") ed.kdlState?.focus?.();
+    } catch (_) {}
+    this.notifyOverlayOnly(cx);
+    cx.notify();
+  }
+
+  toggleFloatingEditorSplit(key, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    ed.split = !ed.split;
+    if (ed.split) {
+      if (ed.tab === "help") ed.tab = "bash";
+      const cw = Math.max(420, this.canvasSize.w || 960);
+      if (ed.w < 680) {
+        ed.w = Math.min(Math.max(360, Math.floor(cw * 0.84)), 760);
+        ed.x = clamp(ed.x, 12, Math.max(12, cw - ed.w - 12));
+      }
+    }
+    this.bringFloatingEditorToFront(key, cx);
+    this.notifyOverlayOnly(cx);
+  }
+
+  toggleFloatingEditorWrap(key, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
+    try { if (ed.kdlState) ed.kdlText = ed.kdlState.value(); } catch (_) {}
+    ed.wrap = !ed.wrap;
+    this.rebuildFloatingEditorState(ed, "both", cx);
+    try {
+      if (ed.tab === "kdl" && !ed.split) ed.kdlState?.focus?.();
+      else ed.bashState?.focus?.();
+    } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  insertVarIntoFloatingEditor(key, varName, isFlagToggle, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
+    const snippet = isFlagToggle ? `\${${varName}}` : `"$${varName}"`;
+    const cur = String(ed.bashText || "");
+    const endsNl = cur.endsWith("\n");
+    const base = endsNl ? cur.slice(0, -1) : cur;
+    const sep = base.length === 0 || /\s$/.test(base) ? "" : " ";
+    ed.bashText = `${base}${sep}${snippet}${endsNl ? "\n" : ""}`;
+    ed.dirty = true;
+    if (ed.tab === "help") ed.tab = "bash";
+    this.rebuildFloatingEditorState(ed, "bash", cx);
+    try { ed.bashState?.focus?.(); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  startFloatingEditorMove(key, ev, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    this.bringFloatingEditorToFront(key, cx);
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "float_ed_move",
+      key,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      origX: ed.x,
+      origY: ed.y,
+    };
+    cx.notify();
+  }
+
+  startFloatingEditorResize(key, edge, ev, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    this.bringFloatingEditorToFront(key, cx);
+    const now = Date.now();
+    if (edge === "br" && now - (ed.lastCornerClickAt || 0) < 360) {
+      ed.lastCornerClickAt = 0;
+      const cw = Math.max(420, this.canvasSize.w || 960);
+      const ch = Math.max(280, this.canvasSize.h || 520);
+      ed.w = clamp(ed.split ? 740 : 560, 340, Math.floor(cw * 0.86));
+      ed.h = clamp(410, 220, Math.floor(ch * 0.86));
+      ed.x = clamp(ed.x, 12, Math.max(12, cw - ed.w - 12));
+      ed.y = clamp(ed.y, 12, Math.max(12, ch - ed.h - 12));
+      this.lastEditorSize = { w: ed.w, h: ed.h };
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+    if (edge === "br") ed.lastCornerClickAt = now;
+    const wp = this.winPt(ev);
+    this.drag = {
+      kind: "float_ed_resize",
+      key,
+      edge,
+      startWinX: wp.x,
+      startWinY: wp.y,
+      origW: ed.w,
+      origH: ed.h,
+    };
+    cx.notify();
+  }
+
+  saveFloatingEditor(key, cx, explicit = true) {
+    cx.spawn(async c => {
+      await this.saveFloatingEditorAwait(key, c, explicit);
+    });
+  }
+
+  async saveFloatingEditorAwait(key, cx, explicit = true) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed || ed.closed || ed.saving) return;
+    try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
+    try { if (ed.kdlState) ed.kdlText = ed.kdlState.value(); } catch (_) {}
+    if (!ed.kdlText.trim() || !ed.bashText.trim()) return;
+    ed.saving = true;
+    this.notifyOverlayOnly(cx);
+    try {
+      const view = await this.dispatchCmdAwait({
+        op: "save_node_bundle",
+        node_type: ed.isNew ? "custom" : ed.nodeType,
+        kdl_source: ed.kdlText,
+        run_sh: ed.bashText,
+        readme_md: ed.isNew ? ed.readmeText : null,
+        project_only: false,
+      }, cx);
+      if (!this.alive || ed.closed) return;
+      if (view?.problems?.length) {
+        ed.error = view.problems[0].message;
+      } else {
+        ed.error = null;
+        ed.dirty = false;
+        const idMatch = ed.kdlText.match(/\bnode\s+"([a-z0-9_-]+)"/);
+        const savedId = idMatch ? idMatch[1] : ed.nodeType;
+        const palMatch = (view?.palette || [])
+          .flatMap(cat => cat.nodes || [])
+          .find(pn => pn.node_type === savedId);
+        const liveNode = ed.nodeId != null
+          ? (view?.nodes || []).find(n => n.id === ed.nodeId)
+          : null;
+        const info = liveNode || palMatch;
+        if (info) {
+          ed.nodeType = info.node_type;
+          ed.name = info.name || info.node_type;
+          ed.family = info.family || ed.family;
+          ed.effect = info.effect || ed.effect;
+          ed.isFactoryOverride = Boolean(info.is_factory_override);
+          ed.hasFactoryDefault = Boolean(info.has_factory_default);
+          if (info.readme_md) ed.readmeText = info.readme_md;
+          if (info.bundle_dir) ed.bundleDir = info.bundle_dir;
+        }
+        if (ed.isNew) {
+          ed.isNew = false;
+          this.activeCat = "yours";
+          if (explicit) this.statusMsg = { err: false, text: `Saved ${ed.name} bundle → Yours!` };
+        } else if (explicit) {
+          this.statusMsg = { err: false, text: `Saved ${ed.name} (node.kdl + run.sh + .matrix_env.sh)` };
+        }
+      }
+    } finally {
+      ed.saving = false;
+      this.notifyAll(cx);
+    }
+  }
+
+  openFloatingEditorInExternalEditor(key, cx) {
+    cx.spawn(async c => {
+      const ed = this.floatingEditors.find(e => e.key === key);
+      if (!ed || ed.closed) return;
+      if (ed.isNew || ed.dirty) {
+        await this.saveFloatingEditorAwait(key, c, false);
+        if (ed.error || ed.isNew) return;
+      }
+      const view = await this.dispatchCmdAwait({
+        op: "materialize_node_bundle",
+        node_type: ed.nodeType,
+      }, c);
+      const paths = view?.materialized_bundle;
+      if (!paths || !paths.run_sh || !paths.node_kdl) {
+        ed.error = "Failed to materialize node bundle on disk";
+        this.notifyOverlayOnly(c);
+        return;
+      }
+      ed.bundleDir = paths.dir;
+      ed.bundlePaths = paths;
+      const originTab = this.openReq?.tab || "";
+      const sq = s => `'${String(s).replace(/'/g, "'\\''")}'`;
+      // Base64URL of `{"action":"ui","reloadBundles":true}` (pure constant, zero btoa dependency)
+      const reloadPayload = "eyJhY3Rpb24iOiJ1aSIsInJlbG9hZEJ1bmRsZXMiOnRydWV9";
+      const editorCmd = `\${EDITOR:-nvim}`;
+      const returnCmd = originTab
+        ? `herdr-app do tab.select --id ${sq(originTab)} >/dev/null 2>&1 || true; `
+        : "";
+      const shLine = `cd ${sq(paths.dir)} && ${editorCmd} -O ${sq(paths.run_sh)} ${sq(paths.node_kdl)}; ${returnCmd}herdr-app do matrix.ipc:${reloadPayload} >/dev/null 2>&1 || true`;
+      try {
+        run("tab.new", {
+          name: `edit ${ed.name}`,
+          folder: paths.dir,
+          argv: ["exec", "sh", "-c", shLine],
+        });
+        this.statusMsg = { err: false, text: `Opened ${ed.name} in $EDITOR — save (:w) to hot-reload live!` };
+        this.notifyAll(c);
+        this.startBundleMtimePoll(ed, paths, c);
+      } catch (err) {
+        ed.error = `Could not launch $EDITOR: ${err?.message || err}`;
+        this.notifyOverlayOnly(c);
+      }
+    });
+  }
+
+  startBundleMtimePoll(ed, paths, cx) {
+    if (!ed || !paths || this.editorPollRunning) return;
+    this.editorPollRunning = true;
+    cx.spawn(async c => {
+      let lastStamp = "";
+      let ticks = 0;
+      try {
+        while (this.alive && !ed.closed && ticks < 240) {
+          ticks++;
+          const st = await exec("stat", ["-c", "%Y:%s", paths.run_sh, paths.node_kdl], { timeout: 1000 });
+          if (!this.alive || ed.closed) break;
+          const stamp = String(st?.stdout || "").trim();
+          if (stamp && lastStamp && stamp !== lastStamp) {
+            // Debounce Neovim atomic save (~85ms) before hot-reloading!
+            await c.sleep(85);
+            if (!this.alive || ed.closed) break;
+            await this.reloadOpenBundlesAwait(c);
+          }
+          if (stamp) lastStamp = stamp;
+          await c.sleep(500);
+        }
+      } catch (_) {
+      } finally {
+        this.editorPollRunning = false;
+      }
+    });
+  }
+
+  async reloadOpenBundlesAwait(cx) {
+    const view = await this.dispatchCmdAwait({ op: "reload_node_bundles" }, cx);
+    if (!this.alive || !view) return;
+    for (const ed of this.floatingEditors) {
+      if (ed.closed || ed.isNew) continue;
+      const liveNode = ed.nodeId != null
+        ? (view.nodes || []).find(n => n.id === ed.nodeId)
+        : null;
+      const palMatch = (view.palette || [])
+        .flatMap(cat => cat.nodes || [])
+        .find(pn => pn.node_type === ed.nodeType);
+      const info = liveNode || palMatch;
+      if (!info) continue;
+      let changed = false;
+      if (typeof info.run_sh === "string" && info.run_sh !== ed.bashText) {
+        ed.bashText = info.run_sh;
+        this.rebuildFloatingEditorState(ed, "bash", cx);
+        changed = true;
+      }
+      if (typeof info.kdl_source === "string" && info.kdl_source !== ed.kdlText) {
+        ed.kdlText = info.kdl_source;
+        this.rebuildFloatingEditorState(ed, "kdl", cx);
+        changed = true;
+      }
+      if (typeof info.readme_md === "string") ed.readmeText = info.readme_md;
+      ed.effect = info.effect || ed.effect;
+      ed.isFactoryOverride = Boolean(info.is_factory_override);
+      if (changed) {
+        ed.dirty = false;
+        ed.error = null;
+      }
+    }
+    this.notifyAll(cx);
+  }
+
+  jumpToNodeError(prob, cx) {
+    if (!prob || prob.node_id == null) return;
+    const node = (this.graph?.nodes || []).find(n => n.id === prob.node_id);
+    if (!node) return;
+    this.focusNodeById(node.id, cx);
+    const msg = String(prob.message || "");
+    const wantKdl = /kdl|layout|widget|port/i.test(msg);
+    this.openFloatingEditor(node, {
+      tab: wantKdl ? "kdl" : "bash",
+      error: msg,
+    }, cx);
   }
 
   toggleNodeBypass(nodeId, cx) {
@@ -1311,9 +1893,23 @@ export default class MatrixView extends View {
       }
     }
 
-    // Dropped onto empty canvas -> spawn a fresh `cat` (`read-file`) node pre-filled with the path!
+    // Dropped onto empty canvas:
+    //   1) If the dropped path is a Matrix node folder (`node.kdl` + `run.sh`), import & spawn it!
+    //   2) Otherwise spawn a fresh `cat` (`read-file`) node pre-filled with the path!
     const gx = target?.gx ?? 18;
     const gy = target?.gy ?? 4;
+    try {
+      const checkDir = await exec("sh", ["-c", 'test -f "$1/node.kdl" && test -f "$1/run.sh"', "--", accepted[0]], { timeout: 1000 });
+      if (checkDir?.code === 0) {
+        const impView = await this.dispatchCmdAwait({ op: "import_node_folder", folder_path: accepted[0], gx, gy }, cx);
+        if (!impView?.problems?.length) {
+          this.activeCat = "yours";
+          this.statusMsg = { err: false, text: "Imported node folder → Yours & spawned on canvas!" };
+          this.notifyAll(cx);
+          return;
+        }
+      }
+    } catch (_) {}
     const prevIds = new Set((this.graph?.nodes || []).map(n => n.id));
     const view = await this.dispatchCmdAwait({ op: "drop_node_on_canvas", node_type: "read-file", gx, gy }, cx);
     const created = (view?.nodes || []).find(n => !prevIds.has(n.id));
@@ -2220,6 +2816,39 @@ export default class MatrixView extends View {
       return;
     }
 
+    if (d.kind === "float_ed_move") {
+      const ed = this.floatingEditors.find(e => e.key === d.key);
+      if (ed) {
+        const cw = Math.max(420, this.canvasSize.w || 960);
+        const ch = Math.max(280, this.canvasSize.h || 520);
+        const effW = Math.min(ed.w, Math.max(340, cw - 16));
+        const effH = Math.min(ed.h, Math.max(220, ch - 16));
+        ed.x = clamp(Math.round(d.origX + wdx), 8, Math.max(8, cw - effW - 8));
+        ed.y = clamp(Math.round(d.origY + wdy), 8, Math.max(8, ch - effH - 8));
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+
+    if (d.kind === "float_ed_resize") {
+      const ed = this.floatingEditors.find(e => e.key === d.key);
+      if (ed) {
+        const cw = Math.max(420, this.canvasSize.w || 960);
+        const ch = Math.max(280, this.canvasSize.h || 520);
+        const maxW = Math.max(360, Math.floor(cw * 0.86));
+        const maxH = Math.max(240, Math.floor(ch * 0.86));
+        if (d.edge === "r" || d.edge === "br") {
+          ed.w = clamp(Math.round(d.origW + wdx), 340, maxW);
+        }
+        if (d.edge === "b" || d.edge === "br") {
+          ed.h = clamp(Math.round(d.origH + wdy), 220, maxH);
+        }
+        this.lastEditorSize = { w: ed.w, h: ed.h };
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+
     if (d.kind === "wire_click") {
       if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
       return;
@@ -2651,6 +3280,11 @@ export default class MatrixView extends View {
       try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
     }
 
+    if (d.kind === "float_ed_move" || d.kind === "float_ed_resize") {
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
     if (d.kind === "wire_click") {
       if (!d.moved) {
         this.pinWire(d.wireId, cx);
@@ -2941,6 +3575,18 @@ export default class MatrixView extends View {
   }
 
   beginTextEdit(spec, cx) {
+    if (this.hasActiveFloatingEditor()) {
+      const top = this.topFloatingEditor();
+      if (key === "escape" && top) {
+        this.closeFloatingEditor(top.key, cx);
+      } else if (ctrl && key === "s" && top) {
+        this.saveFloatingEditor(top.key, cx, true);
+      } else if (mod.alt && key === "z" && top) {
+        this.toggleFloatingEditorWrap(top.key, cx);
+      }
+      return;
+    }
+
     if (this.textEdit) {
       if (this.textEdit.kind === "toml") this.cancelActiveTextEdit(cx, true);
       else this.commitActiveTextEdit(cx, true);
@@ -3143,7 +3789,27 @@ export default class MatrixView extends View {
     this.tomlScrollLine = 0;
     this.dispatchCmd({ op: "reset_factory_node", node_type: nodeType }, cx, view => {
       if (!view?.problems?.length) {
-        this.statusMsg = { err: false, text: `Factory reset restored ${nodeType}.kdl` };
+        this.statusMsg = { err: false, text: `Factory reset restored ${nodeType} bundle` };
+        for (const ed of this.floatingEditors) {
+          if (ed.nodeType === nodeType) {
+            const liveNode = ed.nodeId != null
+              ? (view.nodes || []).find(n => n.id === ed.nodeId)
+              : null;
+            const palMatch = (view.palette || [])
+              .flatMap(cat => cat.nodes || [])
+              .find(pn => pn.node_type === nodeType);
+            const info = liveNode || palMatch;
+            if (info) {
+              ed.bashText = info.run_sh || ed.bashText;
+              ed.kdlText = info.kdl_source || ed.kdlText;
+              ed.readmeText = info.readme_md || ed.readmeText;
+              ed.isFactoryOverride = false;
+              ed.dirty = false;
+              ed.error = null;
+              this.rebuildFloatingEditorState(ed, "both", cx);
+            }
+          }
+        }
       }
     });
   }
@@ -3215,6 +3881,18 @@ export default class MatrixView extends View {
       return;
     }
 
+    if (this.hasActiveFloatingEditor()) {
+      const top = this.topFloatingEditor();
+      if (key === "escape" && top) {
+        this.closeFloatingEditor(top.key, cx);
+      } else if (ctrl && key === "s" && top) {
+        this.saveFloatingEditor(top.key, cx, true);
+      } else if (mod.alt && key === "z" && top) {
+        this.toggleFloatingEditorWrap(top.key, cx);
+      }
+      return;
+    }
+
     if (this.textEdit) {
       // Native GPUI Input/Editor handles all editing, selection, copy/paste, and undo natively!
       if (key === "escape") {
@@ -3241,6 +3919,20 @@ export default class MatrixView extends View {
           multiLine: false,
         }, cx);
         return;
+      }
+      if (key === "e" && this.sel.nodeIds.length === 1) {
+        const node = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
+        if (node && node.node_type !== "start" && node.node_type !== "out") {
+          this.openFloatingEditor(node, { tab: "bash" }, cx);
+          return;
+        }
+      }
+      if ((key === "f1" || ev?.key_char === "?") && this.sel.nodeIds.length === 1) {
+        const node = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
+        if (node) {
+          this.openFloatingEditor(node, { tab: "help" }, cx);
+          return;
+        }
       }
       if (key === "p") {
         this.paletteOpen = !this.paletteOpen;
@@ -3920,7 +4612,7 @@ export default class MatrixView extends View {
       .border_color(BORDER_HI)
       .rounded(2)
       .overflow_hidden()
-      .key_context(this.textEdit ? KEY_CONTEXT_EDIT : KEY_CONTEXT)
+      .key_context(this.textEdit || this.hasActiveFloatingEditor() ? KEY_CONTEXT_EDIT : KEY_CONTEXT)
       .track_focus(this.handle)
       .on_modifiers_changed((ev, cx) => this.onModifiersChanged(ev, cx))
       .on_action("matrix.escape", (_e, cx) => {
@@ -3932,6 +4624,9 @@ export default class MatrixView extends View {
           this.closeQuickAdd(cx);
         } else if (this.drag) {
           this.cancelDrag(cx);
+        } else if (this.hasActiveFloatingEditor()) {
+          const top = this.topFloatingEditor();
+          if (top) this.closeFloatingEditor(top.key, cx);
         } else if (this.textEdit) {
           this.cancelActiveTextEdit(cx);
         } else if (this.graph?.subgrid) {
@@ -3941,7 +4636,10 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.save_edit", (_e, cx) => {
-        if (this.textEdit?.kind === "toml") {
+        if (this.hasActiveFloatingEditor()) {
+          const top = this.topFloatingEditor();
+          if (top) this.saveFloatingEditor(top.key, cx, true);
+        } else if (this.textEdit?.kind === "toml") {
           this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
         } else if (this.textEdit) {
           this.commitActiveTextEdit(cx);
@@ -3956,6 +4654,9 @@ export default class MatrixView extends View {
           const items = this.getQuickAddItems();
           const pick = items[clamp(this.quickAdd.selectedIdx || 0, 0, Math.max(0, items.length - 1))];
           if (pick) this.commitQuickAdd(pick, cx);
+        } else if (this.hasActiveFloatingEditor()) {
+          const top = this.topFloatingEditor();
+          if (top) this.saveFloatingEditor(top.key, cx, true);
         } else if (this.textEdit) {
           if (this.textEdit.kind === "toml") {
             this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
@@ -3967,18 +4668,18 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.run_here", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd) {
+        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd) {
           this.runInMatrix(cx);
         }
       })
       .on_action("matrix.undo", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
+        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_undo) this.dispatchCmd({ op: "undo" }, cx);
       })
       .on_action("matrix.redo", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
+        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd && this.graph?.can_redo) this.dispatchCmd({ op: "redo" }, cx);
       })
       .on_action("matrix.backspace", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.textEdit) return;
+        if (this.deleteModal || this.closeModal || this.textEdit || this.hasActiveFloatingEditor()) return;
         if (this.quickAdd) {
           this.onKeyDown({ key: "backspace", modifiers: {} }, cx);
         } else {
@@ -3986,16 +4687,16 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.delete", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit) return;
+        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit || this.hasActiveFloatingEditor()) return;
         this.deleteSelection(cx);
       })
       .on_action("matrix.duplicate", (_e, cx) => {
-        if (!this.textEdit && !this.deleteModal && !this.closeModal && !this.quickAdd) {
+        if (!this.textEdit && !this.hasActiveFloatingEditor() && !this.deleteModal && !this.closeModal && !this.quickAdd) {
           this.duplicateSelection(cx);
         }
       })
       .on_action("matrix.select_all", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit) return;
+        if (this.deleteModal || this.closeModal || this.quickAdd || this.textEdit || this.hasActiveFloatingEditor()) return;
         if (this.graph) {
           this.sel = {
             nodeIds: (this.graph.nodes || []).map(n => n.id),
@@ -4006,7 +4707,7 @@ export default class MatrixView extends View {
         }
       })
       .on_action("matrix.toggle_palette", (_e, cx) => {
-        if (this.deleteModal || this.closeModal || this.textEdit) return;
+        if (this.deleteModal || this.closeModal || this.textEdit || this.hasActiveFloatingEditor()) return;
         this.paletteOpen = !this.paletteOpen;
         this.notifyAll(cx);
       })

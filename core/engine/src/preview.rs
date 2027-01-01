@@ -1801,8 +1801,14 @@ pub fn evaluate_live_preview(
                     .unwrap_or(false);
             let allow_read_root = in_wire.is_none()
                 && effect == NodeEffect::Reads
-                && matches!(n.node_type.as_str(), "read-file" | "find-files");
-            let can_run = effect == NodeEffect::Pure || pure_override || allow_read_root || is_pure_cmd_node;
+                && (matches!(n.node_type.as_str(), "read-file" | "find-files")
+                    || reg.get(&n.node_type).map(|r| r.is_user).unwrap_or(false));
+            let allow_read_filter = in_wire.is_some() && effect == NodeEffect::Reads;
+            let can_run = effect == NodeEffect::Pure
+                || pure_override
+                || allow_read_root
+                || allow_read_filter
+                || is_pure_cmd_node;
 
             let in_lines = count_lines(&in_bytes);
             if !can_run {

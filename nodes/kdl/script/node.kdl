@@ -8,8 +8,6 @@ node "script" name="script" family="shell" effect="unknown" summary="Raw bash bl
     out "status" kind="status" help="exit status of last command"
   }
 
-  bash run="{code}"
-
   layout badge="{script_badge}" {
     row {
       code-input "code" label="Bash" language="bash" lines=2 default="" placeholder="raw bash…" flex=1 help="raw bash text (never auto-runs unless marked pure)"

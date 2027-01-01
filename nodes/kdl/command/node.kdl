@@ -8,8 +8,6 @@ node "command" name="cmd" family="shell" effect="unknown" summary="CLI command" 
     out "status" kind="status" help="exit status"
   }
 
-  bash run="{raw}"
-
   layout badge="cli cmd" {
     row {
       text-input "raw" label="Command" default="" placeholder="any CLI command…" flex=1 help="raw CLI command preserved losslessly"

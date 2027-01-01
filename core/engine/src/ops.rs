@@ -4,8 +4,15 @@
 //! wire-only vs marquee deletion, middle-node auto-bridge, progressive Script
 //! split/collapse, Save-as-node, Undo/Redo) executes deterministically here in Rust.
 use crate::graph::{GraphNode, GraphState, GraphWire};
-use crate::kdl_nodes::{render_saved_kdl, synthesize_default_layout, STARTER_KDL_TEMPLATE};
-use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, toml_to_json_pub, write_user_node_config, NodeRegistry};
+use crate::kdl_nodes::{
+    render_saved_bundle, synthesize_default_layout, STARTER_KDL_TEMPLATE, STARTER_README_MD,
+    STARTER_RUN_SH,
+};
+use crate::nodes::{
+    delete_user_node, import_node_folder, materialize_node_bundle, port_display_label,
+    reset_factory_node, toml_to_json_pub, write_user_node_bundle, write_user_node_config,
+    NodeRegistry,
+};
 use crate::preview::{compute_for_each_items, evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, sanitize_slug, split_extra_flags};
@@ -257,6 +264,14 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             } else {
                 Err(format!("session '{session_id}' not found"))
             }
+        }
+        MatrixCommand::MaterializeNodeBundle { node_type } => {
+            let sess = load_session(session_id)?;
+            let paths = materialize_node_bundle(&node_type, Some(&sess.cwd))?;
+            let reg = NodeRegistry::load(Some(&sess.cwd));
+            let mut view = build_view(&sess, &reg, Vec::new());
+            view.materialized_bundle = Some(paths);
+            Ok(view)
         }
         other => {
             let mut sess = load_session(session_id)?;
@@ -1444,17 +1459,27 @@ pub fn apply_in_memory(
             if bash_body.trim().is_empty() {
                 return Err("cannot save empty bash as a node".into());
             }
-            let raw_kdl = render_saved_kdl(&slug, &name, &fam, effect_str, &bash_body);
-            write_user_node_config(&raw_kdl, Some(&sess.cwd), project_only)?;
+            let (raw_kdl, raw_sh, raw_md) = render_saved_bundle(&slug, &name, &fam, effect_str, &bash_body);
+            write_user_node_bundle(&raw_kdl, &raw_sh, Some(&raw_md), Some(&sess.cwd), project_only)?;
             *reg = NodeRegistry::load(Some(&sess.cwd));
         }
 
         MatrixCommand::SaveNodeConfig {
-            node_type: _,
+            node_type,
             source: raw_cfg,
             project_only,
         } => {
-            match write_user_node_config(&raw_cfg, Some(&sess.cwd), project_only) {
+            let existing_sh = reg.get(&node_type).map(|r| r.run_sh.clone());
+            let save_res = if !crate::nodes::looks_like_toml(&raw_cfg)
+                && !raw_cfg.contains("bash ")
+                && !raw_cfg.contains("bash{")
+            {
+                let sh = existing_sh.unwrap_or_else(|| STARTER_RUN_SH.to_string());
+                write_user_node_bundle(&raw_cfg, &sh, None, Some(&sess.cwd), project_only)
+            } else {
+                write_user_node_config(&raw_cfg, Some(&sess.cwd), project_only)
+            };
+            match save_res {
                 Ok((_spec, _path)) => {
                     *reg = NodeRegistry::load(Some(&sess.cwd));
                 }
@@ -1469,29 +1494,106 @@ pub fn apply_in_memory(
             }
         }
 
+        MatrixCommand::SaveNodeBundle {
+            node_type,
+            kdl_source,
+            run_sh,
+            readme_md,
+            project_only,
+        } => {
+            let err_node_id = sess
+                .graph
+                .nodes
+                .iter()
+                .find(|n| n.node_type == node_type)
+                .map(|n| n.id);
+            match write_user_node_bundle(
+                &kdl_source,
+                &run_sh,
+                readme_md.as_deref(),
+                Some(&sess.cwd),
+                project_only,
+            ) {
+                Ok((spec, _dir)) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                    // Backfill any newly added control defaults on live canvas instances while
+                    // preserving every existing field value and every wired edge (matched by port id!).
+                    let defs = reg.default_fields(&spec.id);
+                    for n in &mut sess.graph.nodes {
+                        if n.node_type == spec.id {
+                            for (k, v) in &defs {
+                                n.fields.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                    sess.graph.dirty_topology = true;
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: err_node_id,
+                        help: Some("Fix the node.kdl or run.sh syntax and save again — previous valid card kept intact".into()),
+                    });
+                }
+            }
+        }
+
+        MatrixCommand::ReloadNodeBundles => {
+            *reg = NodeRegistry::load(Some(&sess.cwd));
+            for n in &mut sess.graph.nodes {
+                let defs = reg.default_fields(&n.node_type);
+                for (k, v) in defs {
+                    n.fields.entry(k).or_insert(v);
+                }
+            }
+        }
+
+        MatrixCommand::ImportNodeFolder { folder_path, gx, gy } => {
+            match import_node_folder(&folder_path, Some(&sess.cwd)) {
+                Ok((spec, _dir)) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                    sess.push_undo();
+                    let nid = sess.graph.alloc_node_id();
+                    sess.graph.nodes.push(GraphNode {
+                        id: nid,
+                        node_type: spec.id.clone(),
+                        gx,
+                        gy,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields(&spec.id),
+                        span: None,
+                        bypassed: false,
+                    });
+                    resolve_collisions(&mut sess.graph, &[nid], reg);
+                    sess.graph.dirty_topology = true;
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some("Drop a folder containing both node.kdl and run.sh".into()),
+                    });
+                }
+            }
+        }
+
         MatrixCommand::DuplicateFactoryNode { node_type } => {
             let item = reg
                 .get(&node_type)
                 .ok_or_else(|| format!("node '{node_type}' not found"))?;
             let new_id = format!("{}-custom", sanitize_slug(&item.spec.id, "node"));
             let new_name = format!("{} (custom)", item.spec.name);
-            let dup_src = if item.is_kdl {
-                item.source
-                    .replace(&format!("node \"{}\"", item.spec.id), &format!("node \"{new_id}\""))
-                    .replace(&format!("name=\"{}\"", item.spec.name), &format!("name=\"{new_name}\""))
-                    .replace(&format!("family=\"{}\"", item.spec.family), "family=\"yours\"")
-            } else {
-                let mut s = item
-                    .source
-                    .replace(&format!("id = \"{}\"", item.spec.id), &format!("id = \"{new_id}\""))
-                    .replace(&format!("name = \"{}\"", item.spec.name), &format!("name = \"{new_name}\""))
-                    .replace(&format!("family = \"{}\"", item.spec.family), "family = \"yours\"");
-                if !s.contains("family = \"yours\"") {
-                    s.push_str("\nfamily = \"yours\"\n");
-                }
-                s
-            };
-            write_user_node_config(&dup_src, Some(&sess.cwd), false)?;
+            let dup_kdl = item
+                .source
+                .replace(&format!("node \"{}\"", item.spec.id), &format!("node \"{new_id}\""))
+                .replace(&format!("name=\"{}\"", item.spec.name), &format!("name=\"{new_name}\""))
+                .replace(&format!("family=\"{}\"", item.spec.family), "family=\"yours\"");
+            let dup_sh = item.run_sh.clone();
+            let dup_md = item.readme_md.clone();
+            write_user_node_bundle(&dup_kdl, &dup_sh, Some(&dup_md), Some(&sess.cwd), false)?;
             *reg = NodeRegistry::load(Some(&sess.cwd));
         }
 
@@ -1797,7 +1899,9 @@ pub fn apply_in_memory(
             sess.scratch = Some(write_scratch_script(hint, &bash)?);
         }
 
-        MatrixCommand::OpenSession { .. } | MatrixCommand::CloseSession => {}
+        MatrixCommand::OpenSession { .. }
+        | MatrixCommand::CloseSession
+        | MatrixCommand::MaterializeNodeBundle { .. } => {}
     }
     Ok(())
 }
@@ -2819,6 +2923,11 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
                 is_factory_override: item.map(|r| r.is_factory_override).unwrap_or(false),
                 kdl_source: src_text.clone(),
+                run_sh: item.map(|r| r.run_sh.clone()).unwrap_or_default(),
+                readme_md: item.map(|r| r.readme_md.clone()).unwrap_or_default(),
+                bundle_dir: item
+                    .and_then(|r| r.bundle_dir.as_ref())
+                    .map(|p| p.to_string_lossy().to_string()),
                 toml_source: src_text,
             }
         })
@@ -2974,6 +3083,9 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
         solo_node_id: sess.graph.solo_node_id,
         subgrid,
         starter_kdl: STARTER_KDL_TEMPLATE.to_string(),
+        starter_run_sh: STARTER_RUN_SH.to_string(),
+        starter_readme_md: STARTER_README_MD.to_string(),
+        materialized_bundle: None,
         can_undo: !sess.undo.is_empty(),
         can_redo: !sess.redo.is_empty(),
     }

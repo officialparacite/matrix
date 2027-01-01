@@ -8,8 +8,6 @@ node "keep-lines" name="grep" family="text" effect="pure" summary="Filter matchi
     out "status" kind="status" help="0 found, 1 none, 2 error"
   }
 
-  bash run="grep {ignore_case} {invert} {text}" end_of_options="--"
-
   read command="grep" end_of_options="--" {
     flag "-i" field="ignore_case"
     flag "--ignore-case" field="ignore_case"

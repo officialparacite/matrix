@@ -791,6 +791,50 @@ export class CanvasView extends View {
                 .child(isTapNode ? (isNodeHovered ? "dbl-click size" : "tap") : eff.label)
             )
           )
+          .when(!isStartNode && !isOutNode && z >= 0.42, e2 => {
+            const edOpen = Boolean(h.floatingEditors?.some(fe => fe.nodeId === node.id));
+            return e2.child(
+              div()
+                .id(`mx-card-edit-${node.id}`)
+                .px(Math.max(2, 5.5 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(edOpen ? alpha(CYAN, 0.28) : alpha(INPUT_BG, 0.9))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(edOpen ? CYAN : BORDER_SUBTLE)
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(edOpen ? WHITE : MUTED)
+                .cursor_pointer()
+                .on_mouse_down("left", (ev, cx) => {
+                  cx.stop_propagation();
+                  h.openFloatingEditor(node, { tab: "bash", keepOthers: Boolean(ev?.modifiers?.shift) }, cx);
+                })
+                .child("✎")
+            );
+          })
+          .when(z >= 0.42, e2 => {
+            const helpOpen = Boolean(h.floatingEditors?.some(fe => fe.nodeId === node.id && fe.tab === "help"));
+            return e2.child(
+              div()
+                .id(`mx-card-help-${node.id}`)
+                .px(Math.max(2, 5 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(helpOpen ? alpha(AMBER, 0.24) : alpha(INPUT_BG, 0.9))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(helpOpen ? AMBER : BORDER_SUBTLE)
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(helpOpen ? AMBER : MUTED)
+                .cursor_pointer()
+                .on_mouse_down("left", (ev, cx) => {
+                  cx.stop_propagation();
+                  h.openFloatingEditor(node, { tab: "help", keepOthers: Boolean(ev?.modifiers?.shift) }, cx);
+                })
+                .child("?")
+            );
+          })
       );
 
     // Left / Right port columns (exact `padOuter` matching `portScreenPos`!)

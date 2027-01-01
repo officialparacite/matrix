@@ -971,4 +971,213 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn directory_node_bundle_env_stub_multiline_hoist_and_hot_reload() {
+        let tmp = format!("/tmp/matrix-bundle-test-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data_file = format!("{tmp}/sample.txt");
+        std::fs::write(&data_file, "alpha\nbeta\ngamma\n").unwrap();
+
+        let sid = format!("test-bundle-{}", std::process::id());
+        let v0 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::OpenSession {
+                session_id: sid.clone(),
+                mode: SessionMode::Scratch,
+                cwd: tmp.clone(),
+                cmd: None,
+                file: None,
+                spool_path: None,
+                edited_stage: false,
+                start_collapsed: false,
+                resume: false,
+            },
+        )
+        .unwrap();
+        let pal_grep = v0
+            .palette
+            .iter()
+            .flat_map(|c| c.nodes.iter())
+            .find(|n| n.node_type == "keep-lines")
+            .unwrap();
+        assert!(!pal_grep.kdl_source.contains("bash run="), "factory node.kdl must have zero inline bash");
+        assert!(pal_grep.run_sh.contains("grep "), "factory run.sh must contain grep");
+        assert!(pal_grep.readme_md.contains("# grep"), "factory README.md must be populated");
+
+        let custom_kdl = r#"
+node "prefix-upper" name="UpperPrefix" family="yours" effect="pure" summary="Uppercase with prefix" {
+  ports {
+    in "in" kind="stream" help="stdin"
+    out "out" kind="stream" help="stdout"
+    out "status" kind="status" help="exit"
+  }
+  layout {
+    row {
+      text-input "tag" label="Tag" default="OK" port=#true flex=1
+    }
+    preview lines=2
+  }
+}
+"#;
+        let custom_sh = r#"#!/usr/bin/env bash
+# shellcheck source=.matrix_env.sh
+set -euo pipefail
+
+while IFS= read -r line; do
+  printf '%s:%s\n' "$tag" "${line^^}"
+done
+"#;
+        let custom_md = "# UpperPrefix\n\nAdds a tag and uppercases every incoming line.\n";
+        let v_saved = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "prefix-upper".into(),
+                kdl_source: custom_kdl.into(),
+                run_sh: custom_sh.into(),
+                readme_md: Some(custom_md.into()),
+                project_only: true,
+            },
+        )
+        .unwrap();
+        assert!(v_saved.problems.is_empty(), "unexpected problems: {:?}", v_saved.problems);
+
+        let bdir = std::path::PathBuf::from(&tmp).join(".matrix/nodes/prefix-upper");
+        assert!(bdir.join("node.kdl").is_file());
+        assert!(bdir.join("run.sh").is_file());
+        assert!(bdir.join("README.md").is_file());
+        let env_stub = std::fs::read_to_string(bdir.join(".matrix_env.sh")).unwrap();
+        assert!(env_stub.contains("tag=\"OK\""), "missing tag in .matrix_env.sh: {env_stub}");
+
+        let out_id = v_saved.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
+        let v1 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas { node_type: "read-file".into(), gx: 12, gy: 4 },
+        )
+        .unwrap();
+        let cat_id = v1.nodes.iter().find(|n| n.node_type == "read-file").unwrap().id;
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetField { node_id: cat_id, field: "paths".into(), value: serde_json::Value::String(data_file.clone()) },
+        )
+        .unwrap();
+        let v2 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas { node_type: "prefix-upper".into(), gx: 28, gy: 4 },
+        )
+        .unwrap();
+        let up_id = v2.nodes.iter().find(|n| n.node_type == "prefix-upper").unwrap().id;
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect { from_node: cat_id, from_port: "out".into(), to_node: up_id, to_port: "in".into() },
+        )
+        .unwrap();
+        let v3 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect { from_node: up_id, from_port: "out".into(), to_node: out_id, to_port: "stdout".into() },
+        )
+        .unwrap();
+        assert!(v3.bash.contains("_mx_prefix_upper() ("), "must hoist subshell function: {}", v3.bash);
+        assert!(v3.bash.contains("tag=OK _mx_prefix_upper"), "must bind $tag env var: {}", v3.bash);
+        let out_sc = v3.scopes.get(&out_id).expect("OUT live scope");
+        assert_eq!(out_sc.out_head, vec!["OK:ALPHA", "OK:BETA", "OK:GAMMA"]);
+
+        let wires_before = v3.wires.len();
+        let custom_kdl_v2 = r#"
+node "prefix-upper" name="UpperPrefix" family="yours" effect="pure" summary="Uppercase with prefix" {
+  ports {
+    in "in" kind="stream" help="stdin"
+    out "out" kind="stream" help="stdout"
+    out "status" kind="status" help="exit"
+  }
+  layout {
+    row {
+      text-input "tag" label="Tag" default="OK" port=#true flex=1
+      toggle "exclaim" label="!" flag="!" default=#true
+    }
+    preview lines=2
+  }
+}
+"#;
+        let v4 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "prefix-upper".into(),
+                kdl_source: custom_kdl_v2.into(),
+                run_sh: custom_sh.into(),
+                readme_md: None,
+                project_only: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(v4.wires.len(), wires_before, "hot-reload must preserve all wired edges!");
+        let up_node = v4.nodes.iter().find(|n| n.id == up_id).unwrap();
+        assert!(up_node.controls.iter().any(|c| c.field == "exclaim"), "new control must appear live");
+
+        let v_bad = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "prefix-upper".into(),
+                kdl_source: "node \"prefix-upper\" {\n  layout {\n    bad-widget\n  }\n}\n".into(),
+                run_sh: custom_sh.into(),
+                readme_md: None,
+                project_only: true,
+            },
+        )
+        .unwrap();
+        assert!(!v_bad.problems.is_empty(), "invalid KDL must report problem");
+        assert!(v_bad.nodes.iter().any(|n| n.id == up_id && n.controls.len() == 2), "previous valid UI must stay intact");
+
+        let mut_kdl = r#"
+node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="Mutating custom node" {
+  ports {
+    out "out" kind="stream"
+  }
+  layout {
+    preview lines=1
+  }
+}
+"#;
+        let marker = format!("{tmp}/should_never_exist");
+        let mut_sh = format!("#!/usr/bin/env bash\ntouch '{marker}'\necho done\n");
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "danger-touch".into(),
+                kdl_source: mut_kdl.into(),
+                run_sh: mut_sh,
+                readme_md: None,
+                project_only: true,
+            },
+        )
+        .unwrap();
+        let v_mut = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas { node_type: "danger-touch".into(), gx: 12, gy: 18 },
+        )
+        .unwrap();
+        assert!(!std::path::Path::new(&marker).exists(), "effect=changes custom run.sh must NEVER run during preview!");
+        let dn = v_mut.nodes.iter().find(|n| n.node_type == "danger-touch").unwrap();
+        assert!(dn.needs_trigger, "effect=changes node must require explicit Run");
+
+        let ext_dir = format!("{tmp}/ext-imported-node");
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        std::fs::write(
+            format!("{ext_dir}/node.kdl"),
+            "node \"ext-hello\" name=\"ExtHello\" family=\"yours\" effect=\"pure\" summary=\"Imported\" {\n  ports { out \"out\" kind=\"stream\" }\n  layout { preview lines=1 }\n}\n",
+        ).unwrap();
+        std::fs::write(format!("{ext_dir}/run.sh"), "#!/usr/bin/env bash\necho imported_ok\n").unwrap();
+        let v_imp = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::ImportNodeFolder { folder_path: ext_dir.clone(), gx: 40, gy: 18 },
+        )
+        .unwrap();
+        assert!(v_imp.problems.is_empty(), "import problems: {:?}", v_imp.problems);
+        assert!(v_imp.nodes.iter().any(|n| n.node_type == "ext-hello"), "imported node must spawn on canvas");
+        let _ = crate::nodes::delete_user_node("ext-hello", Some(&tmp));
+
+        crate::session::delete_session(&sid);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

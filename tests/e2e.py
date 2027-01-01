@@ -318,6 +318,66 @@ def test_start_out_routing_ansi_and_paths(tmp):
     print("[PASS] Start/Out Audio-Out routing, ANSI stripping, data_rev move guard & `matrix-core paths`")
 
 
+def test_directory_node_bundles_env_stub_and_hot_reload(tmp):
+    sid = f"e2e-bundle-{os.getpid()}"
+    v = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
+    assert "starter_run_sh" in v and "shellcheck source=.matrix_env.sh" in v["starter_run_sh"]
+    assert "bash run=" not in v["starter_kdl"], "starter node.kdl must have zero inline bash"
+
+    # Save a multi-line custom bundle in project `.matrix/nodes/e2e-upper/`
+    kdl = (
+        'node "e2e-upper" name="Upper" family="yours" effect="pure" summary="Uppercase lines" {\n'
+        '  ports { in "in" kind="stream"; out "out" kind="stream"; out "status" kind="status" }\n'
+        '  layout { row { text-input "prefix" label="Prefix" default="UP" port=#true flex=1 }; preview lines=2 }\n'
+        '}\n'
+    )
+    sh = (
+        "#!/usr/bin/env bash\n"
+        "# shellcheck source=.matrix_env.sh\n"
+        "set -euo pipefail\n"
+        'while IFS= read -r ln; do printf \'%s:%s\\n\' "$prefix" "${ln^^}"; done\n'
+    )
+    v = run_cmd(sid, {
+        "op": "save_node_bundle",
+        "node_type": "e2e-upper",
+        "kdl_source": kdl,
+        "run_sh": sh,
+        "readme_md": "# Upper\n\nUppercases incoming lines with a prefix.\n",
+        "project_only": True,
+    })
+    assert not v["problems"], v["problems"]
+    bdir = os.path.join(tmp, ".matrix", "nodes", "e2e-upper")
+    assert os.path.isfile(os.path.join(bdir, "node.kdl"))
+    assert os.path.isfile(os.path.join(bdir, "run.sh"))
+    assert os.path.isfile(os.path.join(bdir, "README.md"))
+    with open(os.path.join(bdir, ".matrix_env.sh")) as ef:
+        env_txt = ef.read()
+    assert 'prefix="UP"' in env_txt, env_txt
+
+    # Wire cat -> Upper -> OUT and verify real bash execution of hoisted `_mx_e2e_upper()`!
+    sample = os.path.join(tmp, "bundle_in.txt")
+    with open(sample, "w") as sf:
+        sf.write("hello\nworld\n")
+    out1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 12, "gy": 4})
+    c1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "read-file")
+    run_cmd(sid, {"op": "set_field", "node_id": c1, "field": "paths", "value": sample})
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "e2e-upper", "gx": 28, "gy": 4})
+    u1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "e2e-upper")
+    run_cmd(sid, {"op": "connect", "from_node": c1, "from_port": "out", "to_node": u1, "to_port": "in"})
+    v = run_cmd(sid, {"op": "connect", "from_node": u1, "from_port": "out", "to_node": out1, "to_port": "stdout"})
+    assert "_mx_e2e_upper() (" in v["bash"], v["bash"]
+    assert v["scopes"][str(out1)]["out_head"] == ["UP:HELLO", "UP:WORLD"], v["scopes"][str(out1)]
+    real_out = subprocess.check_output(["bash", "-c", v["bash"]], cwd=tmp, text=True)
+    assert real_out == "UP:HELLO\nUP:WORLD\n", real_out
+
+    # Materialize + reload works cleanly
+    vm = run_cmd(sid, {"op": "materialize_node_bundle", "node_type": "e2e-upper"})
+    assert vm.get("materialized_bundle", {}).get("dir") == bdir, vm.get("materialized_bundle")
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Directory-per-node bundles (node.kdl + run.sh + .matrix_env.sh + README.md) & hoisted execution")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -326,6 +386,7 @@ def main():
         test_tap_resize_wire_telemetry_and_shape_sniffing(tmp)
         test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp)
         test_start_out_routing_ansi_and_paths(tmp)
+        test_directory_node_bundles_env_stub_and_hot_reload(tmp)
         print("\nALL MATRIX E2E CHECKS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

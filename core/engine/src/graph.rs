@@ -265,6 +265,8 @@ impl GraphState {
             consumed: HashSet::new(),
             var_names: HashMap::new(),
             prefix_stmts: Vec::new(),
+            func_defs: Vec::new(),
+            emitted_funcs: HashSet::new(),
         };
         emitter.emit_all()
     }
@@ -307,6 +309,8 @@ struct BashEmitter<'a> {
     consumed: HashSet<u32>,
     var_names: HashMap<u32, String>,
     prefix_stmts: Vec<String>,
+    func_defs: Vec<String>,
+    emitted_funcs: HashSet<String>,
 }
 
 impl<'a> BashEmitter<'a> {
@@ -537,6 +541,11 @@ impl<'a> BashEmitter<'a> {
                 }
             }
         }
+        if !self.func_defs.is_empty() {
+            let mut full = std::mem::take(&mut self.func_defs);
+            full.extend(stmts);
+            return full.join("\n");
+        }
         stmts.join("\n")
     }
 
@@ -644,6 +653,12 @@ impl<'a> BashEmitter<'a> {
                 }
             };
             wired_args.insert(field, expr);
+        }
+        if let Some((fn_name, fn_def)) = self.reg.script_func_def(&n.node_type) {
+            if self.emitted_funcs.insert(fn_name) {
+                self.func_defs.push(fn_def);
+            }
+            return self.reg.render_bash_with_mode(&n.node_type, &n.fields, &wired_args, true);
         }
         self.reg.render_bash(&n.node_type, &n.fields, &wired_args)
     }

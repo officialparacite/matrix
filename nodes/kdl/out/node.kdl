@@ -8,8 +8,6 @@ node "out" name="OUT" family="io" effect="pure" summary="stdout · stderr · exi
     in "exit" kind="status" mode="trigger" help="controls final container exit status"
   }
 
-  bash run="cat"
-
   layout badge="FD 1" {
     label "Container stdout / stderr"
     preview lines=1

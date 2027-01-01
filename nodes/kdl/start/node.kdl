@@ -7,8 +7,6 @@ node "start" name="IN" family="io" effect="pure" summary="Env · stdin · args" 
     out "args" kind="value" help="script arguments ($@)"
   }
 
-  bash run="true"
-
   layout badge="env" {
     label "Inherited cwd & env"
   }

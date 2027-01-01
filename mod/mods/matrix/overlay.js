@@ -4,9 +4,9 @@
 //     wire-only vs node marquee live pills, right-drag red knife wire cutter,
 //     contextual Quick-Add fuzzy popup at cursor, and centered custom-node delete modal!
 import { View, div, PathBuilder } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { h_flex, v_flex, Editor } from "gpui-base";
 import {
-  CARD_BG, INPUT_BG, BORDER, BORDER_SUBTLE, WHITE, CYAN, AMBER, GREEN, ORANGE, FG, MUTED, DIM, RED,
+  CARD_BG, INPUT_BG, BORDER, BORDER_SUBTLE, WHITE, CYAN, AMBER, GREEN, ORANGE, FG, MUTED, DIM, RED, VIOLET, PINK, SKY,
   GRID_UNIT, CARD_HEADER_H, CARD_PORT_INSET,
   sigColor, familyColor, alpha, clamp, wireControlPoints, portScreenPos, nodeScreenRect,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,
@@ -24,6 +24,7 @@ export class OverlayView extends View {
     const closeModal = h.closeModal;
     const quickAdd = h.quickAdd;
     const pinnedCount = h.pinnedWires?.size || 0;
+    const floatEds = Array.isArray(h.floatingEditors) ? h.floatingEditors : [];
     const extDrop = h.externalFileDrag && h.externalFileDrag.target?.kind !== "inspector" ? h.externalFileDrag : null;
     const inlineSugs = h.textEdit?.inline && h.textEdit.suggestPaths && Array.isArray(h.pathSuggestions) && h.pathSuggestions.length > 0
       ? h.pathSuggestions
@@ -34,7 +35,7 @@ export class OverlayView extends View {
       : null;
 
     // Zero-size idle stub when nothing is active
-    if (!drag && !modal && !closeModal && !quickAdd && !wirePeek && pinnedCount === 0 && !extDrop && !inlineSugs) {
+    if (!drag && !modal && !closeModal && !quickAdd && !wirePeek && pinnedCount === 0 && floatEds.length === 0 && !extDrop && !inlineSugs) {
       return div().w(0).h(0);
     }
 
@@ -1042,6 +1043,539 @@ export class OverlayView extends View {
       );
     }
 
+    // 8b. Floating Resizable Draggable Workbench (`run.sh` | `node.kdl` | `? Help` + Split + $VAR chips + Live Micro-Output)
+    for (let fi = 0; fi < floatEds.length; fi++) {
+      const ed = floatEds[fi];
+      const accent = ed.isNew ? PINK : familyColor(ed.family || "yours");
+      const liveNode = ed.nodeId != null ? (h.graph?.nodes || []).find(n => n.id === ed.nodeId) : null;
+      const scope = ed.nodeId != null ? (h.graph?.scopes?.[ed.nodeId] || h.graph?.scopes?.[String(ed.nodeId)]) : null;
+      const fw = clamp(Math.round(ed.w), 340, Math.max(340, w - 16));
+      const fh = clamp(Math.round(ed.h), 220, Math.max(220, hPx - 16));
+      const fx = clamp(Math.round(ed.x), 8, Math.max(8, w - fw - 8));
+      const fy = clamp(Math.round(ed.y), 8, Math.max(8, hPx - fh - 8));
+
+      // Subtle tether line back to the anchor node on the canvas when dragged aside
+      if (liveNode) {
+        const nr = nodeScreenRect(liveNode, h.camera);
+        const ax = Math.round(nr.x + nr.w * 0.5);
+        const ay = Math.round(nr.y + Math.min(18, nr.h * 0.35));
+        const bx = Math.round(fx + 20);
+        const by = Math.round(fy + 16);
+        if (Math.hypot(ax - bx, ay - by) > 22) {
+          const tether = PathBuilder.stroke(1.6)
+            .move_to(ax, ay)
+            .line_to(bx, by)
+            .build();
+          if (tether) {
+            layers.push(window.paint_path(tether, alpha(accent, 0.45)).absolute().left(0).top(0).w(w).h(hPx));
+          }
+          layers.push(
+            div()
+              .absolute()
+              .left(ax - 4)
+              .top(ay - 4)
+              .w(8)
+              .h(8)
+              .rounded_full()
+              .bg(accent)
+              .border(1.5)
+              .border_color(WHITE)
+          );
+        }
+      }
+
+      const tabBtn = (tid, label, active) =>
+        div()
+          .id(`mx-fe-tab-${fi}-${tid}`)
+          .flex_none()
+          .px(8)
+          .py(3)
+          .rounded(4)
+          .bg(active ? alpha(accent, 0.24) : "#00000000")
+          .border(1)
+          .border_color(active ? accent : BORDER_SUBTLE)
+          .text_size(11.5)
+          .font_weight(active ? 700 : 500)
+          .text_color(active ? WHITE : MUTED)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            h.setFloatingEditorTab(ed.key, tid, cx);
+          })
+          .child(label);
+
+      const miniAction = (aid, label, active, col, onClick) =>
+        div()
+          .id(`mx-fe-${aid}-${fi}`)
+          .flex_none()
+          .px(6.5)
+          .py(3)
+          .rounded(4)
+          .bg(active ? alpha(col, 0.24) : INPUT_BG)
+          .border(1)
+          .border_color(active ? col : BORDER_SUBTLE)
+          .text_size(11)
+          .font_weight(600)
+          .text_color(active ? WHITE : col)
+          .cursor_pointer()
+          .on_mouse_down("left", (ev, cx) => {
+            cx.stop_propagation();
+            onClick(ev, cx);
+          })
+          .child(label);
+
+      // Header bar (draggable titlebar!)
+      const header = h_flex()
+        .id(`mx-fe-head-${fi}`)
+        .w_full()
+        .h(36)
+        .flex_none()
+        .px(10)
+        .gap(6)
+        .items_center()
+        .justify_between()
+        .bg("#0a1611")
+        .border_b(1)
+        .border_color(alpha(accent, 0.4))
+        .cursor_grab()
+        .on_mouse_down("left", (ev, cx) => {
+          cx.stop_propagation();
+          h.startFloatingEditorMove(ed.key, ev, cx);
+        })
+        .child(
+          h_flex()
+            .flex_1()
+            .min_w(0)
+            .overflow_hidden()
+            .items_center()
+            .gap(6)
+            .child(div().w(8).h(8).flex_none().rounded_full().bg(accent))
+            .child(div().flex_none().text_size(12.5).font_weight(700).text_color(WHITE).child(safeText(ed.name)))
+            .when(ed.dirty, el => el.child(div().flex_none().text_size(11).font_weight(700).text_color(AMBER).child("●")))
+            .child(tabBtn("bash", "run.sh", !ed.split && ed.tab === "bash"))
+            .child(tabBtn("kdl", "node.kdl", !ed.split && ed.tab === "kdl"))
+            .child(tabBtn("help", "? Help", ed.tab === "help"))
+        )
+        .child(
+          h_flex()
+            .flex_none()
+            .items_center()
+            .gap(4)
+            .child(miniAction("split", "⊞", ed.split, CYAN, (_e, cx) => h.toggleFloatingEditorSplit(ed.key, cx)))
+            .child(miniAction("wrap", "↩", ed.wrap, AMBER, (_e, cx) => h.toggleFloatingEditorWrap(ed.key, cx)))
+            .child(miniAction("ext", "$EDITOR", false, VIOLET, (_e, cx) => h.openFloatingEditorInExternalEditor(ed.key, cx)))
+            .when(ed.isFactoryOverride, el =>
+              el.child(miniAction("reset", "↺", false, ORANGE, (_e, cx) => h.resetFactoryNode(ed.nodeType, cx)))
+            )
+            .child(miniAction("save", ed.saving ? "…" : "Save ^S", ed.dirty, GREEN, (_e, cx) => h.saveFloatingEditor(ed.key, cx, true)))
+            .child(miniAction("close", "×", false, MUTED, (_e, cx) => h.closeFloatingEditor(ed.key, cx)))
+        );
+
+      // Interactive $VAR chips strip above `run.sh`
+      const showBash = ed.split || ed.tab === "bash";
+      const showKdl = ed.split || ed.tab === "kdl";
+      const showHelp = !ed.split && ed.tab === "help";
+      const chips = showBash ? h.parseVarChipsFromKdl(ed) : [];
+
+      const chipBar = showBash
+        ? (() => {
+            const row = h_flex()
+              .w_full()
+              .flex_none()
+              .px(8)
+              .py(4)
+              .gap(5)
+              .items_center()
+              .overflow_hidden()
+              .bg("#08120e")
+              .border_b(1)
+              .border_color(BORDER_SUBTLE)
+              .child(div().flex_none().text_size(10.5).font_weight(700).text_color(DIM).child("VARS:"));
+            for (let ci = 0; ci < Math.min(8, chips.length); ci++) {
+              const ch = chips[ci];
+              row.child(
+                div()
+                  .id(`mx-fe-var-${fi}-${ci}`)
+                  .flex_none()
+                  .px(6)
+                  .py(1.5)
+                  .rounded(4)
+                  .bg(alpha(AMBER, 0.14))
+                  .border(1)
+                  .border_color(alpha(AMBER, 0.45))
+                  .text_size(10.5)
+                  .font_weight(600)
+                  .text_color(AMBER)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    cx.stop_propagation();
+                    h.insertVarIntoFloatingEditor(ed.key, ch.name, ch.isFlagToggle, cx);
+                  })
+                  .child(`+$${ch.name}`)
+              );
+            }
+            row.child(
+              div()
+                .flex_none()
+                .px(6)
+                .py(1.5)
+                .rounded(4)
+                .bg(alpha(CYAN, 0.12))
+                .border(1)
+                .border_color(alpha(CYAN, 0.35))
+                .text_size(10.5)
+                .text_color(CYAN)
+                .child("stdin · FD 0")
+            );
+            return row;
+          })()
+        : null;
+
+      // Main body: `run.sh`, `node.kdl`, Split (`run.sh | node.kdl`), or rendered Markdown `? Help`
+      let mainBody;
+      if (showHelp) {
+        const mdLines = String(ed.readmeText || "# Help\nNo README.md provided.").split("\n");
+        const helpCol = v_flex()
+          .id(`mx-fe-help-${fi}`)
+          .flex_1()
+          .w_full()
+          .min_h(0)
+          .p(12)
+          .gap(4)
+          .overflow_hidden()
+          .bg("#07100c")
+          .on_scroll_wheel((ev, cx) => {
+            cx.stop_propagation();
+            const dy = Number(ev?.delta_y ?? ev?.delta?.y ?? 0);
+            const maxS = Math.max(0, mdLines.length - 10);
+            ed.helpScroll = clamp((ed.helpScroll || 0) + (dy < 0 ? 2 : -2), 0, maxS);
+            h.notifyOverlayOnly(cx);
+          });
+        const cleanMd = s => s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
+        const startL = clamp(ed.helpScroll || 0, 0, Math.max(0, mdLines.length - 1));
+        for (let li = startL; li < Math.min(mdLines.length, startL + 18); li++) {
+          const rawL = mdLines[li];
+          const t = rawL.trim();
+          if (!t) {
+            helpCol.child(div().h(4).flex_none());
+          } else if (t.startsWith("# ")) {
+            helpCol.child(div().w_full().text_size(15).font_weight(700).text_color(WHITE).child(safeText(cleanMd(t.slice(2)))));
+          } else if (t.startsWith("### ") || t.startsWith("## ")) {
+            helpCol.child(div().w_full().pt(4).text_size(12.5).font_weight(700).text_color(CYAN).child(safeText(cleanMd(t.replace(/^#+\s*/, "")))));
+          } else if (t.startsWith("- ")) {
+            const bodyRaw = t.slice(2);
+            const boldLead = bodyRaw.match(/^\*\*([^*]+)\*\*\s*(.*)$/);
+            helpCol.child(
+              h_flex()
+                .w_full()
+                .gap(6)
+                .items_start()
+                .child(div().flex_none().text_size(12).text_color(accent).child("•"))
+                .when(Boolean(boldLead), el =>
+                  el.child(
+                    h_flex()
+                      .flex_1()
+                      .min_w(0)
+                      .flex_wrap()
+                      .gap(4)
+                      .child(div().flex_none().text_size(12).font_weight(700).text_color(WHITE).child(safeText(cleanMd(boldLead[1]))))
+                      .child(div().flex_1().min_w(0).text_size(12).text_color(FG).child(safeText(cleanMd(boldLead[2]))))
+                  )
+                )
+                .when(!boldLead, el =>
+                  el.child(div().flex_1().min_w(0).text_size(12).text_color(FG).child(safeText(cleanMd(bodyRaw))))
+                )
+            );
+          } else {
+            helpCol.child(div().w_full().text_size(12).text_color(MUTED).child(safeText(cleanMd(t))));
+          }
+        }
+        mainBody = helpCol;
+      } else if (ed.split) {
+        mainBody = h_flex()
+          .flex_1()
+          .w_full()
+          .min_h(0)
+          .bg(INPUT_BG)
+          .child(
+            v_flex()
+              .flex_1()
+              .h_full()
+              .min_w(0)
+              .border_r(1)
+              .border_color(BORDER)
+              .child(
+                div()
+                  .w_full()
+                  .flex_none()
+                  .px(8)
+                  .py(2.5)
+                  .bg("#091510")
+                  .border_b(1)
+                  .border_color(BORDER_SUBTLE)
+                  .text_size(10.5)
+                  .font_weight(700)
+                  .text_color(CYAN)
+                  .child("run.sh (Bash · # shellcheck source=.matrix_env.sh)")
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .w_full()
+                  .min_h(0)
+                  .p(4)
+                  .overflow_hidden()
+                  .when(Boolean(ed.bashState), el => el.child(Editor.new(ed.bashState).size_full().text_size(12.5)))
+              )
+          )
+          .child(
+            v_flex()
+              .flex_1()
+              .h_full()
+              .min_w(0)
+              .child(
+                div()
+                  .w_full()
+                  .flex_none()
+                  .px(8)
+                  .py(2.5)
+                  .bg("#091510")
+                  .border_b(1)
+                  .border_color(BORDER_SUBTLE)
+                  .text_size(10.5)
+                  .font_weight(700)
+                  .text_color(PINK)
+                  .child("node.kdl (Pure UI & Ports · uncomment widgets below)")
+              )
+              .child(
+                div()
+                  .flex_1()
+                  .w_full()
+                  .min_h(0)
+                  .p(4)
+                  .overflow_hidden()
+                  .when(Boolean(ed.kdlState), el => el.child(Editor.new(ed.kdlState).size_full().text_size(12.5)))
+              )
+          );
+      } else {
+        const activeState = showKdl ? ed.kdlState : ed.bashState;
+        mainBody = div()
+          .flex_1()
+          .w_full()
+          .min_h(0)
+          .p(4)
+          .bg(INPUT_BG)
+          .overflow_hidden()
+          .when(Boolean(activeState), el => el.child(Editor.new(activeState).size_full().text_size(12.5)));
+      }
+
+      // Live 3-Line Micro-Output Footer (red exact line:col error, amber effect guard, or live stdout/stderr/exit!)
+      const isEffectGuarded = ed.effect === "changes" || ed.effect === "interactive";
+      let footer;
+      if (ed.error) {
+        footer = v_flex()
+          .w_full()
+          .flex_none()
+          .px(10)
+          .py(6)
+          .gap(2)
+          .bg(alpha(RED, 0.16))
+          .border_t(1)
+          .border_color(RED)
+          .child(div().text_size(10.5).font_weight(700).text_color(RED).child("SYNTAX / DIAGNOSTIC (previous valid card kept intact)"))
+          .child(div().w_full().text_size(11.5).text_color(WHITE).child(truncate(ed.error, 140)));
+      } else if (isEffectGuarded) {
+        footer = h_flex()
+          .w_full()
+          .flex_none()
+          .px(10)
+          .py(6)
+          .gap(8)
+          .items_center()
+          .justify_between()
+          .bg(alpha(ORANGE, 0.12))
+          .border_t(1)
+          .border_color(alpha(ORANGE, 0.6))
+          .child(div().text_size(11).font_weight(700).text_color(ORANGE).child(`⚡ Effect node (${ed.effect}) — never auto-runs while typing`))
+          .child(div().text_size(10.5).text_color(MUTED).child("^S save · ^R run"));
+      } else {
+        const scOut = scope?.out_head || [];
+        const scErr = scope?.stderr_head || [];
+        const hasErr = scErr.length > 0 || (scope?.exit_code != null && scope.exit_code !== 0);
+        const fCol = hasErr ? RED : scOut.length > 0 ? GREEN : DIM;
+        const microBox = v_flex()
+          .w_full()
+          .flex_none()
+          .px(10)
+          .py(5)
+          .gap(2)
+          .bg("#07100c")
+          .border_t(1)
+          .border_color(hasErr ? alpha(RED, 0.65) : BORDER)
+          .child(
+            h_flex()
+              .w_full()
+              .justify_between()
+              .items_center()
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(6)
+                  .child(div().w(7).h(7).rounded_full().bg(fCol))
+                  .child(div().text_size(10.5).font_weight(700).text_color(CYAN).child(ed.isNew ? "NEW BUNDLE · ^S to save → Yours" : "LIVE MICRO-OUTPUT"))
+              )
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(6)
+                  .when(scope?.exit_code != null, el =>
+                    el.child(
+                      div()
+                        .px(5)
+                        .py(0.5)
+                        .rounded(3)
+                        .bg(alpha(scope.exit_code === 0 ? GREEN : RED, 0.2))
+                        .text_size(10)
+                        .font_weight(700)
+                        .text_color(scope.exit_code === 0 ? GREEN : RED)
+                        .child(`exit ${scope.exit_code}`)
+                    )
+                  )
+                  .when(scope?.duration_ms != null, el =>
+                    el.child(div().text_size(10).text_color(DIM).child(`${scope.duration_ms}ms`))
+                  )
+                  .child(div().text_size(10).text_color(DIM).child(ed.bundleDir ? "disk bundle · :w sync" : "Alt+Z wrap · Esc close"))
+              )
+          );
+        const previewRows = scErr.length > 0 ? scErr.slice(0, 3) : scOut.slice(0, 3);
+        if (previewRows.length > 0) {
+          for (let ri = 0; ri < previewRows.length; ri++) {
+            microBox.child(
+              div()
+                .w_full()
+                .truncate()
+                .text_size(11)
+                .text_color(scErr.length > 0 ? RED : FG)
+                .child(safeText(previewRows[ri]))
+            );
+          }
+        } else {
+          microBox.child(
+            div()
+              .w_full()
+              .truncate()
+              .text_size(11)
+              .text_color(DIM)
+              .child(safeText(scope?.status_text || (ed.isNew ? "Edit run.sh & node.kdl, then press ^S to register in Yours" : "Wire an upstream stream to see live output here")))
+          );
+        }
+        footer = microBox;
+      }
+
+      // Floating container with 3 crisp resize grab zones (right edge, bottom edge, bottom-right ↘ corner)
+      layers.push(
+        div()
+          .id(`mx-fe-wrap-${fi}`)
+          .absolute()
+          .left(fx)
+          .top(fy)
+          .w(fw)
+          .h(fh)
+          .rounded(10)
+          .bg("#09140ff8")
+          .border(1.5)
+          .border_color(ed.error ? RED : alpha(accent, 0.85))
+          .overflow_hidden()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            h.bringFloatingEditorToFront(ed.key, cx);
+          })
+          .on_scroll_wheel((_e, cx) => {
+            cx.stop_propagation();
+          })
+          .on_key_down((ev, cx) => {
+            const k = String(ev?.key || "");
+            const m = ev?.modifiers || {};
+            if (k === "escape") {
+              cx.stop_propagation();
+              h.closeFloatingEditor(ed.key, cx);
+              return;
+            }
+            if (m.control && k === "s") {
+              cx.stop_propagation();
+              h.saveFloatingEditor(ed.key, cx, true);
+              return;
+            }
+            if (m.alt && k === "z") {
+              cx.stop_propagation();
+              h.toggleFloatingEditorWrap(ed.key, cx);
+              return;
+            }
+            cx.stop_propagation();
+          })
+          .child(
+            v_flex()
+              .size_full()
+              .min_h(0)
+              .child(header)
+              .when(Boolean(chipBar), el => el.child(chipBar))
+              .child(mainBody)
+              .child(footer)
+          )
+          // Right-edge horizontal resize grab zone
+          .child(
+            div()
+              .id(`mx-fe-res-r-${fi}`)
+              .absolute()
+              .right(0)
+              .top(36)
+              .bottom(16)
+              .w(6)
+              .cursor_col_resize()
+              .on_mouse_down("left", (ev, cx) => {
+                cx.stop_propagation();
+                h.startFloatingEditorResize(ed.key, "r", ev, cx);
+              })
+          )
+          // Bottom-edge vertical resize grab zone
+          .child(
+            div()
+              .id(`mx-fe-res-b-${fi}`)
+              .absolute()
+              .left(8)
+              .right(16)
+              .bottom(0)
+              .h(6)
+              .cursor_ns_resize()
+              .on_mouse_down("left", (ev, cx) => {
+                cx.stop_propagation();
+                h.startFloatingEditorResize(ed.key, "b", ev, cx);
+              })
+          )
+          // Bottom-right corner resize grip (↘ · double-click resets to default size!)
+          .child(
+            div()
+              .id(`mx-fe-res-br-${fi}`)
+              .absolute()
+              .right(1)
+              .bottom(1)
+              .w(16)
+              .h(16)
+              .flex()
+              .items_center()
+              .justify_center()
+              .text_size(11)
+              .text_color(alpha(accent, 0.9))
+              .cursor_nwse_resize()
+              .on_mouse_down("left", (ev, cx) => {
+                cx.stop_propagation();
+                h.startFloatingEditorResize(ed.key, "br", ev, cx);
+              })
+              .child("◢")
+          )
+      );
+    }
+
     // 9. Centered Modal Confirmation Dialog for deleting custom nodes
     if (modal) {
       layers.push(
@@ -1081,7 +1615,7 @@ export class OverlayView extends View {
                 div()
                   .text_size(13.5)
                   .text_color(MUTED)
-                  .child("This permanently removes the custom .kdl definition from disk. Built-in factory nodes are unaffected.")
+                  .child("This permanently removes the custom node bundle folder from disk. Built-in factory nodes are unaffected.")
               )
               .child(
                 div()
@@ -1093,7 +1627,7 @@ export class OverlayView extends View {
                   .border_color(BORDER)
                   .text_size(12.5)
                   .text_color(DIM)
-                  .child(`~/.config/matrix/nodes/${safeText(modal.nodeType)}.kdl`)
+                  .child(`~/.config/matrix/nodes/${safeText(modal.nodeType)}/`)
               )
               .child(
                 h_flex()

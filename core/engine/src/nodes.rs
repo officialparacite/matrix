@@ -4,31 +4,79 @@
 //! plus 3 internal Law-1 fallback `.kdl` nodes (`command`, `script`, `block`).
 //! Supports nested `layout { row { ... } }` UI Maker trees, inline `bash run=...`
 //! templates, and confined external `bash script="./file.sh"`. Hard-bounded to 256 nodes.
-use crate::kdl_nodes::{parse_kdl_node_spec, synthesize_default_layout};
-use crate::protocol::{LayoutItemView, NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint, PortKind, PortMode};
+use crate::kdl_nodes::{
+    generate_fallback_readme, parse_kdl_node_spec, render_matrix_env_stub, synthesize_default_layout,
+};
+use crate::protocol::{
+    BundlePathsView, LayoutItemView, NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint,
+    PortKind, PortMode,
+};
 use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug, split_extra_flags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const MAX_REGISTRY_NODES: usize = 256;
 
-const FACTORY_KDLS: &[(&str, &str)] = &[
-    // Visible starter primitives (clean-slate workshop + Start/Out I/O bookends)
-    ("start", include_str!("../../../nodes/kdl/start.kdl")),
-    ("read-file", include_str!("../../../nodes/kdl/read-file.kdl")),
-    ("keep-lines", include_str!("../../../nodes/kdl/keep-lines.kdl")),
-    ("probe", include_str!("../../../nodes/kdl/probe.kdl")),
-    ("out", include_str!("../../../nodes/kdl/out.kdl")),
+/// Self-contained factory node bundles: `(id, node.kdl, run.sh, README.md)`.
+/// Zero Bash lives inside `node.kdl` — all Bash lives in `run.sh`!
+const FACTORY_BUNDLES: &[(&str, &str, &str, &str)] = &[
+    // Visible starter primitives (clean-slate workshop + IN/OUT bookends)
+    (
+        "start",
+        include_str!("../../../nodes/kdl/start/node.kdl"),
+        include_str!("../../../nodes/kdl/start/run.sh"),
+        include_str!("../../../nodes/kdl/start/README.md"),
+    ),
+    (
+        "read-file",
+        include_str!("../../../nodes/kdl/read-file/node.kdl"),
+        include_str!("../../../nodes/kdl/read-file/run.sh"),
+        include_str!("../../../nodes/kdl/read-file/README.md"),
+    ),
+    (
+        "keep-lines",
+        include_str!("../../../nodes/kdl/keep-lines/node.kdl"),
+        include_str!("../../../nodes/kdl/keep-lines/run.sh"),
+        include_str!("../../../nodes/kdl/keep-lines/README.md"),
+    ),
+    (
+        "probe",
+        include_str!("../../../nodes/kdl/probe/node.kdl"),
+        include_str!("../../../nodes/kdl/probe/run.sh"),
+        include_str!("../../../nodes/kdl/probe/README.md"),
+    ),
+    (
+        "out",
+        include_str!("../../../nodes/kdl/out/node.kdl"),
+        include_str!("../../../nodes/kdl/out/run.sh"),
+        include_str!("../../../nodes/kdl/out/README.md"),
+    ),
     // Internal Law-1 lossless fallback & terminal block containers (`visible=#false`)
-    ("command", include_str!("../../../nodes/kdl/command.kdl")),
-    ("script", include_str!("../../../nodes/kdl/script.kdl")),
-    ("block", include_str!("../../../nodes/kdl/block.kdl")),
+    (
+        "command",
+        include_str!("../../../nodes/kdl/command/node.kdl"),
+        include_str!("../../../nodes/kdl/command/run.sh"),
+        include_str!("../../../nodes/kdl/command/README.md"),
+    ),
+    (
+        "script",
+        include_str!("../../../nodes/kdl/script/node.kdl"),
+        include_str!("../../../nodes/kdl/script/run.sh"),
+        include_str!("../../../nodes/kdl/script/README.md"),
+    ),
+    (
+        "block",
+        include_str!("../../../nodes/kdl/block/node.kdl"),
+        include_str!("../../../nodes/kdl/block/run.sh"),
+        include_str!("../../../nodes/kdl/block/README.md"),
+    ),
 ];
 
 pub fn is_factory_node_id(id: &str) -> bool {
-    FACTORY_KDLS.iter().any(|&(fid, _)| fid == id)
+    FACTORY_BUNDLES.iter().any(|&(fid, _, _, _)| fid == id)
 }
 
 pub fn normalize_family(fam: &str) -> &'static str {
@@ -209,14 +257,146 @@ fn default_true_visible() -> bool {
 }
 
 #[derive(Debug, Clone)]
+pub enum RunShParsed {
+    /// Built-in / `# matrix: inline` single-command template -> emits crisp 1-liner!
+    Inline {
+        template: String,
+        end_of_options: Option<String>,
+    },
+    /// Arbitrary custom Bash script -> compiles to subshell-isolated `_mx_<slug>() ( ... )`!
+    Script {
+        func_name: String,
+        body: String,
+    },
+}
+
+/// Parse a bundle's `run.sh` into either an inline 1-liner template or a scoped subshell function body.
+pub fn parse_run_sh(node_id: &str, raw: &str) -> RunShParsed {
+    let mut is_inline = false;
+    let mut eoo: Option<String> = None;
+    let mut code_lines: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("#!") && code_lines.is_empty() {
+            continue;
+        }
+        if t == "# matrix: inline" || t.starts_with("# matrix: inline ") {
+            is_inline = true;
+            continue;
+        }
+        if let Some(rest) = t.strip_prefix("# matrix: end-of-options=") {
+            let v = rest.trim();
+            if !v.is_empty() {
+                eoo = Some(v.to_string());
+            }
+            continue;
+        }
+        if t.starts_with("# shellcheck ") {
+            continue;
+        }
+        code_lines.push(line);
+    }
+    if is_inline {
+        let tmpl = code_lines
+            .iter()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .collect::<Vec<_>>()
+            .join(" ");
+        // Normalize `${field}` -> `{field}` for our safe quoting template renderer.
+        let mut normalized = String::with_capacity(tmpl.len());
+        let bytes = tmpl.as_bytes();
+        let mut i = 0;
+        while i < bytes.len() {
+            if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+                if let Some(rel_close) = tmpl[i + 2..].find('}') {
+                    let inner = &tmpl[i + 2..i + 2 + rel_close];
+                    if is_valid_ident(inner) {
+                        normalized.push('{');
+                        normalized.push_str(inner);
+                        normalized.push('}');
+                        i = i + 2 + rel_close + 1;
+                        continue;
+                    }
+                }
+            }
+            let ch = tmpl[i..].chars().next().unwrap();
+            normalized.push(ch);
+            i += ch.len_utf8();
+        }
+        return RunShParsed::Inline {
+            template: if normalized.is_empty() { "true".into() } else { normalized },
+            end_of_options: eoo,
+        };
+    }
+
+    // Trim leading/trailing blank lines for clean function body output
+    while code_lines.first().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        code_lines.remove(0);
+    }
+    while code_lines.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
+        code_lines.pop();
+    }
+    let body = if code_lines.is_empty() {
+        ":".to_string()
+    } else {
+        code_lines.join("\n")
+    };
+    let fn_slug = sanitize_slug(node_id, "node").replace('-', "_");
+    let func_name = format!("_mx_{fn_slug}");
+    RunShParsed::Script { func_name, body }
+}
+
+/// Synthesize a clean `run.sh` representation for legacy flat `.kdl`/`.toml` files that used inline `bash run=...`.
+fn synthesize_run_sh_from_spec(spec: &NodeFileSpec) -> String {
+    if let Some(ref run) = spec.bash.run {
+        let mut out = String::from("#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\n# matrix: inline\n");
+        if let Some(ref eoo) = spec.bash.end_of_options {
+            out.push_str(&format!("# matrix: end-of-options={eoo}\n"));
+        }
+        // Turn `{field}` -> `${field}` for valid Bash!
+        let mut bash_line = String::with_capacity(run.len() + 16);
+        let mut rest = run.as_str();
+        while let Some(o) = rest.find('{') {
+            bash_line.push_str(&rest[..o]);
+            let after = &rest[o + 1..];
+            if let Some(cl) = after.find('}') {
+                let slot = &after[..cl];
+                if spec.ui.controls.iter().any(|c| c.field == slot) {
+                    bash_line.push_str(&format!("${{{slot}}}"));
+                } else {
+                    bash_line.push('{');
+                    bash_line.push_str(slot);
+                    bash_line.push('}');
+                }
+                rest = &after[cl + 1..];
+            } else {
+                bash_line.push('{');
+                rest = after;
+            }
+        }
+        bash_line.push_str(rest);
+        out.push_str(&bash_line);
+        out.push('\n');
+        return out;
+    }
+    "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n".to_string()
+}
+
+#[derive(Debug, Clone)]
 pub struct RegisteredNode {
     pub spec: NodeFileSpec,
     pub source: String,
+    pub run_sh: String,
+    pub run_parsed: Option<RunShParsed>,
+    pub readme_md: String,
+    pub has_custom_readme: bool,
     pub is_kdl: bool,
     pub is_user: bool,
     pub has_factory_default: bool,
     pub is_factory_override: bool,
     pub base_dir: Option<PathBuf>,
+    pub bundle_dir: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone)]
@@ -231,20 +411,39 @@ impl NodeRegistry {
             nodes: BTreeMap::new(),
             order: Vec::new(),
         };
-        for &(_id, raw) in FACTORY_KDLS {
-            if let Ok(mut spec) = parse_kdl_node_spec(raw) {
+        for &(_id, raw_kdl, raw_sh, raw_md) in FACTORY_BUNDLES {
+            if let Ok(mut spec) = parse_kdl_node_spec(raw_kdl) {
                 spec.family = normalize_family(&spec.family).to_string();
                 if spec.ui.layout.is_empty() {
                     spec.ui.layout = synthesize_default_layout(&spec);
                 }
+                let parsed_sh = parse_run_sh(&spec.id, raw_sh);
+                if let RunShParsed::Inline { ref template, ref end_of_options } = parsed_sh {
+                    if spec.bash.run.is_none() {
+                        spec.bash.run = Some(template.clone());
+                    }
+                    if spec.bash.end_of_options.is_none() {
+                        spec.bash.end_of_options = end_of_options.clone();
+                    }
+                }
+                let readme = if raw_md.trim().is_empty() {
+                    generate_fallback_readme(&spec)
+                } else {
+                    raw_md.to_string()
+                };
                 reg.insert(RegisteredNode {
                     spec,
-                    source: raw.to_string(),
+                    source: raw_kdl.to_string(),
+                    run_sh: raw_sh.to_string(),
+                    run_parsed: Some(parsed_sh),
+                    readme_md: readme,
+                    has_custom_readme: !raw_md.trim().is_empty(),
                     is_kdl: true,
                     is_user: false,
                     has_factory_default: true,
                     is_factory_override: false,
                     base_dir: None,
+                    bundle_dir: None,
                 });
             }
         }
@@ -277,8 +476,22 @@ impl NodeRegistry {
         };
         let mut toml_files: Vec<PathBuf> = Vec::new();
         let mut kdl_files: Vec<PathBuf> = Vec::new();
+        let mut bundle_dirs: Vec<PathBuf> = Vec::new();
         for e in entries.flatten() {
             let p = e.path();
+            if p.file_name()
+                .and_then(|s| s.to_str())
+                .map(|s| s.starts_with('.'))
+                .unwrap_or(true)
+            {
+                continue;
+            }
+            if p.is_dir() {
+                if p.join("node.kdl").is_file() {
+                    bundle_dirs.push(p);
+                }
+                continue;
+            }
             match p.extension().and_then(|s| s.to_str()) {
                 Some("kdl") => kdl_files.push(p),
                 Some("toml") => toml_files.push(p),
@@ -287,7 +500,8 @@ impl NodeRegistry {
         }
         toml_files.sort();
         kdl_files.sort();
-        // Load legacy `.toml` first, then `.kdl` so `.kdl` always wins if both exist!
+        bundle_dirs.sort();
+        // 1. Legacy flat `.toml` and `.kdl` files first
         for (p, is_kdl) in toml_files
             .into_iter()
             .map(|p| (p, false))
@@ -305,17 +519,75 @@ impl NodeRegistry {
                 if spec.ui.layout.is_empty() {
                     spec.ui.layout = synthesize_default_layout(&spec);
                 }
+                let run_sh = synthesize_run_sh_from_spec(&spec);
+                let parsed_sh = parse_run_sh(&spec.id, &run_sh);
+                let readme = generate_fallback_readme(&spec);
                 let is_fac = is_factory_node_id(&spec.id);
                 self.insert(RegisteredNode {
                     spec,
                     source: raw,
+                    run_sh,
+                    run_parsed: Some(parsed_sh),
+                    readme_md: readme,
+                    has_custom_readme: false,
                     is_kdl,
                     is_user: !is_fac,
                     has_factory_default: is_fac,
                     is_factory_override: is_fac,
                     base_dir: Some(dir.to_path_buf()),
+                    bundle_dir: None,
                 });
             }
+        }
+        // 2. Directory-per-node bundles (`<id>/node.kdl` + `run.sh` + optional `README.md`) always win!
+        for bdir in bundle_dirs.into_iter().take(MAX_REGISTRY_NODES) {
+            let kdl_path = bdir.join("node.kdl");
+            let sh_path = bdir.join("run.sh");
+            let Ok(raw_kdl) = std::fs::read_to_string(&kdl_path) else {
+                continue;
+            };
+            if raw_kdl.len() > 64 * 1024 {
+                continue;
+            }
+            let raw_sh = std::fs::read_to_string(&sh_path).ok().filter(|s| s.len() <= 64 * 1024);
+            let has_run_sh = raw_sh.is_some();
+            let Ok(mut spec) = parse_and_validate_spec_ext(&raw_kdl, Some(&bdir), has_run_sh) else {
+                continue;
+            };
+            spec.family = normalize_family(&spec.family).to_string();
+            if spec.ui.layout.is_empty() {
+                spec.ui.layout = synthesize_default_layout(&spec);
+            }
+            let run_sh = raw_sh.unwrap_or_else(|| synthesize_run_sh_from_spec(&spec));
+            let parsed_sh = parse_run_sh(&spec.id, &run_sh);
+            if let RunShParsed::Inline { ref template, ref end_of_options } = parsed_sh {
+                if spec.bash.run.is_none() {
+                    spec.bash.run = Some(template.clone());
+                }
+                if spec.bash.end_of_options.is_none() {
+                    spec.bash.end_of_options = end_of_options.clone();
+                }
+            }
+            let custom_md = std::fs::read_to_string(bdir.join("README.md"))
+                .ok()
+                .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024);
+            let has_custom_readme = custom_md.is_some();
+            let readme_md = custom_md.unwrap_or_else(|| generate_fallback_readme(&spec));
+            let is_fac = is_factory_node_id(&spec.id);
+            self.insert(RegisteredNode {
+                spec,
+                source: raw_kdl,
+                run_sh,
+                run_parsed: Some(parsed_sh),
+                readme_md,
+                has_custom_readme,
+                is_kdl: true,
+                is_user: !is_fac,
+                has_factory_default: is_fac,
+                is_factory_override: is_fac,
+                base_dir: Some(dir.to_path_buf()),
+                bundle_dir: Some(bdir),
+            });
         }
     }
 
@@ -447,8 +719,58 @@ impl NodeRegistry {
         map
     }
 
+    /// If a node is backed by a multi-line / custom `run.sh` script (not `# matrix: inline`),
+    /// returns `(func_name, subshell_fn_definition)` so `BashEmitter` can hoist it ONCE at top!
+    pub fn script_func_def(&self, node_type: &str) -> Option<(String, String)> {
+        let reg = self.get(node_type)?;
+        if let Some(RunShParsed::Script { ref func_name, ref body }) = reg.run_parsed {
+            let def = format!("{func_name}() (\n{}\n)", indent_multiline(body));
+            return Some((func_name.clone(), def));
+        }
+        None
+    }
+
     /// Render a node's bash command given field values and any wired scalar arg substitutions.
+    /// When `hoisted_script` is true, custom `run.sh` nodes emit only `VAR='val' _mx_<slug>`
+    /// (assuming the caller hoisted `_mx_<slug>() ( ... )` once at script top).
+    pub fn render_bash_with_mode(
+        &self,
+        node_type: &str,
+        fields: &HashMap<String, Value>,
+        wired_args: &HashMap<String, String>,
+        hoisted_script: bool,
+    ) -> String {
+        if let Some(reg) = self.get(node_type) {
+            if let Some(RunShParsed::Script { ref func_name, ref body }) = reg.run_parsed {
+                let mut env_parts: Vec<String> = Vec::new();
+                for c in &reg.spec.ui.controls {
+                    let val_expr = format_run_sh_env_value(c, fields, wired_args);
+                    env_parts.push(format!("{}={}", c.field, val_expr));
+                }
+                let call = if env_parts.is_empty() {
+                    func_name.clone()
+                } else {
+                    format!("{} {func_name}", env_parts.join(" "))
+                };
+                if hoisted_script {
+                    return call;
+                }
+                return format!("{func_name}() (\n{}\n)\n{call}", indent_multiline(body));
+            }
+        }
+        self.render_bash_inner(node_type, fields, wired_args)
+    }
+
     pub fn render_bash(
+        &self,
+        node_type: &str,
+        fields: &HashMap<String, Value>,
+        wired_args: &HashMap<String, String>,
+    ) -> String {
+        self.render_bash_with_mode(node_type, fields, wired_args, false)
+    }
+
+    fn render_bash_inner(
         &self,
         node_type: &str,
         fields: &HashMap<String, Value>,
@@ -1062,6 +1384,9 @@ impl NodeRegistry {
                             has_factory_default: r.has_factory_default,
                             is_factory_override: r.is_factory_override,
                             kdl_source: r.source.clone(),
+                            run_sh: r.run_sh.clone(),
+                            readme_md: r.readme_md.clone(),
+                            bundle_dir: r.bundle_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
                             toml_source: r.source.clone(),
                         }
                     })
@@ -1162,6 +1487,36 @@ fn sanitize_arith_operand(raw: &str) -> String {
         return format!("${{{inner}:-0}}");
     }
     "0".to_string()
+}
+
+fn format_run_sh_env_value(
+    c: &ControlSpec,
+    fields: &HashMap<String, Value>,
+    wired_args: &HashMap<String, String>,
+) -> String {
+    if let Some(w) = wired_args.get(&c.field) {
+        return w.clone();
+    }
+    match c.widget.as_str() {
+        "switch" => {
+            let on = fields.get(&c.field).and_then(|v| v.as_bool()).unwrap_or(false);
+            if on {
+                quote_arg(c.flag.as_deref().unwrap_or("1"))
+            } else {
+                "''".to_string()
+            }
+        }
+        "stepper" => {
+            let n = fields.get(&c.field).and_then(|v| v.as_i64()).unwrap_or(1);
+            let n = n.clamp(c.min.unwrap_or(i64::MIN), c.max.unwrap_or(i64::MAX));
+            n.to_string()
+        }
+        "glob" => {
+            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
+            quote_arg(raw)
+        }
+        _ => quote_arg(fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("")),
+    }
 }
 
 fn format_control_value(
@@ -1303,6 +1658,15 @@ pub fn looks_like_toml(raw: &str) -> bool {
 
 /// Parse & validate a node `.kdl` (or legacy `.toml`) file (schema version, id, widgets, script confinement).
 pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<NodeFileSpec, String> {
+    parse_and_validate_spec_ext(raw, base_dir, false)
+}
+
+/// Parse & validate `node.kdl`; when `has_external_run_sh` is true, `node.kdl` needs ZERO `bash` section!
+pub fn parse_and_validate_spec_ext(
+    raw: &str,
+    base_dir: Option<&Path>,
+    has_external_run_sh: bool,
+) -> Result<NodeFileSpec, String> {
     let mut spec: NodeFileSpec = if looks_like_toml(raw) {
         toml::from_str(raw).map_err(|e| format!("TOML syntax error: {e}"))?
     } else {
@@ -1317,7 +1681,7 @@ pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<Nod
     if spec.name.trim().is_empty() || has_control_chars(&spec.name) {
         return Err("node name must be non-empty plain text".to_string());
     }
-    if spec.bash.run.is_none() && spec.bash.script.is_none() {
+    if !has_external_run_sh && spec.bash.run.is_none() && spec.bash.script.is_none() {
         return Err("node `bash` must define either `run` or `script`".to_string());
     }
     if spec.bash.run.is_some() && spec.bash.script.is_some() {
@@ -1341,6 +1705,154 @@ pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<Nod
     Ok(spec)
 }
 
+fn write_atomic_file(dir: &Path, name: &str, content: &str, executable: bool) -> Result<PathBuf, String> {
+    let target = dir.join(name);
+    let tmp = dir.join(format!(".{name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, content).map_err(|e| format!("write {name} failed: {e}"))?;
+    if executable {
+        let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755));
+    }
+    std::fs::rename(&tmp, &target).map_err(|e| format!("rename {name} failed: {e}"))?;
+    Ok(target)
+}
+
+/// Save a self-contained directory-per-node bundle (`node.kdl` + `run.sh` + auto `.matrix_env.sh` + optional `README.md`).
+/// Validates `node.kdl` (exact `line:col`) and `run.sh` (`shfmt`) BEFORE touching disk so invalid edits never break existing nodes!
+pub fn write_user_node_bundle(
+    kdl_raw: &str,
+    run_sh_raw: &str,
+    readme_raw: Option<&str>,
+    project_cwd: Option<&str>,
+    project_only: bool,
+) -> Result<(NodeFileSpec, PathBuf), String> {
+    let root = if project_only {
+        let cwd = project_cwd.ok_or("no project directory")?;
+        PathBuf::from(cwd).join(".matrix").join("nodes")
+    } else {
+        user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?
+    };
+    let spec = parse_and_validate_spec_ext(kdl_raw, None, true)?;
+    if run_sh_raw.len() > 64 * 1024 || kdl_raw.len() > 64 * 1024 {
+        return Err("node file exceeds 64 KiB limit".to_string());
+    }
+    // Validate `run.sh` syntax via `shfmt`!
+    let parsed_sh = parse_run_sh(&spec.id, run_sh_raw);
+    match &parsed_sh {
+        RunShParsed::Inline { template, end_of_options } => {
+            let mut tmp_spec = spec.clone();
+            tmp_spec.bash.run = Some(template.clone());
+            tmp_spec.bash.end_of_options = end_of_options.clone();
+            let mut tmp_reg = NodeRegistry::load(project_cwd);
+            tmp_reg.insert(RegisteredNode {
+                spec: tmp_spec.clone(),
+                source: kdl_raw.to_string(),
+                run_sh: run_sh_raw.to_string(),
+                run_parsed: Some(parsed_sh.clone()),
+                readme_md: String::new(),
+                has_custom_readme: false,
+                is_kdl: true,
+                is_user: !is_factory_node_id(&spec.id),
+                has_factory_default: is_factory_node_id(&spec.id),
+                is_factory_override: is_factory_node_id(&spec.id),
+                base_dir: Some(root.clone()),
+                bundle_dir: None,
+            });
+            let defs = tmp_reg.default_fields(&spec.id);
+            let sample = tmp_reg.render_bash(&spec.id, &defs, &HashMap::new());
+            crate::shfmt::check_bash_syntax(&sample)
+                .map_err(|e| format!("run.sh syntax error: {e}"))?;
+        }
+        RunShParsed::Script { .. } => {
+            crate::shfmt::check_bash_syntax(run_sh_raw)
+                .map_err(|e| format!("run.sh syntax error: {e}"))?;
+        }
+    }
+
+    let bdir = root.join(&spec.id);
+    std::fs::create_dir_all(&bdir).map_err(|e| format!("failed to create node folder: {e}"))?;
+    write_atomic_file(&bdir, "node.kdl", kdl_raw, false)?;
+    write_atomic_file(&bdir, "run.sh", run_sh_raw, true)?;
+    let env_stub = render_matrix_env_stub(&spec);
+    write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false)?;
+    if let Some(md) = readme_raw {
+        if !md.trim().is_empty() && md.len() <= 64 * 1024 {
+            write_atomic_file(&bdir, "README.md", md, false)?;
+        }
+    }
+    // Remove stale legacy flat `.kdl` / `.toml` for this id if any
+    for ext in ["kdl", "toml"] {
+        let stale = root.join(format!("{}.{ext}", spec.id));
+        if stale.is_file() {
+            let _ = std::fs::remove_file(&stale);
+        }
+    }
+    Ok((spec, bdir))
+}
+
+/// Copy-on-write materialize a node bundle on disk (generating `.matrix_env.sh` for LSP/shellcheck)
+/// so `$EDITOR` (Neovim) can edit real files with zero risk to built-in factory presets.
+pub fn materialize_node_bundle(
+    node_type: &str,
+    project_cwd: Option<&str>,
+) -> Result<BundlePathsView, String> {
+    if node_type.is_empty()
+        || node_type.len() > 64
+        || has_control_chars(node_type)
+        || sanitize_slug(node_type, "") != node_type
+    {
+        return Err("invalid node id".to_string());
+    }
+    let reg = NodeRegistry::load(project_cwd);
+    let item = reg
+        .get(node_type)
+        .ok_or_else(|| format!("node '{node_type}' not found"))?;
+    let bdir = if let Some(ref existing) = item.bundle_dir {
+        let env_stub = render_matrix_env_stub(&item.spec);
+        let _ = write_atomic_file(existing, ".matrix_env.sh", &env_stub, false);
+        existing.clone()
+    } else {
+        let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
+        let dir = root.join(&item.spec.id);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create node folder: {e}"))?;
+        write_atomic_file(&dir, "node.kdl", &item.source, false)?;
+        write_atomic_file(&dir, "run.sh", &item.run_sh, true)?;
+        let env_stub = render_matrix_env_stub(&item.spec);
+        write_atomic_file(&dir, ".matrix_env.sh", &env_stub, false)?;
+        write_atomic_file(&dir, "README.md", &item.readme_md, false)?;
+        dir
+    };
+    Ok(BundlePathsView {
+        node_type: item.spec.id.clone(),
+        dir: bdir.to_string_lossy().to_string(),
+        run_sh: bdir.join("run.sh").to_string_lossy().to_string(),
+        node_kdl: bdir.join("node.kdl").to_string_lossy().to_string(),
+        readme_md: bdir.join("README.md").to_string_lossy().to_string(),
+    })
+}
+
+/// Import an external directory containing `node.kdl` + `run.sh` (optional `README.md`) into user nodes.
+pub fn import_node_folder(
+    src_folder: &str,
+    project_cwd: Option<&str>,
+) -> Result<(NodeFileSpec, PathBuf), String> {
+    if has_control_chars(src_folder) || src_folder.trim().is_empty() {
+        return Err("invalid folder path".to_string());
+    }
+    let src = Path::new(src_folder);
+    if !src.is_dir() {
+        return Err(format!("not a directory: {src_folder}"));
+    }
+    let kdl_p = src.join("node.kdl");
+    let sh_p = src.join("run.sh");
+    if !kdl_p.is_file() || !sh_p.is_file() {
+        return Err("folder must contain both node.kdl and run.sh".to_string());
+    }
+    let raw_kdl = std::fs::read_to_string(&kdl_p).map_err(|e| format!("read node.kdl: {e}"))?;
+    let raw_sh = std::fs::read_to_string(&sh_p).map_err(|e| format!("read run.sh: {e}"))?;
+    let raw_md = std::fs::read_to_string(src.join("README.md")).ok();
+    write_user_node_bundle(&raw_kdl, &raw_sh, raw_md.as_deref(), project_cwd, false)
+}
+
 /// Save a validated custom node `.kdl` (or legacy `.toml`) atomically to user or project node directory.
 pub fn write_user_node_config(
     raw: &str,
@@ -1360,14 +1872,22 @@ pub fn write_user_node_config(
     // Render default bash and verify bash syntax via shfmt!
     let mut temp_reg = NodeRegistry::load(project_cwd);
     let is_fac = is_factory_node_id(&spec.id);
+    let run_sh = synthesize_run_sh_from_spec(&spec);
+    let parsed_sh = parse_run_sh(&spec.id, &run_sh);
+    let readme = generate_fallback_readme(&spec);
     temp_reg.insert(RegisteredNode {
         spec: spec.clone(),
         source: raw.to_string(),
+        run_sh,
+        run_parsed: Some(parsed_sh),
+        readme_md: readme,
+        has_custom_readme: false,
         is_kdl,
         is_user: !is_fac,
         has_factory_default: is_fac,
         is_factory_override: is_fac,
         base_dir: Some(dir.clone()),
+        bundle_dir: None,
     });
     let defaults = temp_reg.default_fields(&spec.id);
     let sample_bash = temp_reg.render_bash(&spec.id, &defaults, &HashMap::new());
@@ -1396,7 +1916,7 @@ pub fn write_user_node_toml(
     write_user_node_config(raw, project_cwd, project_only)
 }
 
-/// Remove any user/project `.kdl` / `.toml` override for a built-in factory node, restoring pristine defaults.
+/// Remove any user/project bundle directory or flat `.kdl` / `.toml` override for a built-in factory node.
 pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<(), String> {
     if node_type.is_empty()
         || node_type.len() > 64
@@ -1408,16 +1928,20 @@ pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<
     if !is_factory_node_id(node_type) {
         return Err(format!("'{node_type}' is not a built-in factory node"));
     }
-    for ext in ["kdl", "toml"] {
-        let filename = format!("{node_type}.{ext}");
-        if let Some(cwd) = project_cwd {
-            let p = PathBuf::from(cwd).join(".matrix").join("nodes").join(&filename);
-            if p.is_file() {
-                let _ = std::fs::remove_file(&p);
-            }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(cwd) = project_cwd {
+        roots.push(PathBuf::from(cwd).join(".matrix").join("nodes"));
+    }
+    if let Some(dir) = user_nodes_dir() {
+        roots.push(dir);
+    }
+    for root in roots {
+        let bdir = root.join(node_type);
+        if bdir.is_dir() && !bdir.is_symlink() {
+            let _ = std::fs::remove_dir_all(&bdir);
         }
-        if let Some(dir) = user_nodes_dir() {
-            let p = dir.join(&filename);
+        for ext in ["kdl", "toml"] {
+            let p = root.join(format!("{node_type}.{ext}"));
             if p.is_file() {
                 let _ = std::fs::remove_file(&p);
             }
@@ -1426,7 +1950,7 @@ pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<
     Ok(())
 }
 
-/// Safely delete a custom `.kdl` / `.toml` node file from project `.matrix/nodes/` or `~/.config/matrix/nodes/`.
+/// Safely delete a custom node bundle directory (or legacy flat `.kdl`/`.toml`) from disk.
 /// Refuses embedded factory nodes and any non-slug / traversal IDs.
 pub fn delete_user_node(node_type: &str, project_cwd: Option<&str>) -> Result<(), String> {
     if node_type.is_empty()
@@ -1440,17 +1964,21 @@ pub fn delete_user_node(node_type: &str, project_cwd: Option<&str>) -> Result<()
         return Err(format!("'{node_type}' is a built-in factory node — use Factory Reset to revert edits"));
     }
     let mut removed = false;
-    for ext in ["kdl", "toml"] {
-        let filename = format!("{node_type}.{ext}");
-        if let Some(cwd) = project_cwd {
-            let p = PathBuf::from(cwd).join(".matrix").join("nodes").join(&filename);
-            if p.is_file() {
-                std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
-                removed = true;
-            }
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(cwd) = project_cwd {
+        roots.push(PathBuf::from(cwd).join(".matrix").join("nodes"));
+    }
+    if let Some(dir) = user_nodes_dir() {
+        roots.push(dir);
+    }
+    for root in roots {
+        let bdir = root.join(node_type);
+        if bdir.is_dir() && !bdir.is_symlink() {
+            std::fs::remove_dir_all(&bdir).map_err(|e| format!("failed to delete {}: {e}", bdir.display()))?;
+            removed = true;
         }
-        if let Some(dir) = user_nodes_dir() {
-            let p = dir.join(&filename);
+        for ext in ["kdl", "toml"] {
+            let p = root.join(format!("{node_type}.{ext}"));
             if p.is_file() {
                 std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
                 removed = true;
@@ -1458,7 +1986,7 @@ pub fn delete_user_node(node_type: &str, project_cwd: Option<&str>) -> Result<()
         }
     }
     if !removed {
-        return Err(format!("no custom node file '{node_type}.kdl' found on disk"));
+        return Err(format!("no custom node '{node_type}' found on disk"));
     }
     Ok(())
 }

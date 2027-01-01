@@ -390,6 +390,50 @@ export class InspectorView extends View {
             .child(truncate(node.bash || "", 120))
         )
         .child(
+          h_flex()
+            .w_full()
+            .gap(6)
+            .when(node.node_type !== "start" && node.node_type !== "out", el =>
+              el.child(
+                div()
+                  .id(`mx-insp-workbench-${node.id}`)
+                  .flex_1()
+                  .px(9)
+                  .py(5.5)
+                  .rounded(5)
+                  .bg(alpha(CYAN, 0.14))
+                  .border(1)
+                  .border_color(alpha(CYAN, 0.55))
+                  .text_size(12)
+                  .font_weight(600)
+                  .text_color(CYAN)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (ev, cx) => {
+                    h.openFloatingEditor(node, { tab: "bash", keepOthers: Boolean(ev?.modifiers?.shift) }, cx);
+                  })
+                  .child("✎ Edit run.sh · node.kdl")
+              )
+            )
+            .child(
+              div()
+                .id(`mx-insp-help-${node.id}`)
+                .px(9)
+                .py(5.5)
+                .rounded(5)
+                .bg(INPUT_BG)
+                .border(1)
+                .border_color(BORDER)
+                .text_size(12)
+                .font_weight(600)
+                .text_color(FG)
+                .cursor_pointer()
+                .on_mouse_down("left", (_ev, cx) => {
+                  h.openFloatingEditor(node, { tab: "help" }, cx);
+                })
+                .child("? Help")
+            )
+        )
+        .child(
           div()
             .text_size(12)
             .text_color(byp ? AMBER : node.unrouted ? MUTED : DIM)
@@ -2159,7 +2203,29 @@ export class InspectorView extends View {
         .gap(5)
         .child(div().text_size(13).font_weight(700).text_color(RED).child(`Diagnostics (${probs.length})`));
       for (let i = 0; i < Math.min(4, probs.length); i++) {
-        pbox.child(div().text_size(12.5).text_color(FG).child(truncate(probs[i].message, 90)));
+        const pr = probs[i];
+        const canJump = pr.node_id != null;
+        pbox.child(
+          h_flex()
+            .id(`mx-diag-${i}`)
+            .w_full()
+            .px(6)
+            .py(3)
+            .rounded(4)
+            .items_center()
+            .justify_between()
+            .gap(6)
+            .bg(canJump ? alpha(RED, 0.14) : "#00000000")
+            .when(canJump, el =>
+              el.cursor_pointer().on_mouse_down("left", (_e, cx) => {
+                h.jumpToNodeError(pr, cx);
+              })
+            )
+            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(FG).child(truncate(pr.message, 84)))
+            .when(canJump, el =>
+              el.child(div().flex_none().text_size(10.5).font_weight(700).text_color(AMBER).child("Jump ✎"))
+            )
+        );
       }
       items.push(pbox);
     }

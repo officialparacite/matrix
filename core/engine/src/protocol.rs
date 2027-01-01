@@ -271,6 +271,28 @@ pub enum MatrixCommand {
         #[serde(default)]
         project_only: bool,
     },
+    /// Save a directory-per-node bundle (`node.kdl` + `run.sh` + optional `README.md` + auto `.matrix_env.sh`).
+    SaveNodeBundle {
+        node_type: String,
+        kdl_source: String,
+        run_sh: String,
+        #[serde(default)]
+        readme_md: Option<String>,
+        #[serde(default)]
+        project_only: bool,
+    },
+    /// Copy-on-write materialize a node bundle on disk so `$EDITOR` (Neovim) can edit real files with LSP.
+    MaterializeNodeBundle {
+        node_type: String,
+    },
+    /// Reload disk node bundles (`node.kdl` / `run.sh` / `README.md`) after external `$EDITOR` `:w` saves.
+    ReloadNodeBundles,
+    /// Import an external directory containing `node.kdl` + `run.sh` (dragged from Files sidebar) and spawn it!
+    ImportNodeFolder {
+        folder_path: String,
+        gx: i32,
+        gy: i32,
+    },
     DuplicateFactoryNode {
         node_type: String,
     },
@@ -438,6 +460,12 @@ pub struct NodeView {
     pub is_factory_override: bool,
     #[serde(default)]
     pub kdl_source: String,
+    #[serde(default)]
+    pub run_sh: String,
+    #[serde(default)]
+    pub readme_md: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_dir: Option<String>,
     pub toml_source: String,
 }
 
@@ -507,6 +535,12 @@ pub struct PaletteNodeView {
     pub is_factory_override: bool,
     #[serde(default)]
     pub kdl_source: String,
+    #[serde(default)]
+    pub run_sh: String,
+    #[serde(default)]
+    pub readme_md: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle_dir: Option<String>,
     pub toml_source: String,
 }
 
@@ -652,6 +686,15 @@ pub struct SubGridView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BundlePathsView {
+    pub node_type: String,
+    pub dir: String,
+    pub run_sh: String,
+    pub node_kdl: String,
+    pub readme_md: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphView {
     pub rev: u64,
     #[serde(default)]
@@ -681,6 +724,12 @@ pub struct GraphView {
     pub subgrid: Option<SubGridView>,
     #[serde(default)]
     pub starter_kdl: String,
+    #[serde(default)]
+    pub starter_run_sh: String,
+    #[serde(default)]
+    pub starter_readme_md: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub materialized_bundle: Option<BundlePathsView>,
     pub can_undo: bool,
     pub can_redo: bool,
 }

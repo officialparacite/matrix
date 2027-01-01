@@ -8,8 +8,6 @@ node "probe" name="Tap" family="io" effect="pure" summary="Live stream tap" resi
     out "status" kind="status" help="upstream exit status"
   }
 
-  bash run="cat"
-
   layout display="tap" badge="live tap" {
     tap
   }

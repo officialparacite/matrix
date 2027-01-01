@@ -371,14 +371,14 @@ export class PaletteView extends View {
               .text_size(10.5)
               .font_weight(700)
               .text_color(PINK)
-              .child(".kdl")
+              .child("sh+kdl")
           )
       )
       .child(
         div()
           .text_size(11.5)
           .text_color(MUTED)
-          .child("Design custom bash nodes & UI layouts")
+          .child("Folder bundle: run.sh + node.kdl")
       )
       .child(
         div()
@@ -387,7 +387,7 @@ export class PaletteView extends View {
           .text_size(10.5)
           .font_weight(600)
           .text_color(PINK)
-          .child("row · toggle · stepper · tap →")
+          .child("✎ workbench · $EDITOR · .matrix_env.sh →")
       );
   }
 
