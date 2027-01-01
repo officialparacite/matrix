@@ -86,6 +86,10 @@ pub enum MatrixCommand {
         /// start wrapped in a single Script node that the user can Split/Zoom into.
         #[serde(default)]
         start_collapsed: bool,
+        /// When true, resume an existing saved session for this `(session_id, mode, cwd, cmd)`
+        /// instead of overwriting the user's graph layout from raw bash.
+        #[serde(default)]
+        resume: bool,
     },
     GetView,
     DropNodeOnCanvas {
@@ -601,6 +605,8 @@ pub struct ScratchInfo {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunResult {
     pub rev: u64,
+    #[serde(default)]
+    pub data_rev: u64,
     pub cmd: String,
     pub exit_code: i32,
     pub duration_ms: u64,

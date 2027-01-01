@@ -27,6 +27,7 @@ mod tests {
             mode: SessionMode::Block,
             title: "test".into(),
             cwd: "/tmp".into(),
+            origin_cmd: None,
             file: None,
             spool_path: None,
             edited_stage: false,
@@ -778,6 +779,7 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
                 spool_path: None,
                 edited_stage: false,
                 start_collapsed: false,
+                resume: false,
             },
         )
         .unwrap();
@@ -904,12 +906,45 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
                 spool_path: None,
                 edited_stage: false,
                 start_collapsed: false,
+                resume: false,
             },
         )
         .unwrap();
         assert_eq!(vb.bash, "cat a.log | grep -i error");
         assert!(vb.nodes.iter().any(|n| n.node_type == "start" && n.name == "IN"));
         assert!(vb.nodes.iter().any(|n| n.node_type == "out" && n.name == "OUT"));
+
+        // 6. Disconnecting `OUT` clears emitted bash, and re-opening with `resume: true` preserves
+        //    the disconnected graph (never auto-rewiring!) until explicit `CloseSession` (Discard)!
+        let out_wire_id = vb
+            .wires
+            .iter()
+            .find(|w| vb.nodes.iter().any(|n| n.id == w.to_node && n.node_type == "out"))
+            .unwrap()
+            .id;
+        let vb_disc = crate::ops::dispatch_command(
+            &bsid,
+            MatrixCommand::DisconnectWire { wire_id: out_wire_id },
+        )
+        .unwrap();
+        assert_eq!(vb_disc.bash, "", "disconnecting OUT must omit unrouted chain from bash");
+        let vb_resumed = crate::ops::dispatch_command(
+            &bsid,
+            MatrixCommand::OpenSession {
+                session_id: bsid.clone(),
+                mode: SessionMode::Block,
+                cwd: "/tmp".into(),
+                cmd: Some("cat a.log | grep -i error".into()),
+                file: None,
+                spool_path: None,
+                edited_stage: false,
+                start_collapsed: false,
+                resume: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(vb_resumed.bash, "", "resumed session must keep OUT disconnected!");
+        assert!(!vb_resumed.wires.iter().any(|w| w.id == out_wire_id));
 
         crate::session::delete_session(&sid);
         crate::session::delete_session(&bsid);

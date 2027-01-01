@@ -29,8 +29,29 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             spool_path,
             edited_stage,
             start_collapsed,
+            resume,
         } => {
             let reg = NodeRegistry::load(Some(&cwd));
+            if resume {
+                if let Ok(mut existing) = load_session(&sid) {
+                    let same_origin = existing.mode == mode
+                        && existing.cwd == cwd
+                        && existing.file == file
+                        && (mode != SessionMode::Block || existing.origin_cmd == cmd);
+                    if same_origin {
+                        if let Some(sp) = spool_path {
+                            existing.spool_path = Some(sp);
+                        }
+                        let bash = fold_full_bash(&existing, &reg);
+                        if !bash.trim().is_empty() {
+                            existing.scratch = write_scratch_script(&existing.title, &bash).ok();
+                        }
+                        let _ = save_session(&existing);
+                        return Ok(build_view(&existing, &reg, Vec::new()));
+                    }
+                }
+            }
+            let origin_cmd = cmd.clone();
             let (title, raw_bash) = if let Some(ref f) = file {
                 let text = std::fs::read_to_string(f)
                     .map_err(|e| format!("failed to read {f}: {e}"))?;
@@ -206,6 +227,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 mode,
                 title,
                 cwd,
+                origin_cmd,
                 file,
                 spool_path,
                 edited_stage,
@@ -1104,7 +1126,15 @@ pub fn apply_in_memory(
             } else {
                 fold_full_bash(sess, reg)
             };
-            let res = run_full_graph_in_matrix(&bash, &sess.cwd, sess.last_run.as_ref(), sess.rev + 1);
+            let has_out_sink = sess.graph.nodes.iter().any(|n| n.node_type == "out");
+            let res = run_full_graph_in_matrix(
+                &bash,
+                &sess.cwd,
+                sess.last_run.as_ref(),
+                sess.rev + 1,
+                sess.data_rev + 1,
+                has_out_sink,
+            );
             sess.last_run = Some(res);
         }
 
@@ -2353,7 +2383,12 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
         sp_path,
         &ctx_vars,
     );
-    if sess.last_run.as_ref().map(|r| r.rev == sess.rev).unwrap_or(false) {
+    if sess
+        .last_run
+        .as_ref()
+        .map(|r| if r.data_rev > 0 { r.data_rev == sess.data_rev } else { r.rev == sess.rev })
+        .unwrap_or(false)
+    {
         for ef in &mut effects {
             ef.executed = true;
         }
@@ -2603,7 +2638,11 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
             let resizable = spec.map(|sp| sp.ui.resizable).unwrap_or(false) || n.node_type == "probe";
             let is_pure_override = (n.node_type == "script" || n.node_type == "block")
                 && n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
-            let ran_fresh = sess.last_run.as_ref().map(|r| r.rev == sess.rev).unwrap_or(false);
+            let ran_fresh = sess
+                .last_run
+                .as_ref()
+                .map(|r| if r.data_rev > 0 { r.data_rev == sess.data_rev } else { r.rev == sess.rev })
+                .unwrap_or(false);
             let needs_trigger = !n.bypassed
                 && !ran_fresh
                 && !has_spool

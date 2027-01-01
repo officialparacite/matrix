@@ -1763,31 +1763,89 @@ export class InspectorView extends View {
     const guard = g?.guard_rail;
     const probs = g?.problems || [];
     const nodes = g?.nodes || [];
+    const wires = g?.wires || [];
     const scopes = g?.scopes || {};
     const lastRun = g?.last_run || null;
 
     const items = [];
 
-    // Prefer Soloed node when Solo (`s`) is active, else `Out` sink, else `Tap`, else rightmost active node!
+    // Strict Bitwig Audio-Out rule for Inspector LIVE OUTPUT:
+    //   1. If Solo (`s`) is active -> inspect Soloed node.
+    //   2. If >= 1 `OUT` node exists on canvas -> ONLY show output routed into `OUT`
+    //      (combining multiple `OUT` nodes top-to-bottom; NEVER leak unrouted nodes!).
+    //   3. Otherwise (no `OUT` node) -> fall back to Tap or rightmost active node.
     const soloNode = g?.solo_node_id != null ? nodes.find(n => n.id === g.solo_node_id) : null;
-    let monitorNode = soloNode
-      || nodes.find(n => n.node_type === "out" && (scopes[n.id] || scopes[String(n.id)])?.out_lines > 0)
-      || nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
-    if (!monitorNode) {
-      let bestX = -Infinity;
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        const sc = scopes[n.id] || scopes[String(n.id)];
-        if (sc && (sc.out_lines > 0 || (sc.stderr_head || []).length > 0 || sc.exit_code != null)) {
-          if (n.gx >= bestX) {
-            bestX = n.gx;
-            monitorNode = n;
+    const outNodes = nodes
+      .filter(n => n.node_type === "out")
+      .sort((a, b) => (a.gy - b.gy) || (a.gx - b.gx) || (a.id - b.id));
+    const hasOut = outNodes.length > 0;
+    const anyOutWired = hasOut && outNodes.some(o => wires.some(w => w.to_node === o.id));
+
+    let monitorNode = soloNode;
+    let monScope = soloNode ? (scopes[soloNode.id] || scopes[String(soloNode.id)]) : null;
+
+    if (!soloNode && hasOut) {
+      monitorNode = outNodes[0];
+      if (anyOutWired) {
+        const combOut = [];
+        const combErr = [];
+        let totLines = 0;
+        let totBytes = 0;
+        let totMs = 0;
+        let code = null;
+        for (let i = 0; i < outNodes.length; i++) {
+          const sc = scopes[outNodes[i].id] || scopes[String(outNodes[i].id)];
+          if (!sc) continue;
+          if (sc.out_head?.length) combOut.push(...sc.out_head);
+          if (sc.stderr_head?.length) combErr.push(...sc.stderr_head);
+          totLines += sc.out_lines || 0;
+          totBytes += sc.out_bytes || 0;
+          if (sc.duration_ms != null) totMs += sc.duration_ms;
+          if (sc.exit_code != null) code = sc.exit_code;
+        }
+        monScope = {
+          out_head: combOut.slice(0, 250),
+          stderr_head: combErr.slice(0, 80),
+          out_lines: totLines,
+          out_bytes: totBytes,
+          exit_code: code,
+          duration_ms: totMs,
+          status_text: totLines > 0 ? `stdout · ${totLines} ln` : "OUT wired (0 lines)",
+        };
+      } else {
+        monScope = {
+          out_head: [],
+          stderr_head: [],
+          out_lines: 0,
+          out_bytes: 0,
+          exit_code: null,
+          duration_ms: null,
+          status_text: "Nothing wired to OUT — connect a stream to emit container output.",
+        };
+      }
+    } else if (!soloNode) {
+      monitorNode = nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
+      if (!monitorNode) {
+        let bestX = -Infinity;
+        for (let i = 0; i < nodes.length; i++) {
+          const n = nodes[i];
+          const sc = scopes[n.id] || scopes[String(n.id)];
+          if (sc && (sc.out_lines > 0 || (sc.stderr_head || []).length > 0 || sc.exit_code != null)) {
+            if (n.gx >= bestX) {
+              bestX = n.gx;
+              monitorNode = n;
+            }
           }
         }
       }
+      monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
     }
-    const monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
-    const useRun = Boolean(lastRun && (!soloNode || (lastRun.rev || 0) >= (g?.rev || 0)));
+
+    // Only show `RUN OUTPUT` while it matches the current graph's `data_rev`
+    // (disconnecting `OUT` or editing any node immediately clears stale Run Output!)
+    const curDataRev = g?.data_rev ?? g?.rev ?? 0;
+    const runDataRev = lastRun ? (lastRun.data_rev || lastRun.rev || 0) : 0;
+    const useRun = Boolean(lastRun && !soloNode && runDataRev >= curDataRev);
     const effects = g?.effects || [];
     const outTab = h.liveOutTab || "output";
     const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
@@ -1802,6 +1860,7 @@ export class InspectorView extends View {
     const exitCode = useRun ? lastRun.exit_code : monScope?.exit_code;
     const durMs = useRun ? lastRun.duration_ms : monScope?.duration_ms;
 
+    const hasLiveOutput = Boolean(useRun || (monScope && (monScope.out_lines > 0 || (monScope.stderr_head || []).length > 0)));
     const liveCard = v_flex()
       .w_full()
       .flex_none()
@@ -1809,7 +1868,7 @@ export class InspectorView extends View {
       .rounded(9)
       .bg(CARD_BG)
       .border(1)
-      .border_color(activeErr ? alpha(RED, 0.55) : (useRun || monScope) ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
+      .border_color(activeErr ? alpha(RED, 0.55) : hasLiveOutput ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
       .gap(7)
       .child(
         h_flex()
@@ -1823,7 +1882,7 @@ export class InspectorView extends View {
               .overflow_hidden()
               .items_center()
               .gap(6)
-              .child(div().w(8).h(8).flex_none().rounded_full().bg(activeErr ? RED : (useRun || monScope) ? GREEN : DIM))
+              .child(div().w(8).h(8).flex_none().rounded_full().bg(activeErr ? RED : hasLiveOutput ? GREEN : DIM))
               .child(div().flex_none().text_size(12.5).font_weight(700).text_color(CYAN).child(useRun ? "RUN OUTPUT" : "LIVE OUTPUT"))
               .when(!useRun && Boolean(monitorNode), el =>
                 el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(MUTED).child(`(${safeText(monitorNode.name)})`))

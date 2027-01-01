@@ -92,6 +92,7 @@ fn run_open(args: &[String]) -> Result<String, String> {
             spool_path: None,
             edited_stage: false,
             start_collapsed: collapsed,
+            resume: false,
         },
     )?;
     matrix_engine::session::delete_session(&sid);
@@ -107,6 +108,7 @@ fn run_parse_line(args: &[String]) -> Result<String, String> {
         mode: SessionMode::Scratch,
         title: "preview".into(),
         cwd: ".".into(),
+        origin_cmd: None,
         file: None,
         spool_path: None,
         edited_stage: false,

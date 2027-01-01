@@ -48,6 +48,8 @@ pub struct SessionData {
     pub mode: SessionMode,
     pub title: String,
     pub cwd: String,
+    #[serde(default)]
+    pub origin_cmd: Option<String>,
     pub file: Option<String>,
     pub spool_path: Option<String>,
     pub edited_stage: bool,

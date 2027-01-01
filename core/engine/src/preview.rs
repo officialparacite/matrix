@@ -766,16 +766,23 @@ pub fn run_full_graph_in_matrix(
     cwd: &str,
     prev: Option<&RunResult>,
     rev: u64,
+    data_rev: u64,
+    has_out_sink: bool,
 ) -> RunResult {
     let trimmed = bash.trim();
     if trimmed.is_empty() {
         return RunResult {
             rev,
+            data_rev,
             cmd: String::new(),
             exit_code: 0,
             duration_ms: 0,
             stdout_lines: Vec::new(),
-            stderr_lines: vec!["(nothing to run — add a module first)".into()],
+            stderr_lines: vec![if has_out_sink {
+                "Nothing wired to OUT — wire a node into OUT to emit output.".into()
+            } else {
+                "(nothing to run — add a module first)".into()
+            }],
             total_stdout_lines: 0,
             total_bytes: 0,
             diff_added: 0,
@@ -796,6 +803,7 @@ pub fn run_full_graph_in_matrix(
             };
             RunResult {
                 rev,
+                data_rev,
                 cmd: trimmed.to_string(),
                 exit_code: code,
                 duration_ms: ms,
@@ -810,6 +818,7 @@ pub fn run_full_graph_in_matrix(
         }
         Err(msg) => RunResult {
             rev,
+            data_rev,
             cmd: trimmed.to_string(),
             exit_code: 124,
             duration_ms: RUN_IN_MATRIX_TIMEOUT_MS,

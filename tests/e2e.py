@@ -298,6 +298,13 @@ def test_start_out_routing_ansi_and_paths(tmp):
     out_sc = v["scopes"][str(out1)]
     assert out_sc["out_head"] == ["drwxr-xr-x - paracite 31 Dec 05:22 Desktop_Full_Directory_Name_Verified"], out_sc
 
+    # Disconnect OUT -> bash becomes empty, and re-opening with `resume: True` preserves disconnected graph!
+    w_out = next(w["id"] for w in v["wires"] if w["to_node"] == out1)
+    v_disc = run_cmd(sid, {"op": "disconnect_wire", "wire_id": w_out})
+    assert v_disc["bash"] == "", v_disc["bash"]
+    v_res = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp, "resume": True})
+    assert v_res["bash"] == "" and not any(w["to_node"] == out1 for w in v_res["wires"]), v_res["wires"]
+
     # `matrix-core paths` suggests files & folders cleanly
     os.makedirs(os.path.join(tmp, "subdir"), exist_ok=True)
     with open(os.path.join(tmp, "subdir", "nested.log"), "w") as f:

@@ -348,6 +348,7 @@ export default class MatrixView extends View {
       spool_path: req.spoolPath || null,
       edited_stage: Boolean(req.editedStage),
       start_collapsed: Boolean(req.startCollapsed),
+      resume: true,
     };
     this.dispatchCmd(openCmd, cx, view => {
       this.openedRev = Number(view?.rev || 0);
@@ -695,6 +696,20 @@ export default class MatrixView extends View {
       this.notifyAll(cx);
       return;
     }
+    if (msg.action === "disconnect_to_node" && msg.node_id != null) {
+      const targetId = Number(msg.node_id);
+      const wires = (this.graph?.wires || []).filter(w => w.to_node === targetId);
+      for (const w of wires) {
+        await this.dispatchCmdAwait({ op: "disconnect_wire", wire_id: w.id }, cx);
+      }
+      if (msg.fit) this.fitView();
+      this.notifyAll(cx);
+      return;
+    }
+    if (msg.action === "close_keep") {
+      this.closeKeepSession(cx);
+      return;
+    }
     if (msg.action === "done") {
       this.finishAndClose(Boolean(msg.run), cx);
     }
@@ -704,7 +719,7 @@ export default class MatrixView extends View {
 
   isDirty() {
     if (!this.graph) return false;
-    return Boolean((this.graph.rev || 0) > (this.openedRev || 0) || this.graph.can_undo);
+    return Boolean((this.graph.rev || 0) > (this.openedRev || 0));
   }
 
   requestClose(cx) {
@@ -713,7 +728,7 @@ export default class MatrixView extends View {
       else this.commitActiveTextEdit(cx);
     }
     if (!this.isDirty()) {
-      this.discardAndClose(cx);
+      this.closeKeepSession(cx);
       return;
     }
     this.closeModal = {
@@ -731,12 +746,30 @@ export default class MatrixView extends View {
     this.notifyOverlayOnly(cx);
   }
 
-  discardAndClose(cx) {
+  closeKeepSession(cx) {
     this.closeModal = null;
     this.clearGlobalHints();
     this.cancelActiveTextEdit(cx, true);
     try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
     try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+  }
+
+  discardAndClose(cx) {
+    const sid = this.sessionId;
+    this.closeModal = null;
+    this.clearGlobalHints();
+    this.cancelActiveTextEdit(cx, true);
+    if (!sid) {
+      this.closeKeepSession(cx);
+      return;
+    }
+    // Explicit Discard deletes the saved session BEFORE closing so re-opening starts fresh with zero race!
+    cx.spawn(async c => {
+      try {
+        await exec(matrixBin(), ["cmd", "--session", sid, "--json", JSON.stringify({ op: "close_session" })]);
+      } catch (_) {}
+      this.closeKeepSession(c);
+    });
   }
 
   finishAndClose(runNow, cx) {
@@ -920,7 +953,9 @@ export default class MatrixView extends View {
     const lr = this.graph?.last_run;
     if (lr) {
       const ok = lr.exit_code === 0;
-      const stale = (lr.rev || 0) < (this.graph?.rev || 0) ? " (edited since run)" : "";
+      const curDataRev = this.graph?.data_rev ?? this.graph?.rev ?? 0;
+      const runDataRev = lr.data_rev || lr.rev || 0;
+      const stale = runDataRev < curDataRev ? " (edited since run)" : "";
       const errCnt = (lr.stderr_lines || []).length;
       const detail = ok
         ? `exit 0 · ${lr.total_stdout_lines} lines (${lr.duration_ms}ms)`
@@ -3333,7 +3368,9 @@ export default class MatrixView extends View {
           .child(
             (() => {
               const lr = g?.last_run || null;
-              const runOk = lr ? lr.exit_code === 0 : null;
+              const curDataRev = g?.data_rev ?? g?.rev ?? 0;
+              const lrFresh = Boolean(lr && (lr.data_rev || lr.rev || 0) >= curDataRev);
+              const runOk = lrFresh ? lr.exit_code === 0 : null;
               const runCol = this.runHereConfirm
                 ? ORANGE
                 : runOk === true
