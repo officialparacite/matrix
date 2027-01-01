@@ -7,7 +7,7 @@ import { h_flex, v_flex, Input, Editor, ScrollHandle, Scrollbar } from "gpui-bas
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, VIOLET, PINK,
-  EFFECT_META, sigColor, familyColor, alpha, clamp, formatBytes, safeText, truncate,
+  EFFECT_META, sigColor, familyColor, alpha, clamp, evalVisibleWhen, formatBytes, safeText, truncate,
 } from "./theme.js";
 
 export class InspectorView extends View {
@@ -777,9 +777,32 @@ export class InspectorView extends View {
       items.push(subBox);
     }
 
+    if (Array.isArray(node.missing_bins) && node.missing_bins.length > 0) {
+      items.push(
+        v_flex()
+          .w_full()
+          .flex_none()
+          .p(10)
+          .rounded(8)
+          .bg(alpha(RED, 0.14))
+          .border(1)
+          .border_color(RED)
+          .gap(4)
+          .child(div().text_size(12).font_weight(700).text_color(RED).child(`MISSING DEPENDENC${node.missing_bins.length === 1 ? "Y" : "IES"}`))
+          .child(
+            div()
+              .text_size(12)
+              .text_color(WHITE)
+              .child(`Required binary not found on PATH: ${node.missing_bins.join(", ")}`)
+          )
+      );
+    }
+
     if (ctrls.length > 0) {
+      const fieldValues = new Map(ctrls.map(c => [c.field, c.value]));
       const box = v_flex().w_full().flex_none().gap(9);
       for (let i = 0; i < ctrls.length; i++) {
+        if (ctrls[i].visible_when && !evalVisibleWhen(ctrls[i].visible_when, fieldValues)) continue;
         box.child(this.renderControlEditor(node, ctrls[i], famCol));
       }
       items.push(box);

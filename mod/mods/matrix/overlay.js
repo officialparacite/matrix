@@ -1457,13 +1457,13 @@ export class OverlayView extends View {
         div()
           .id(`mx-fe-tab-${fi}-${tid}`)
           .flex_none()
-          .px(8)
-          .py(3)
+          .px(6.5)
+          .py(2.5)
           .rounded(4)
           .bg(active ? alpha(accent, 0.24) : "#00000000")
           .border(1)
           .border_color(active ? accent : BORDER_SUBTLE)
-          .text_size(11.5)
+          .text_size(11)
           .font_weight(active ? 700 : 500)
           .text_color(active ? WHITE : MUTED)
           .cursor_pointer()
@@ -1477,13 +1477,13 @@ export class OverlayView extends View {
         div()
           .id(`mx-fe-${aid}-${fi}`)
           .flex_none()
-          .px(6.5)
-          .py(3)
+          .px(5)
+          .py(2.5)
           .rounded(4)
           .bg(active ? alpha(col, 0.24) : INPUT_BG)
           .border(1)
           .border_color(active ? col : BORDER_SUBTLE)
-          .text_size(11)
+          .text_size(10.5)
           .font_weight(600)
           .text_color(active ? WHITE : col)
           .cursor_pointer()
@@ -1530,6 +1530,9 @@ export class OverlayView extends View {
             .flex_none()
             .items_center()
             .gap(4)
+            .when(ed.tab !== "help", el =>
+              el.child(miniAction("find", "Find", ed.findOpen, AMBER, (_e, cx) => h.toggleFloatingEditorFind(ed.key, cx)))
+            )
             .child(miniAction("focus", "Focus", false, SKY, (_e, cx) => h.focusFloatingEditor(ed.key, cx)))
             .child(miniAction("split", "Split", ed.split, CYAN, (_e, cx) => h.toggleFloatingEditorSplit(ed.key, cx)))
             .when(ed.tab !== "help", el =>
@@ -1543,26 +1546,240 @@ export class OverlayView extends View {
             .child(miniAction("close", "×", false, MUTED, (_e, cx) => h.closeFloatingEditor(ed.key, cx)))
         );
 
-      // Interactive $VAR chips strip above `run.sh`
+      // UI-Driven Basic Code Editing Toolbar + Context Insertion Chips (`+$VAR` for run.sh, `+widget` for node.kdl)
       const showBash = ed.split || ed.tab === "bash";
       const showKdl = ed.split || ed.tab === "kdl";
       const showHelp = !ed.split && ed.tab === "help";
-      const chips = showBash ? h.parseVarChipsFromKdl(ed) : [];
+      const activeKind = ed.split ? (ed.activePane === "kdl" ? "kdl" : "bash") : (ed.tab === "kdl" ? "kdl" : "bash");
+      const chips = !showHelp && activeKind === "bash" ? h.parseVarChipsFromKdl(ed) : [];
 
-      const chipBar = showBash
+      const editBtn = (bid, label, onClick, col = FG) =>
+        div()
+          .id(`mx-fe-ed-${fi}-${bid}`)
+          .flex_none()
+          .px(5.5)
+          .py(1.5)
+          .rounded(3.5)
+          .bg(INPUT_BG)
+          .border(1)
+          .border_color(BORDER_SUBTLE)
+          .text_size(10.5)
+          .font_weight(600)
+          .text_color(col)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            onClick(cx);
+          })
+          .child(label);
+
+      const histBucket = ed.history ? (activeKind === "kdl" ? ed.history.kdl : ed.history.bash) : null;
+      const canUndoEd = Boolean(histBucket?.undo?.length);
+      const canRedoEd = Boolean(histBucket?.redo?.length);
+      const editorToolbar = !showHelp
+        ? h_flex()
+            .w_full()
+            .flex_none()
+            .px(8)
+            .py(3.5)
+            .gap(4)
+            .items_center()
+            .justify_between()
+            .overflow_hidden()
+            .bg("#08130e")
+            .border_b(1)
+            .border_color(BORDER_SUBTLE)
+            .child(
+              h_flex()
+                .flex_none()
+                .items_center()
+                .gap(3.5)
+                .child(div().flex_none().text_size(10).font_weight(700).text_color(activeKind === "kdl" ? PINK : CYAN).child(activeKind === "kdl" ? "KDL" : "SH"))
+                .child(editBtn("undo", "Undo", cx => h.floatingEditorEditLines(ed.key, "undo", cx), canUndoEd ? FG : DIM))
+                .child(editBtn("redo", "Redo", cx => h.floatingEditorEditLines(ed.key, "redo", cx), canRedoEd ? FG : DIM))
+                .child(editBtn("cmt", activeKind === "kdl" ? "//" : "#", cx => h.floatingEditorEditLines(ed.key, "comment", cx), MUTED))
+                .child(editBtn("out", "←", cx => h.floatingEditorEditLines(ed.key, "outdent", cx), MUTED))
+                .child(editBtn("ind", "→", cx => h.floatingEditorEditLines(ed.key, "indent", cx), MUTED))
+                .child(editBtn("mup", "↑", cx => h.floatingEditorEditLines(ed.key, "move_up", cx), MUTED))
+                .child(editBtn("mdn", "↓", cx => h.floatingEditorEditLines(ed.key, "move_down", cx), MUTED))
+                .child(editBtn("dup", "Dup", cx => h.floatingEditorEditLines(ed.key, "duplicate", cx), MUTED))
+                .child(editBtn("all", "All", cx => h.floatingEditorEditLines(ed.key, "select_all", cx), MUTED))
+            )
+            .child(
+              div()
+                .flex_none()
+                .text_size(10)
+                .text_color(DIM)
+                .child(ed.split ? `editing ${activeKind === "kdl" ? "node.kdl" : "run.sh"}` : "wheel scrolls")
+            )
+        : null;
+
+      // Slide-down UI Find & Replace bar
+      const findBar = !showHelp && ed.findOpen
         ? (() => {
+            const matches = h.computeFloatingEditorMatches(ed);
+            const mCount = matches.length;
+            const mCur = mCount > 0 ? clamp(ed.findIdx || 0, 0, mCount - 1) : 0;
+            const fToggle = (tid, label, active, onClick) =>
+              div()
+                .id(`mx-fe-ft-${fi}-${tid}`)
+                .flex_none()
+                .px(5)
+                .py(1.5)
+                .rounded(3.5)
+                .bg(active ? alpha(AMBER, 0.24) : INPUT_BG)
+                .border(1)
+                .border_color(active ? AMBER : BORDER_SUBTLE)
+                .text_size(10.5)
+                .font_weight(700)
+                .text_color(active ? WHITE : MUTED)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => {
+                  cx.stop_propagation();
+                  onClick(cx);
+                })
+                .child(label);
+
+            return v_flex()
+              .id(`mx-fe-findbar-${fi}`)
+              .w_full()
+              .flex_none()
+              .px(8)
+              .py(5)
+              .gap(4)
+              .bg("#0b1913")
+              .border_b(1)
+              .border_color(alpha(AMBER, 0.45))
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(5)
+                  .items_center()
+                  .child(div().w(34).flex_none().text_size(10.5).font_weight(700).text_color(AMBER).child("Find"))
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .h(26)
+                      .px(6)
+                      .rounded(4)
+                      .bg(INPUT_BG)
+                      .border(1)
+                      .border_color(ed.findFocused ? CYAN : BORDER)
+                      .flex()
+                      .items_center()
+                      .overflow_hidden()
+                      .when(Boolean(ed.findState), el => el.child(Input.new(ed.findState).w_full().text_size(11.5)))
+                  )
+                  .child(fToggle("case", "Aa", ed.findCase, cx => { ed.findCase = !ed.findCase; ed.findIdx = 0; h.notifyOverlayOnly(cx); }))
+                  .child(fToggle("re", ".*", ed.findRegex, cx => { ed.findRegex = !ed.findRegex; ed.findIdx = 0; h.notifyOverlayOnly(cx); }))
+                  .child(
+                    div()
+                      .flex_none()
+                      .px(5)
+                      .py(1.5)
+                      .rounded(3)
+                      .bg(alpha(mCount > 0 ? AMBER : ed.findQuery ? RED : DIM, 0.16))
+                      .text_size(10.5)
+                      .font_weight(700)
+                      .text_color(mCount > 0 ? AMBER : ed.findQuery ? RED : DIM)
+                      .child(ed.findQuery ? (mCount > 0 ? `${mCur + 1}/${mCount}` : "0") : "—")
+                  )
+                  .child(fToggle("prev", "↑", false, cx => h.jumpFloatingEditorMatch(ed.key, -1, cx)))
+                  .child(fToggle("next", "↓", false, cx => h.jumpFloatingEditorMatch(ed.key, 1, cx)))
+                  .child(fToggle("x", "×", false, cx => h.toggleFloatingEditorFind(ed.key, cx, false)))
+              )
+              .child(
+                h_flex()
+                  .w_full()
+                  .gap(5)
+                  .items_center()
+                  .child(div().w(34).flex_none().text_size(10.5).font_weight(700).text_color(MUTED).child("Repl"))
+                  .child(
+                    div()
+                      .flex_1()
+                      .min_w(0)
+                      .h(26)
+                      .px(6)
+                      .rounded(4)
+                      .bg(INPUT_BG)
+                      .border(1)
+                      .border_color(ed.replaceFocused ? CYAN : BORDER)
+                      .flex()
+                      .items_center()
+                      .overflow_hidden()
+                      .when(Boolean(ed.replaceState), el => el.child(Input.new(ed.replaceState).w_full().text_size(11.5)))
+                  )
+                  .child(fToggle("r1", "Replace", false, cx => h.replaceFloatingEditorMatch(ed.key, false, cx)))
+                  .child(fToggle("rall", "All", false, cx => h.replaceFloatingEditorMatch(ed.key, true, cx)))
+              );
+          })()
+        : null;
+
+      // Context-aware insertion chips (`+$VAR` for `run.sh`, `+widget` chips for `node.kdl`!)
+      const chipBar = !showHelp
+        ? (() => {
+            if (activeKind === "kdl") {
+              const kdlChips = [
+                ["text", "+text"],
+                ["toggle", "+toggle"],
+                ["number", "+number"],
+                ["dropdown", "+dropdown"],
+                ["path", "+path"],
+                ["code", "+code"],
+                ["section", "+section"],
+                ["preview", "+preview"],
+                ["port", "+port"],
+              ];
+              const row = h_flex()
+                .w_full()
+                .flex_none()
+                .px(8)
+                .py(3.5)
+                .gap(4)
+                .items_center()
+                .overflow_hidden()
+                .bg("#08120e")
+                .border_b(1)
+                .border_color(BORDER_SUBTLE)
+                .child(div().flex_none().text_size(10).font_weight(700).text_color(PINK).child("ADD UI:"));
+              for (let ci = 0; ci < kdlChips.length; ci++) {
+                const [ck, cl] = kdlChips[ci];
+                row.child(
+                  div()
+                    .id(`mx-fe-kchip-${fi}-${ck}`)
+                    .flex_none()
+                    .px(5.5)
+                    .py(1.5)
+                    .rounded(4)
+                    .bg(alpha(PINK, 0.12))
+                    .border(1)
+                    .border_color(alpha(PINK, 0.42))
+                    .text_size(10)
+                    .font_weight(600)
+                    .text_color(PINK)
+                    .cursor_pointer()
+                    .on_mouse_down("left", (_e, cx) => {
+                      cx.stop_propagation();
+                      h.insertKdlSnippetIntoFloatingEditor(ed.key, ck, cx);
+                    })
+                    .child(cl)
+                );
+              }
+              return row;
+            }
             const row = h_flex()
               .w_full()
               .flex_none()
               .px(8)
-              .py(4)
+              .py(3.5)
               .gap(5)
               .items_center()
               .overflow_hidden()
               .bg("#08120e")
               .border_b(1)
               .border_color(BORDER_SUBTLE)
-              .child(div().flex_none().text_size(10.5).font_weight(700).text_color(DIM).child("VARS:"));
+              .child(div().flex_none().text_size(10).font_weight(700).text_color(DIM).child("VARS:"));
             for (let ci = 0; ci < Math.min(8, chips.length); ci++) {
               const ch = chips[ci];
               row.child(
@@ -1601,6 +1818,33 @@ export class OverlayView extends View {
             );
             return row;
           })()
+        : null;
+
+      // Live Cursor & Buffer Status Strip
+      const curInfo = !showHelp ? h.getFloatingEditorCursorInfo(ed) : null;
+      const statusStrip = curInfo
+        ? h_flex()
+            .w_full()
+            .flex_none()
+            .px(10)
+            .py(2.5)
+            .justify_between()
+            .items_center()
+            .bg("#07120d")
+            .border_t(1)
+            .border_color(BORDER_SUBTLE)
+            .child(
+              div()
+                .text_size(10)
+                .text_color(MUTED)
+                .child(`Ln ${curInfo.line}, Col ${curInfo.col}${curInfo.selLen > 0 ? ` · ${curInfo.selLen} sel` : ""} · ${curInfo.totalLines} lines`)
+            )
+            .child(
+              div()
+                .text_size(10)
+                .text_color(DIM)
+                .child(`${curInfo.lang} · 2-space · ${ed.wrap ? "Wrap ON" : "Wrap OFF"}`)
+            )
         : null;
 
       // Main body: `run.sh`, `node.kdl`, Split (`run.sh | node.kdl`), or Herdr native Markdown `? Help`
@@ -1863,8 +2107,11 @@ export class OverlayView extends View {
               .size_full()
               .min_h(0)
               .child(header)
+              .when(Boolean(editorToolbar), el => el.child(editorToolbar))
+              .when(Boolean(findBar), el => el.child(findBar))
               .when(Boolean(chipBar), el => el.child(chipBar))
               .child(mainBody)
+              .when(Boolean(statusStrip), el => el.child(statusStrip))
               .child(footer)
           )
           // Right-edge horizontal resize grab zone

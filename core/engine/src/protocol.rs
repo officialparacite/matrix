@@ -338,18 +338,22 @@ pub struct PortView {
 pub struct ControlView {
     pub field: String,
     pub label: String,
-    pub widget: String, // text | glob | switch | stepper | select | file
+    pub widget: String, // text | glob | switch | stepper | select | file | code | list
     pub value: Value,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub min: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub max: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub step: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
     #[serde(default)]
     pub has_port: bool,
     #[serde(default)]
     pub wired: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visible_when: Option<String>,
     pub help: String,
 }
 
@@ -368,6 +372,14 @@ pub enum LayoutItemView {
     Column {
         children: Vec<LayoutItemView>,
     },
+    Section {
+        title: String,
+        #[serde(default)]
+        collapsed: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible_when: Option<String>,
+        children: Vec<LayoutItemView>,
+    },
     Control {
         field: String,
         widget: String,
@@ -382,6 +394,8 @@ pub enum LayoutItemView {
         language: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         lines: Option<usize>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        visible_when: Option<String>,
     },
     Preview {
         #[serde(default = "default_one_usize")]
@@ -458,6 +472,8 @@ pub struct NodeView {
     pub extra_flags: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub recipes: Vec<RecipeView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_bins: Vec<String>,
     #[serde(default)]
     pub mock_pick: usize,
     pub is_user_node: bool,
@@ -527,6 +543,16 @@ pub struct PaletteNodeView {
     pub ports_in_info: Vec<PalettePortHint>,
     #[serde(default)]
     pub ports_out_info: Vec<PalettePortHint>,
+    #[serde(default)]
+    pub ports_in_view: Vec<PortView>,
+    #[serde(default)]
+    pub ports_out_view: Vec<PortView>,
+    #[serde(default)]
+    pub controls: Vec<ControlView>,
+    #[serde(default)]
+    pub layout: Vec<LayoutItemView>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_bins: Vec<String>,
     pub mini_widget: String, // text_toggle | stepper | big_num | file | frame | code
     pub sample: String,
     #[serde(default)]

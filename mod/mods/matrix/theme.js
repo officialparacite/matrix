@@ -281,14 +281,67 @@ export function cardPortMetrics(cam) {
   const borderW = Math.max(1.5, Math.round(2.5 * z * 2) / 2);
   const padOuter = Math.max(2, Math.round(7.5 * z));
   const dotSize = Math.max(4, Math.round((13 * z) / 2) * 2);
-  const headerH = CARD_HEADER_H * z;
-  const footerH = CARD_FOOTER_H * z;
+  const headerH = Math.max(8, Math.round(CARD_HEADER_H * z));
+  const footerH = Math.max(6, Math.round(CARD_FOOTER_H * z));
   return { borderW, padOuter, dotSize, headerH, footerH };
 }
 
 /**
+ * Exact Y center of port `idx` (out of `count`) inside a card's inner body height `bodyH`.
+ * Shared identically by `portScreenPos()` AND `nodecard.js` absolute port rails -> 0.0px drift!
+ */
+export function portLocalY(idx, count, bodyH) {
+  const n = Math.max(1, count);
+  return ((idx + 0.5) / n) * bodyH;
+}
+
+/**
+ * Exact left/right rail pixel widths needed so port dots + labels never collide with center widgets.
+ */
+export function portRailWidth(ports, z, padOuter, dotSize, hideLabels = false) {
+  if (!ports || ports.length === 0) return 0;
+  if (hideLabels) return Math.max(10, Math.round(padOuter + dotSize + 5 * z));
+  let maxChars = 0;
+  for (let i = 0; i < ports.length; i++) {
+    const len = Math.min(10, String(ports[i]?.label || "").length);
+    if (len > maxChars) maxChars = len;
+  }
+  return Math.max(24, Math.round(padOuter + dotSize + 5.5 * z + maxChars * 6.8 * z + 6 * z));
+}
+
+/**
+ * Safe pure evaluator for KDL `visible_when` expressions (e.g. `mode == 'post' || mode == 'put'`).
+ */
+export function evalVisibleWhen(expr, valuesByField) {
+  const s = String(expr || "").trim();
+  if (!s) return true;
+  const getVal = key => (valuesByField instanceof Map ? valuesByField.get(key) : valuesByField?.[key]);
+  return s.split("||").some(orPart =>
+    orPart.split("&&").every(raw => {
+      const t = raw.trim();
+      if (!t) return true;
+      const mNe = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*!=\s*['"]?([^'"]*)['"]?$/);
+      if (mNe) return String(getVal(mNe[1]) ?? "") !== mNe[2];
+      const mEq = t.match(/^([A-Za-z_][A-Za-z0-9_]*)\s*==\s*['"]?([^'"]*)['"]?$/);
+      if (mEq) return String(getVal(mEq[1]) ?? "") === mEq[2];
+      const mNot = t.match(/^!\s*([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (mNot) {
+        const v = getVal(mNot[1]);
+        return !v || v === "false" || v === "0";
+      }
+      const mId = t.match(/^([A-Za-z_][A-Za-z0-9_]*)$/);
+      if (mId) {
+        const v = getVal(mId[1]);
+        return Boolean(v && v !== "false" && v !== "0");
+      }
+      return true;
+    })
+  );
+}
+
+/**
  * Exact screen-space center of a port jack under Bitwig uniform 2D vector scaling.
- * Matches `CanvasView.renderNodeCard` box coordinates 1:1 at every zoom (15%–300%).
+ * Matches `nodecard.js` absolute port rails 1:1 at every zoom (15%–300%) with 0.0px drift!
  */
 export function portScreenPos(node, portId, side, cam) {
   const rect = nodeScreenRect(node, cam);
@@ -302,8 +355,7 @@ export function portScreenPos(node, portId, side, cam) {
   if (idx < 0) idx = 0;
   const bodyTop = ry + borderW + headerH;
   const bodyH = Math.max(4, rh - 2 * borderW - headerH - footerH);
-  const count = Math.max(1, list.length);
-  const y = bodyTop + ((idx + 0.5) / count) * bodyH;
+  const y = bodyTop + Math.round(portLocalY(idx, list.length, bodyH));
   const x = side === "in"
     ? rx + borderW + padOuter + dotSize / 2
     : rx + rw - borderW - padOuter - dotSize / 2;

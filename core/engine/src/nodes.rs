@@ -8,8 +8,8 @@ use crate::kdl_nodes::{
     generate_fallback_readme, parse_kdl_node_spec, render_matrix_env_stub, synthesize_default_layout,
 };
 use crate::protocol::{
-    BundlePathsView, LayoutItemView, NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint,
-    PortKind, PortMode,
+    BundlePathsView, ControlView, LayoutItemView, NodeEffect, PaletteCategory, PaletteNodeView,
+    PalettePortHint, PortKind, PortMode, PortSide, PortView,
 };
 use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug, split_extra_flags};
 use serde::{Deserialize, Serialize};
@@ -167,7 +167,7 @@ pub struct ReadSpec {
 pub struct ControlSpec {
     pub field: String,
     pub label: String,
-    pub widget: String, // text | glob | switch | stepper | select | file
+    pub widget: String, // text | glob | switch | stepper | select | file | code | list
     #[serde(default)]
     pub flag: Option<String>,
     #[serde(default)]
@@ -177,11 +177,15 @@ pub struct ControlSpec {
     #[serde(default)]
     pub max: Option<i64>,
     #[serde(default)]
+    pub step: Option<i64>,
+    #[serde(default)]
     pub options: Vec<String>,
     #[serde(default)]
     pub port: bool,
     #[serde(default)]
     pub mode: Option<PortMode>,
+    #[serde(default)]
+    pub visible_when: Option<String>,
     #[serde(default)]
     pub help: String,
 }
@@ -236,6 +240,8 @@ pub struct NodeFileSpec {
     pub visible: bool,
     #[serde(default)]
     pub words: Vec<String>,
+    #[serde(default)]
+    pub requires: Vec<String>,
     #[serde(default)]
     pub ports: PortsSpec,
     #[serde(default)]
@@ -1284,6 +1290,12 @@ impl NodeRegistry {
                             "for f in".to_string()
                         } else if r.spec.id == "func-def" {
                             "fn() { ... }".to_string()
+                        } else if let Some(RunShParsed::Script { body, .. }) = &r.run_parsed {
+                            body.lines()
+                                .map(|l| l.trim())
+                                .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("set "))
+                                .unwrap_or("run.sh")
+                                .to_string()
                         } else {
                             self.render_bash(&r.spec.id, &defaults, &HashMap::new())
                         };
@@ -1348,20 +1360,86 @@ impl NodeRegistry {
                             .collect();
                         let ins: Vec<PortKind> = ins_info.iter().map(|p| p.kind).collect();
                         let outs: Vec<PortKind> = outs_info.iter().map(|p| p.kind).collect();
-                        let default_gw = r.spec.ui.gw.unwrap_or(if r.spec.id == "probe" {
-                            22
-                        } else if r.spec.ui.frame {
-                            18
+                        let mut ports_in_view: Vec<PortView> = r
+                            .spec
+                            .ports
+                            .inputs
+                            .iter()
+                            .map(|p| PortView {
+                                id: p.id.clone(),
+                                side: PortSide::In,
+                                kind: p.kind,
+                                label: port_display_label(&p.id),
+                                help: p.help.clone(),
+                                connected: false,
+                                visible_default: true,
+                                field: None,
+                            })
+                            .collect();
+                        for c in &r.spec.ui.controls {
+                            if c.port {
+                                ports_in_view.push(PortView {
+                                    id: format!("arg:{}", c.field),
+                                    side: PortSide::In,
+                                    kind: PortKind::Value,
+                                    label: c.label.clone(),
+                                    help: if c.help.is_empty() {
+                                        format!("wire value into {}", c.label)
+                                    } else {
+                                        c.help.clone()
+                                    },
+                                    connected: false,
+                                    visible_default: true,
+                                    field: Some(c.field.clone()),
+                                });
+                            }
+                        }
+                        let ports_out_view: Vec<PortView> = r
+                            .spec
+                            .ports
+                            .outputs
+                            .iter()
+                            .map(|p| PortView {
+                                id: p.id.clone(),
+                                side: PortSide::Out,
+                                kind: p.kind,
+                                label: port_display_label(&p.id),
+                                help: p.help.clone(),
+                                connected: false,
+                                visible_default: true,
+                                field: None,
+                            })
+                            .collect();
+                        let controls_view: Vec<ControlView> = r
+                            .spec
+                            .ui
+                            .controls
+                            .iter()
+                            .map(|c| ControlView {
+                                field: c.field.clone(),
+                                label: c.label.clone(),
+                                widget: c.widget.clone(),
+                                value: defaults
+                                    .get(&c.field)
+                                    .cloned()
+                                    .unwrap_or_else(|| Value::String(String::new())),
+                                min: c.min,
+                                max: c.max,
+                                step: c.step,
+                                options: c.options.clone(),
+                                has_port: c.port,
+                                wired: false,
+                                visible_when: c.visible_when.clone(),
+                                help: c.help.clone(),
+                            })
+                            .collect();
+                        let layout_view = if !r.spec.ui.layout.is_empty() {
+                            r.spec.ui.layout.clone()
                         } else {
-                            16
-                        });
-                        let default_gh = r.spec.ui.gh.unwrap_or(if r.spec.id == "probe" {
-                            13
-                        } else if r.spec.ui.frame {
-                            10
-                        } else {
-                            9
-                        });
+                            synthesize_default_layout(&r.spec)
+                        };
+                        let missing_bins = find_missing_bins(&r.spec.requires);
+                        let (default_gw, default_gh) = compute_default_grid_size(&r.spec);
                         PaletteNodeView {
                             node_type: r.spec.id.clone(),
                             name: r.spec.name.clone(),
@@ -1374,6 +1452,11 @@ impl NodeRegistry {
                             ports_out: outs,
                             ports_in_info: ins_info,
                             ports_out_info: outs_info,
+                            ports_in_view,
+                            ports_out_view,
+                            controls: controls_view,
+                            layout: layout_view,
+                            missing_bins,
                             mini_widget: mini_widget.to_string(),
                             sample,
                             resizable: r.spec.ui.resizable,
@@ -1403,6 +1486,136 @@ impl NodeRegistry {
             })
             .collect()
     }
+}
+
+/// Check `requires "jq" "rg"` binaries against `PATH` with zero subprocesses.
+pub fn find_missing_bins(requires: &[String]) -> Vec<String> {
+    if requires.is_empty() {
+        return Vec::new();
+    }
+    let path_var = std::env::var_os("PATH").unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let mut missing = Vec::new();
+    for bin in requires {
+        let name = bin.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let found = if name.contains('/') {
+            let p = Path::new(name);
+            p.is_file()
+                && std::fs::metadata(p)
+                    .map(|m| m.permissions().mode() & 0o111 != 0)
+                    .unwrap_or(false)
+        } else {
+            dirs.iter().any(|d| {
+                let p = d.join(name);
+                p.is_file()
+                    && std::fs::metadata(&p)
+                        .map(|m| m.permissions().mode() & 0o111 != 0)
+                        .unwrap_or(false)
+            })
+        };
+        if !found {
+            missing.push(name.to_string());
+        }
+    }
+    missing
+}
+
+fn layout_item_height_px(item: &LayoutItemView) -> f32 {
+    match item {
+        LayoutItemView::Row { children } => children
+            .iter()
+            .map(layout_item_height_px)
+            .fold(28.0_f32, f32::max),
+        LayoutItemView::Column { children } => {
+            if children.is_empty() {
+                0.0
+            } else {
+                children.iter().map(layout_item_height_px).sum::<f32>()
+                    + (children.len().saturating_sub(1) as f32) * 5.0
+            }
+        }
+        LayoutItemView::Section { collapsed, children, .. } => {
+            if *collapsed {
+                26.0
+            } else {
+                26.0 + children.iter().map(layout_item_height_px).sum::<f32>()
+                    + (children.len() as f32) * 5.0
+            }
+        }
+        LayoutItemView::Control { widget, lines, .. } => match widget.as_str() {
+            "code" | "list" => (lines.unwrap_or(3) as f32) * 16.0 + 18.0,
+            "switch" => 28.0,
+            _ => 32.0,
+        },
+        LayoutItemView::Preview { lines } => (*lines as f32) * 16.0 + 14.0,
+        LayoutItemView::Tap => 180.0,
+        LayoutItemView::Label { .. } => 18.0,
+        LayoutItemView::Divider => 8.0,
+    }
+}
+
+fn layout_has_widget(items: &[LayoutItemView], want: &str) -> bool {
+    items.iter().any(|it| match it {
+        LayoutItemView::Row { children }
+        | LayoutItemView::Column { children }
+        | LayoutItemView::Section { children, .. } => layout_has_widget(children, want),
+        LayoutItemView::Control { widget, .. } => widget == want,
+        LayoutItemView::Tap => want == "tap",
+        _ => false,
+    })
+}
+
+/// Single-source auto-sizing for BOTH `CanvasView` and `PaletteView`:
+/// Computes `(default_gw, default_gh)` in grid units (1 unit = 20px) from the node's KDL layout
+/// and port counts so custom nodes NEVER clip or squish their widgets or ports!
+pub fn compute_default_grid_size(spec: &NodeFileSpec) -> (i32, i32) {
+    let layout = if !spec.ui.layout.is_empty() {
+        spec.ui.layout.clone()
+    } else {
+        synthesize_default_layout(spec)
+    };
+    let is_tap = spec.id == "probe" || layout_has_widget(&layout, "tap");
+    let has_code = layout_has_widget(&layout, "code") || layout_has_widget(&layout, "list");
+
+    let gw = spec.ui.gw.unwrap_or(if is_tap {
+        22
+    } else if spec.ui.frame || has_code || matches!(spec.id.as_str(), "script" | "awk" | "jq") {
+        18
+    } else {
+        16
+    }).clamp(14, 48);
+
+    let gh = if let Some(explicit_h) = spec.ui.gh {
+        explicit_h.clamp(8, 42)
+    } else if is_tap {
+        13
+    } else {
+        let layout_px: f32 = if layout.is_empty() {
+            64.0
+        } else {
+            layout.iter().map(layout_item_height_px).sum::<f32>()
+                + (layout.len().saturating_sub(1) as f32) * 5.0
+        };
+        let in_count = spec.ports.inputs.len()
+            + spec.ui.controls.iter().filter(|c| c.port).count();
+        let out_count = spec.ports.outputs.len();
+        let max_ports = in_count.max(out_count).max(1) as f32;
+        let port_px = max_ports * 28.0;
+        let body_px = layout_px.max(port_px);
+        // Header (34) + Footer (24) + borders/padding (18) = 76px fixed chrome
+        let total_px = 76.0 + body_px;
+        let units = (total_px / 20.0).ceil() as i32;
+        let floor_h = if spec.ui.frame || matches!(spec.id.as_str(), "script" | "awk" | "jq") {
+            10
+        } else {
+            9
+        };
+        units.max(floor_h).clamp(8, 32)
+    };
+    (gw, gh)
 }
 
 fn quote_glob_or_var(raw: &str) -> String {
@@ -1695,7 +1908,7 @@ pub fn parse_and_validate_spec_ext(
         }
     }
     for c in &spec.ui.controls {
-        if !matches!(c.widget.as_str(), "text" | "glob" | "switch" | "stepper" | "select" | "file" | "code") {
+        if !matches!(c.widget.as_str(), "text" | "glob" | "switch" | "stepper" | "select" | "file" | "code" | "list") {
             return Err(format!("unknown widget '{}' on control '{}'", c.widget, c.field));
         }
     }
@@ -2093,5 +2306,67 @@ node "evil" name="Evil" family="yours" effect="pure" {
 }
 "#;
         assert!(parse_and_validate_spec(raw, None).is_err());
+    }
+
+    #[test]
+    fn kdl_foundation_schema_autosize_requires_and_palette_wysiwyg() {
+        let raw = r#"
+node "rg-demo" name="rg" category="text" effect="pure" {
+  description "Fast regex filter"
+  requires "bash" "definitely_missing_matrix_bin_xyz_999"
+  ports {
+    in "stdin" type="stream"
+    out "stdout" type="stream"
+    out "status" type="status"
+  }
+  layout {
+    text "pattern" label="Pattern" placeholder="ERROR" port=#true flex=1
+    row {
+      toggle "ignore_case" label="-i" default=#true
+      number "max_count" label="Max" default=10 min=0 max=500 step=5
+    }
+    dropdown "mode" label="Mode" default="lines" {
+      option "lines" label="Lines"
+      option "count" label="Count"
+    }
+    section "Advanced" collapsed=#true {
+      path "dir" label="Dir" kind="dir" default="." visible_when="mode != 'count'"
+    }
+    scope "preview" lines=3
+  }
+  presets {
+    preset "TODOs" {
+      pattern "TODO|FIXME"
+      ignore_case #true
+    }
+  }
+}
+"#;
+        let spec = parse_kdl_node_spec(raw).expect("upgraded kdl schema");
+        assert_eq!(spec.summary, "Fast regex filter");
+        assert_eq!(spec.ui.controls.len(), 5);
+        assert_eq!(spec.ui.controls[2].step, Some(5));
+        assert_eq!(spec.ui.controls[3].options, vec!["lines", "count"]);
+        assert_eq!(spec.ui.controls[4].visible_when.as_deref(), Some("mode != 'count'"));
+        assert_eq!(spec.ui.recipes.len(), 1);
+        assert_eq!(spec.ui.recipes[0].label, "TODOs");
+
+        let missing = find_missing_bins(&spec.requires);
+        assert_eq!(missing, vec!["definitely_missing_matrix_bin_xyz_999"]);
+
+        let (gw, gh) = compute_default_grid_size(&spec);
+        assert!(gw >= 16 && gh >= 12, "multi-row layout must auto-grow height (got {gw}x{gh})");
+
+        let reg = NodeRegistry::load(None);
+        let pal = reg.to_palette_views();
+        let grep = pal
+            .iter()
+            .flat_map(|c| c.nodes.iter())
+            .find(|n| n.node_type == "keep-lines")
+            .expect("grep in palette");
+        assert!(!grep.layout.is_empty(), "PaletteNodeView must include full KDL layout for WYSIWYG");
+        assert!(!grep.controls.is_empty(), "PaletteNodeView must include controls for WYSIWYG");
+        assert_eq!(grep.ports_in_view.len(), 2, "grep has stdin + Pattern input ports");
+        assert_eq!(grep.ports_out_view.len(), 2, "grep has stdout + exit output ports");
     }
 }

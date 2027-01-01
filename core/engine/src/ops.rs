@@ -1927,21 +1927,7 @@ pub fn apply_in_memory(
 
 fn node_type_default_size(node_type: &str, reg: &NodeRegistry) -> (i32, i32) {
     if let Some(r) = reg.get(node_type) {
-        let def_w = r.spec.ui.gw.unwrap_or(if node_type == "probe" {
-            22
-        } else if r.spec.ui.frame || matches!(node_type, "script" | "awk" | "jq") {
-            18
-        } else {
-            16
-        });
-        let def_h = r.spec.ui.gh.unwrap_or(if node_type == "probe" {
-            13
-        } else if r.spec.ui.frame || matches!(node_type, "script" | "awk" | "jq") {
-            10
-        } else {
-            9
-        });
-        return (def_w, def_h);
+        return crate::nodes::compute_default_grid_size(&r.spec);
     }
     if node_type == "probe" {
         (22, 13)
@@ -2633,9 +2619,11 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                                 value: val,
                                 min: c.min,
                                 max: c.max,
+                                step: c.step,
                                 options: c.options.clone(),
                                 has_port: c.port,
                                 wired,
+                                visible_when: c.visible_when.clone(),
                                 help: c.help.clone(),
                             }
                         })
@@ -2857,6 +2845,11 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                         node_def.insert(d.to_string());
                     }
                 }
+                if let Some(sp) = spec {
+                    for c in &sp.ui.controls {
+                        node_def.insert(c.field.clone());
+                    }
+                }
                 extract_pre_cords(&node_bash, &node_def)
             };
             let supports_extra_flags = reg.supports_extra_flags(&n.node_type);
@@ -2897,6 +2890,9 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
             } else {
                 0
             };
+            let missing_bins = spec
+                .map(|sp| crate::nodes::find_missing_bins(&sp.requires))
+                .unwrap_or_default();
             let src_text = item.map(|r| r.source.clone()).unwrap_or_default();
             NodeView {
                 id: n.id,
@@ -2936,6 +2932,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 supports_extra_flags,
                 extra_flags,
                 recipes,
+                missing_bins,
                 mock_pick,
                 is_user_node: item.map(|r| r.is_user).unwrap_or(false),
                 can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),

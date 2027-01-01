@@ -9,11 +9,13 @@ import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED, PINK,
-  MATRIX_TERM_BLOCKS_KEY,
+  GRID_UNIT, MATRIX_TERM_BLOCKS_KEY,
   sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META, safeText, truncate,
 } from "./theme.js";
+import { renderUnifiedNodeCard, paletteNodeToCardModel } from "./nodecard.js";
 
-const CARD_W = 204;
+const CARD_W = 216;
+const CARD_MAX_H = 132;
 const CARD_GAP = 10;
 
 export class PaletteView extends View {
@@ -55,8 +57,21 @@ export class PaletteView extends View {
     }
 
     const showNewKdlCard = !query && (activeCat === "yours" || activeCat === "all");
+    const cardScaleFor = n => {
+      const gw = Math.max(14, n.default_gw || 16);
+      const gh = Math.max(8, n.default_gh || 9);
+      const z = Math.min(0.68, CARD_MAX_H / (gh * GRID_UNIT));
+      const w = Math.max(168, Math.min(260, Math.round(gw * GRID_UNIT * z)));
+      const h = Math.max(96, Math.round(gh * GRID_UNIT * z));
+      return { z, w, h };
+    };
     const totalItems = blockCards.length + cards.length + (showNewKdlCard ? 1 : 0);
-    const totalContentW = totalItems > 0 ? totalItems * CARD_W + (totalItems - 1) * CARD_GAP + 20 : 0;
+    let totalContentW = totalItems > 0 ? 20 + Math.max(0, totalItems - 1) * CARD_GAP : 0;
+    totalContentW += blockCards.length * CARD_W;
+    if (showNewKdlCard) totalContentW += CARD_W;
+    for (let i = 0; i < cards.length; i++) {
+      totalContentW += cardScaleFor(cards[i]).w;
+    }
     const maxScrollX = Math.max(0, totalContentW - Math.max(200, this.shelfW));
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
     if (scrollX !== (h.paletteScrollX || 0)) h.paletteScrollX = scrollX;
@@ -231,11 +246,12 @@ export class PaletteView extends View {
       );
     }
 
-    // Horizontally wheel-scrollable full-width shelf!
+    // Horizontally wheel-scrollable full-width shelf (100% WYSIWYG scaled cards!)
     const track = h_flex()
       .absolute()
       .left(Math.round(10 - scrollX))
       .top(6)
+      .h(CARD_MAX_H)
       .items_center()
       .gap(CARD_GAP);
 
@@ -246,7 +262,7 @@ export class PaletteView extends View {
       track.child(this.renderNewKdlMakerCard());
     }
     for (let i = 0; i < cards.length; i++) {
-      track.child(this.renderMiniCard(cards[i]));
+      track.child(this.renderMiniCard(cards[i], cardScaleFor(cards[i])));
     }
     if (showNewKdlCard && activeCat === "all") {
       track.child(this.renderNewKdlMakerCard());
@@ -342,7 +358,7 @@ export class PaletteView extends View {
     return v_flex()
       .id("mx-pal-new-kdl")
       .w(CARD_W)
-      .h(110)
+      .h(122)
       .flex_none()
       .rounded(9)
       .bg(alpha(PINK, 0.08))
@@ -399,7 +415,7 @@ export class PaletteView extends View {
     return v_flex()
       .id(`mx-pal-blk-${tb.id}`)
       .w(CARD_W)
-      .h(110)
+      .h(122)
       .flex_none()
       .rounded(9)
       .bg(CARD_BG)
@@ -488,163 +504,21 @@ export class PaletteView extends View {
       );
   }
 
-  renderMiniCard(node) {
+  renderMiniCard(node, dims) {
     const h = this.host;
-    const famCol = familyColor(node.family);
-    const eff = EFFECT_META[node.effect] || EFFECT_META.pure;
-    const ins = node.ports_in_info?.length
-      ? node.ports_in_info
-      : (node.ports_in || []).map(k => ({ kind: k, label: k }));
-    const outs = node.ports_out_info?.length
-      ? node.ports_out_info
-      : (node.ports_out || []).map(k => ({ kind: k, label: k }));
-
-    const densePorts = ins.length >= 3 || outs.length >= 3;
-    const pGap = densePorts ? 1 : 3;
-    const pFs = densePorts ? 10.5 : 11.5;
-    const inCol = v_flex().gap(pGap).justify_center().min_w(0);
-    for (let i = 0; i < Math.min(3, ins.length); i++) {
-      inCol.child(
-        h_flex()
-          .items_center()
-          .gap(5)
-          .child(miniJack(sigColor(ins[i].kind)))
-          .child(div().text_size(pFs).text_color(MUTED).whitespace_nowrap().child(truncate(ins[i].label, 8)))
-      );
-    }
-
-    const outCol = v_flex().gap(pGap).justify_center().items_end().min_w(0);
-    for (let i = 0; i < Math.min(3, outs.length); i++) {
-      outCol.child(
-        h_flex()
-          .items_center()
-          .gap(5)
-          .child(div().text_size(pFs).text_color(MUTED).whitespace_nowrap().child(truncate(outs[i].label, 8)))
-          .child(miniJack(sigColor(outs[i].kind)))
-      );
-    }
-
-    return v_flex()
-      .id(`mx-pal-${node.node_type}`)
-      .w(CARD_W)
-      .h(110)
-      .flex_none()
-      .rounded(9)
-      .bg(CARD_BG)
-      .border(2.2)
-      .border_color(node.effect === "changes" ? alpha(ORANGE, 0.9) : alpha(famCol, 0.84))
-      .overflow_hidden()
-      .cursor_grab()
-      .on_mouse_down("left", (ev, cx) => {
-        h.startPaletteDrag(node, ev, cx);
-      })
-      .child(
-        h_flex()
-          .w_full()
-          .h(28)
-          .px(10)
-          .gap(6)
-          .items_center()
-          .justify_between()
-          .border_b(1)
-          .border_color(alpha(famCol, 0.24))
-          .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(14.5)
-              .font_weight(700)
-              .text_color(WHITE)
-              .child(safeText(node.name))
-          )
-          .child(
-            node.can_delete
-              ? div()
-                  .id(`mx-pal-del-${node.node_type}`)
-                  .flex_none()
-                  .px(6)
-                  .py(1.5)
-                  .rounded(4)
-                  .bg(alpha(RED, 0.16))
-                  .border(1)
-                  .border_color(alpha(RED, 0.7))
-                  .text_size(11.5)
-                  .font_weight(700)
-                  .text_color(RED)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_e, cx) => {
-                    cx.stop_propagation();
-                    h.openDeleteModal(node.node_type, node.name, cx);
-                  })
-                  .child("×")
-              : node.is_factory_override
-                ? div()
-                    .flex_none()
-                    .px(6)
-                    .py(1.5)
-                    .rounded(4)
-                    .bg(alpha(AMBER, 0.18))
-                    .text_size(10.5)
-                    .font_weight(600)
-                    .text_color(AMBER)
-                    .child("edited")
-                : div()
-                    .flex_none()
-                    .px(6)
-                    .py(1.5)
-                    .rounded(4)
-                    .bg(alpha(eff.color, 0.15))
-                    .text_size(11)
-                    .font_weight(500)
-                    .text_color(eff.color)
-                    .child(eff.label)
-          )
-      )
-      .child(
-        div()
-          .w_full()
-          .flex_none()
-          .px(10)
-          .pt(2.5)
-          .text_size(11.5)
-          .text_color(MUTED)
-          .whitespace_nowrap()
-          .overflow_hidden()
-          .child(truncate(node.summary || node.cmd_hint || "", 24))
-      )
-      .child(
-        h_flex()
-          .flex_1()
-          .min_h(0)
-          .w_full()
-          .mx(7)
-          .mb(5)
-          .mt(2.5)
-          .px(7)
-          .rounded(6)
-          .bg(INPUT_BG)
-          .border(1)
-          .border_color(BORDER_SUBTLE)
-          .items_center()
-          .justify_between()
-          .gap(6)
-          .overflow_hidden()
-          .child(inCol)
-          .child(outCol)
-      );
+    const cardModel = paletteNodeToCardModel(node);
+    const z = dims?.z ?? 0.68;
+    const w = dims?.w ?? CARD_W;
+    const height = dims?.h ?? 122;
+    return renderUnifiedNodeCard({
+      host: h,
+      node: cardModel,
+      mode: "palette",
+      rect: { x: 0, y: 0, w, h: height },
+      cam: { zoom: z, panX: 0, panY: 0 },
+      rawPaletteNode: node,
+    });
   }
-}
-
-function miniJack(col) {
-  return div()
-    .w(9)
-    .h(9)
-    .flex_none()
-    .rounded_full()
-    .bg("#060b08")
-    .border(2)
-    .border_color(col);
 }
 
 function legendDot(col, label) {

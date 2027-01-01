@@ -14,11 +14,12 @@ use std::collections::{BTreeMap, HashMap};
 /// Zero Bash lives inside `node.kdl` — all Bash lives in `run.sh`, and commented examples show
 /// every layout widget so users can extend a node's UI just by uncommenting lines!
 pub const STARTER_KDL_TEMPLATE: &str = r#"// Pure UI & Ports — zero Bash here! Your script lives in run.sh.
-// Uncomment any widget below to add controls & automatic $VAR bindings.
+// Card height auto-fits your layout rows & ports in BOTH the Mods Browser and Grid!
 node "my-node" name="my-node" family="yours" effect="pure" summary="Custom bash node" {
   words "custom" "script"
+  // requires "jq" "rg"
 
-  // Effect tiers: "pure" (safe live preview) | "reads" | "changes" (paused until ^R) | "interactive"
+  // Effect tiers: "pure" (safe live preview) | "reads" | "changes" (paused until Run) | "interactive"
   ports {
     in  "in"     kind="stream" help="stdin stream"
     out "out"    kind="stream" help="stdout stream"
@@ -28,19 +29,21 @@ node "my-node" name="my-node" family="yours" effect="pure" summary="Custom bash 
 
   layout {
     row {
-      text-input "pattern" label="Pattern" default="" placeholder="type text or regex…" port=#true flex=1 help="text to match ($pattern)"
+      text "pattern" label="Pattern" default="" placeholder="type text or regex…" port=#true flex=1 help="text to match ($pattern)"
     }
     row {
       toggle "ignore_case" label="-i case" flag="-i" default=#true width="half" help="ignore letter case ($ignore_case)"
     }
     preview lines=2
 
-    // --- UI Extension Cheatsheet (Uncomment any line to add it!) ---
-    // row { stepper "limit" label="Max Lines" default=10 min=1 max=500 port=#true }
-    // row { select "mode" label="Mode" options="lines,words,chars" default="lines" }
-    // row { file-input "target" label="File" default="" placeholder="path…" port=#true flex=1 }
-    // row { glob-input "files" label="Files" default="*.log" placeholder="*.log" port=#true flex=1 }
-    // row { code-input "expr" label="Filter" language="jq" lines=3 default="." flex=1 }
+    // --- UI Widget Cheatsheet (Click +chips above or uncomment!) ---
+    // row { number "limit" label="Max Lines" default=10 min=1 max=500 step=5 port=#true }
+    // row { dropdown "mode" label="Mode" options="lines,words,chars" default="lines" }
+    // row { path "target" label="File" default="" placeholder="path…" port=#true flex=1 }
+    // row { code "expr" label="Filter" lang="jq" lines=3 default="." flex=1 }
+    // section "Advanced" collapsed=#true {
+    //   row { text "extra" label="Extra" default="" visible_when="mode != 'chars'" flex=1 }
+    // }
     // label "Section Header"
     // divider
     // tap
@@ -397,17 +400,28 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
         .ok_or_else(|| "top-level `node` is missing its string id (e.g. `node \"my-node\" ...`)".to_string())?
         .to_string();
     let name = prop_str(root, "name").unwrap_or(&id).to_string();
-    let family = prop_str(root, "family").unwrap_or("yours").to_string();
-    let effect = parse_effect(prop_str(root, "effect").unwrap_or("pure"))?;
-    let summary = prop_str(root, "summary").unwrap_or("").to_string();
+    let family = prop_str(root, "family")
+        .or_else(|| prop_str(root, "category"))
+        .unwrap_or("yours")
+        .to_string();
+    let mut effect = parse_effect(prop_str(root, "effect").unwrap_or("pure"))?;
+    let mut summary = prop_str(root, "summary")
+        .or_else(|| prop_str(root, "description"))
+        .unwrap_or("")
+        .to_string();
     let visible = prop_bool(root, "visible").unwrap_or(true);
     let resizable = prop_bool(root, "resizable").unwrap_or(false);
     let frame_top = prop_bool(root, "frame").unwrap_or(false);
-    let gw_top = prop_i64(root, "gw").map(|n| n as i32);
-    let gh_top = prop_i64(root, "gh").map(|n| n as i32);
+    let gw_top = prop_i64(root, "gw")
+        .or_else(|| prop_i64(root, "width"))
+        .map(|n| n as i32);
+    let gh_top = prop_i64(root, "gh")
+        .or_else(|| prop_i64(root, "height"))
+        .map(|n| n as i32);
     let version = prop_i64(root, "version").unwrap_or(1) as u32;
 
     let mut words: Vec<String> = Vec::new();
+    let mut requires: Vec<String> = Vec::new();
     let mut ports = PortsSpec::default();
     let mut bash = BashSpec::default();
     let mut read_spec: Option<ReadSpec> = None;
@@ -423,6 +437,35 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
     if let Some(children) = root.children() {
         for child in children.nodes() {
             match child.name().value() {
+                "description" => {
+                    if let Some(d) = arg_str(child, 0) {
+                        summary = d.to_string();
+                    }
+                }
+                "effect" => {
+                    if let Some(e) = arg_str(child, 0) {
+                        effect = parse_effect(e)?;
+                    }
+                }
+                "width" => {
+                    if let Some(w) = arg_i64(child, 0) {
+                        ui.gw = Some(w as i32);
+                    }
+                }
+                "height" => {
+                    if let Some(h) = arg_i64(child, 0) {
+                        ui.gh = Some(h as i32);
+                    }
+                }
+                "requires" => {
+                    for e in child.entries() {
+                        if e.name().is_none() {
+                            if let Some(b) = e.value().as_string() {
+                                requires.push(b.to_string());
+                            }
+                        }
+                    }
+                }
                 "words" => {
                     for e in child.entries() {
                         if e.name().is_none() {
@@ -443,7 +486,11 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                                 .or_else(|| prop_str(pn, "id"))
                                 .ok_or_else(|| format!("port `{dir}` is missing an id"))?
                                 .to_string();
-                            let kind = parse_port_kind(prop_str(pn, "kind").unwrap_or("stream"))?;
+                            let kind = parse_port_kind(
+                                prop_str(pn, "kind")
+                                    .or_else(|| prop_str(pn, "type"))
+                                    .unwrap_or("stream"),
+                            )?;
                             let mode = match prop_str(pn, "mode") {
                                 Some(m) => Some(parse_port_mode(m)?),
                                 None => None,
@@ -555,6 +602,36 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                         ui.layout = parse_layout_children(ldoc, &mut ui.controls, 0)?;
                     }
                 }
+                "presets" => {
+                    if let Some(pdoc) = child.children() {
+                        for pn in pdoc.nodes() {
+                            if pn.name().value() == "preset" || pn.name().value() == "recipe" {
+                                let label = arg_str(pn, 0)
+                                    .or_else(|| prop_str(pn, "label"))
+                                    .unwrap_or("Preset")
+                                    .to_string();
+                                let mut fields = HashMap::new();
+                                for e in pn.entries() {
+                                    if let Some(k) = e.name() {
+                                        let ks = k.value();
+                                        if ks != "label" {
+                                            fields.insert(ks.to_string(), kdl_val_to_toml(e.value()));
+                                        }
+                                    }
+                                }
+                                if let Some(fdoc) = pn.children() {
+                                    for fn_node in fdoc.nodes() {
+                                        let fk = fn_node.name().value().to_string();
+                                        if let Some(first_arg) = fn_node.entries().iter().find(|e| e.name().is_none()) {
+                                            fields.insert(fk, kdl_val_to_toml(first_arg.value()));
+                                        }
+                                    }
+                                }
+                                ui.recipes.push(RecipeSpec { label, fields });
+                            }
+                        }
+                    }
+                }
                 "recipe" => {
                     let label = arg_str(child, 0)
                         .or_else(|| prop_str(child, "label"))
@@ -581,7 +658,7 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                     exit_map.insert(code_str, ExitSpec { means, failed });
                 }
                 other => {
-                    return Err(format!("unknown section '{other}' inside `node` (expected words | ports | bash | read | layout | recipe | exit)"));
+                    return Err(format!("unknown section '{other}' inside `node` (expected words | requires | description | effect | ports | bash | read | layout | recipe | presets | exit)"));
                 }
             }
         }
@@ -596,6 +673,7 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
         summary,
         visible,
         words,
+        requires,
         ports,
         bash,
         read: read_spec,
@@ -630,6 +708,25 @@ fn parse_layout_children(
                 };
                 items.push(LayoutItemView::Column { children: kids });
             }
+            "section" => {
+                let title = arg_str(n, 0)
+                    .or_else(|| prop_str(n, "title"))
+                    .or_else(|| prop_str(n, "label"))
+                    .unwrap_or("More")
+                    .to_string();
+                let collapsed = prop_bool(n, "collapsed").unwrap_or(true);
+                let visible_when = prop_str(n, "visible_when").map(|s| s.to_string());
+                let kids = match n.children() {
+                    Some(cd) => parse_layout_children(cd, controls, depth + 1)?,
+                    None => Vec::new(),
+                };
+                items.push(LayoutItemView::Section {
+                    title,
+                    collapsed,
+                    visible_when,
+                    children: kids,
+                });
+            }
             "preview" => {
                 let lines = prop_i64(n, "lines")
                     .or_else(|| arg_i64(n, 0))
@@ -637,7 +734,16 @@ fn parse_layout_children(
                     .clamp(1, 6) as usize;
                 items.push(LayoutItemView::Preview { lines });
             }
-            "tap" | "scope" => {
+            "scope" => {
+                if let Some(l) = prop_i64(n, "lines") {
+                    items.push(LayoutItemView::Preview {
+                        lines: l.clamp(1, 6) as usize,
+                    });
+                } else {
+                    items.push(LayoutItemView::Tap);
+                }
+            }
+            "tap" => {
                 items.push(LayoutItemView::Tap);
             }
             "label" => {
@@ -650,19 +756,24 @@ fn parse_layout_children(
             "divider" => {
                 items.push(LayoutItemView::Divider);
             }
-            "text-input" | "glob-input" | "file-input" | "code-input" | "toggle" | "stepper" | "select" => {
+            "text" | "text-input" | "glob-input" | "path" | "file-input" | "code" | "code-input" | "list" | "toggle" | "number" | "stepper" | "dropdown" | "select" => {
                 let field = arg_str(n, 0)
                     .or_else(|| prop_str(n, "field"))
                     .ok_or_else(|| format!("layout widget `{tag}` is missing its field name"))?
                     .to_string();
                 let widget = match tag {
-                    "text-input" => "text",
+                    "text" | "text-input" => "text",
                     "glob-input" => "glob",
+                    "path" => match prop_str(n, "kind") {
+                        Some("glob") => "glob",
+                        _ => "file",
+                    },
                     "file-input" => "file",
-                    "code-input" => "code",
+                    "code" | "code-input" => "code",
+                    "list" => "list",
                     "toggle" => "switch",
-                    "stepper" => "stepper",
-                    "select" => "select",
+                    "number" | "stepper" => "stepper",
+                    "dropdown" | "select" => "select",
                     _ => "text",
                 }
                 .to_string();
@@ -670,17 +781,21 @@ fn parse_layout_children(
                 let placeholder = prop_str(n, "placeholder").unwrap_or("").to_string();
                 let width = prop_str(n, "width").map(|s| s.to_string());
                 let flex = prop_i64(n, "flex").map(|v| v.clamp(1, 12) as u32);
-                let language = prop_str(n, "language").map(|s| s.to_string());
+                let language = prop_str(n, "language")
+                    .or_else(|| prop_str(n, "lang"))
+                    .map(|s| s.to_string());
                 let lines = prop_i64(n, "lines").map(|v| v.clamp(1, 12) as usize);
                 let flag = prop_str(n, "flag").map(|s| s.to_string());
                 let default = n.get("default").map(kdl_val_to_toml);
                 let min = prop_i64(n, "min");
                 let max = prop_i64(n, "max");
+                let step = prop_i64(n, "step");
                 let port = prop_bool(n, "port").unwrap_or(false);
                 let mode = match prop_str(n, "mode") {
                     Some(m) => Some(parse_port_mode(m)?),
                     None => None,
                 };
+                let visible_when = prop_str(n, "visible_when").map(|s| s.to_string());
                 let help = prop_str(n, "help").unwrap_or("").to_string();
                 let mut options: Vec<String> = Vec::new();
                 if let Some(opts_str) = prop_str(n, "options") {
@@ -712,9 +827,11 @@ fn parse_layout_children(
                         default,
                         min,
                         max,
+                        step,
                         options,
                         port,
                         mode,
+                        visible_when: visible_when.clone(),
                         help,
                     });
                 }
@@ -728,11 +845,12 @@ fn parse_layout_children(
                     flex,
                     language,
                     lines,
+                    visible_when,
                 });
             }
             other => {
                 return Err(format!(
-                    "unknown layout item '{other}' (expected row | column | text-input | glob-input | file-input | code-input | toggle | stepper | select | preview | tap | label | divider)"
+                    "unknown layout item '{other}' (expected row | column | section | text | path | code | list | toggle | number | dropdown | preview | tap | label | divider)"
                 ));
             }
         }
@@ -761,6 +879,7 @@ pub fn synthesize_default_layout(spec: &NodeFileSpec) -> Vec<LayoutItemView> {
                 flex: None,
                 language: None,
                 lines: None,
+                visible_when: c.visible_when.clone(),
             });
         } else {
             out.push(LayoutItemView::Row {
@@ -773,6 +892,7 @@ pub fn synthesize_default_layout(spec: &NodeFileSpec) -> Vec<LayoutItemView> {
                     flex: Some(1),
                     language: None,
                     lines: None,
+                    visible_when: c.visible_when.clone(),
                 }],
             });
         }

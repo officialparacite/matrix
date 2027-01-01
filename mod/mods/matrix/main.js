@@ -7,7 +7,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, EditorState, ScrollHandle } from "gpui-base";
 import {
-  shared, setShared, run, exec, nextCommand, home, spaces, checking,
+  shared, setShared, run, exec, nextCommand, home, spaces, checking, settings as hostSettings,
 } from "herdr";
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
@@ -62,6 +62,7 @@ export default class MatrixView extends View {
     this.pinnedWires = new Map();
     this.floatingEditors = [];
     this.editorPrefs = new Map();
+    this.expandedSections = new Set();
     this.lastEditorSize = { w: 560, h: 410 };
     this.editorPollRunning = false;
     this.externalFileDrag = null;
@@ -141,6 +142,8 @@ export default class MatrixView extends View {
     this.floatingEditors = [];
     try { this.editorPrefs?.clear?.(); } catch (_) {}
     this.editorPrefs = null;
+    try { this.expandedSections?.clear?.(); } catch (_) {}
+    this.expandedSections = null;
     this.editorPollRunning = false;
     this.externalFileDrag = null;
     this.pathSuggestions = [];
@@ -778,10 +781,11 @@ export default class MatrixView extends View {
         } else if (fe.nodeId != null) {
           const node = (this.graph?.nodes || []).find(n => n.id === Number(fe.nodeId));
           if (node) {
+            const hadCur = this.floatingEditors.some(e => e.nodeId === node.id);
             this.openFloatingEditor(node, {
-              tab: fe.tab || "bash",
+              tab: fe.tab || (hadCur ? undefined : "bash"),
               keepOthers: Boolean(fe.keepOthers),
-              split: Boolean(fe.split),
+              split: typeof fe.split === "boolean" ? fe.split : undefined,
               error: fe.error || null,
             }, cx);
             const cur = this.floatingEditors.find(e => e.nodeId === node.id);
@@ -797,6 +801,27 @@ export default class MatrixView extends View {
               }
               if (fe.focus === true) {
                 this.focusFloatingEditor(cur.key, cx);
+              }
+              if (typeof fe.find === "string") {
+                if (!cur.findOpen) this.toggleFloatingEditorFind(cur.key, cx, true);
+                cur.findQuery = fe.find;
+                cur.findIdx = 0;
+                try { cur.findState?.set_value?.(fe.find); } catch (_) {}
+                this.jumpFloatingEditorMatch(cur.key, 0, cx);
+              } else if (fe.find === false && cur.findOpen) {
+                this.toggleFloatingEditorFind(cur.key, cx, false);
+              }
+              if (typeof fe.replaceText === "string") {
+                cur.replaceText = fe.replaceText;
+                try { cur.replaceState?.set_value?.(fe.replaceText); } catch (_) {}
+              }
+              if (fe.replaceAction === "one") this.replaceFloatingEditorMatch(cur.key, false, cx);
+              else if (fe.replaceAction === "all") this.replaceFloatingEditorMatch(cur.key, true, cx);
+              if (typeof fe.editAction === "string") {
+                this.floatingEditorEditLines(cur.key, fe.editAction, cx);
+              }
+              if (typeof fe.insertKdlChip === "string") {
+                this.insertKdlSnippetIntoFloatingEditor(cur.key, fe.insertKdlChip, cx);
               }
               if (typeof fe.setBash === "string") {
                 cur.bashText = fe.setBash;
@@ -1065,7 +1090,46 @@ export default class MatrixView extends View {
   }
 
   hasFocusedFloatingEditor() {
-    return Array.isArray(this.floatingEditors) && this.floatingEditors.some(e => Boolean(e.focused));
+    return Array.isArray(this.floatingEditors) && this.floatingEditors.some(e => Boolean(e.focused || e.findFocused || e.replaceFocused));
+  }
+
+  toggleCardSection(secKey, cx) {
+    if (!this.expandedSections) this.expandedSections = new Set();
+    if (this.expandedSections.has(secKey)) {
+      this.expandedSections.delete(secKey);
+    } else {
+      if (this.expandedSections.size >= 64) {
+        const first = this.expandedSections.values().next().value;
+        if (first !== undefined) this.expandedSections.delete(first);
+      }
+      this.expandedSections.add(secKey);
+    }
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+  }
+
+  openFloatingEditorForPaletteNode(palNode, cx) {
+    if (!palNode) return;
+    // If an instance of this node type is already on the grid, edit that live node so micro-output streams!
+    const liveMatch = (this.graph?.nodes || []).find(n => n.node_type === palNode.node_type);
+    if (liveMatch) {
+      this.openFloatingEditor(liveMatch, { tab: "bash", split: true }, cx);
+      return;
+    }
+    this.openFloatingEditor({
+      id: null,
+      _palKey: `pal:${palNode.node_type}`,
+      node_type: palNode.node_type,
+      name: palNode.name || palNode.node_type,
+      family: palNode.family || "yours",
+      effect: palNode.effect || "pure",
+      is_factory_override: Boolean(palNode.is_factory_override),
+      has_factory_default: Boolean(palNode.has_factory_default),
+      run_sh: palNode.run_sh || "",
+      kdl_source: palNode.kdl_source || palNode.toml_source || "",
+      readme_md: palNode.readme_md || "",
+      bundle_dir: palNode.bundle_dir || null,
+      controls: palNode.controls || [],
+    }, { tab: "bash", split: true }, cx);
   }
 
   activePinnedWireSearch() {
@@ -1138,7 +1202,7 @@ export default class MatrixView extends View {
       .split("\n")
       .map(line => line.replace(/\/\/.*$/, ""))
       .join("\n");
-    const re = /\b(text-input|glob-input|file-input|code-input|toggle|stepper|select)\s+"([A-Za-z_][A-Za-z0-9_]*)"([^\n]*)/g;
+    const re = /\b(text|text-input|glob-input|path|file-input|code|code-input|list|toggle|number|stepper|dropdown|select)\s+"([A-Za-z_][A-Za-z0-9_]*)"([^\n]*)/g;
     let m;
     while ((m = re.exec(kdl)) !== null) {
       const widget = m[1];
@@ -1163,12 +1227,17 @@ export default class MatrixView extends View {
   rebuildFloatingEditorState(ed, which, cx = null) {
     const makeOne = (kind, val) => {
       try {
+        let monoFont;
+        try { monoFont = hostSettings?.()?.font_family; } catch (_) {}
         const st = EditorState.new({
           // Herdr ships built-in `bash` and `js` grammars; `js` highlights KDL `//` comments, `{ }`, `"strings"`, numbers & booleans cleanly!
           language: kind === "bash" ? "bash" : "js",
           value: String(val ?? ""),
+          ...(monoFont ? { font_family: monoFont } : {}),
           line_numbers: true,
-          folding: false,
+          folding: true,
+          tab_size: 2,
+          hard_tabs: false,
           soft_wrap: Boolean(ed.wrap),
           syntax: {
             keyword: CYAN,
@@ -1184,7 +1253,9 @@ export default class MatrixView extends View {
         st.on("focus", (_e, c) => {
           if (!this.alive || ed.closed) return;
           ed.focused = true;
+          ed.activePane = kind;
           this.bringFloatingEditorToFront(ed.key, c);
+          this.notifyOverlayOnly(c);
           c.notify();
         });
         st.on("blur", (_e, c) => {
@@ -1196,6 +1267,10 @@ export default class MatrixView extends View {
           if (!this.alive || ed.closed) return;
           let next = "";
           try { next = st.value(); } catch (_) { return; }
+          const prev = kind === "bash" ? ed.bashText : ed.kdlText;
+          if (!ed._suppressHistory && prev !== next) {
+            this.pushEditorHistory(ed, kind, prev);
+          }
           if (kind === "bash") ed.bashText = next;
           else ed.kdlText = next;
           ed.dirty = true;
@@ -1233,10 +1308,14 @@ export default class MatrixView extends View {
 
   openFloatingEditor(node, opts = {}, cx) {
     const isNew = Boolean(opts.isNew || !node);
-    const key = isNew ? "__new__" : `node:${node.id}`;
+    const key = isNew ? "__new__" : (node._palKey || `node:${node.id}`);
+    const hasGridNode = !isNew && node && node.id != null && Number.isFinite(Number(node.gx));
     const existing = this.floatingEditors.find(e => e.key === key);
     if (existing) {
-      if (opts.tab) existing.tab = opts.tab;
+      if (opts.tab) {
+        existing.tab = opts.tab;
+        if (opts.tab === "kdl" || opts.tab === "bash") existing.activePane = opts.tab;
+      }
       if (typeof opts.split === "boolean") existing.split = opts.split;
       if (opts.error) existing.error = opts.error;
       this.bringFloatingEditorToFront(key, cx);
@@ -1276,19 +1355,19 @@ export default class MatrixView extends View {
     const ch = Math.max(280, this.canvasSize.h || 520);
     const wantSplit = Boolean(opts.split);
     const pref = !isNew && node ? this.editorPrefs?.get(`node:${node.id}`) : null;
-    const baseW = pref?.w ?? (wantSplit ? Math.max(700, this.lastEditorSize?.w || 560) : (this.lastEditorSize?.w || 560));
+    const baseW = pref?.w ?? (wantSplit ? Math.max(660, this.lastEditorSize?.w || 560) : (this.lastEditorSize?.w || 560));
     const baseH = pref?.h ?? (this.lastEditorSize?.h || 410);
-    const w = clamp(Math.round(baseW), 340, Math.max(760, cw - 24));
-    const h = clamp(Math.round(baseH), 220, Math.max(520, ch - 24));
+    const w = clamp(Math.round(baseW), 340, Math.max(360, cw - 24));
+    const h = clamp(Math.round(baseH), 220, Math.max(240, ch - 24));
 
     // Anchor in true WORLD coordinates `(wx, wy)` on the infinite Matrix grid!
     // Never clamped once placed — moves freely anywhere on the grid and pans with the canvas.
     let wx = 0;
     let wy = 0;
-    if (!isNew && node && pref) {
+    if (hasGridNode && pref) {
       wx = Math.round(node.gx * GRID_UNIT + pref.dxW);
       wy = Math.round(node.gy * GRID_UNIT + pref.dyW);
-    } else if (!isNew && node) {
+    } else if (hasGridNode) {
       const r = nodeScreenRect(node, this.camera);
       // Place cleanly beside the node on first open; nudge initial spawn into view without ever clamping later drags
       const prefSx = r.x + r.w + 18 + w <= cw - 12
@@ -1299,7 +1378,7 @@ export default class MatrixView extends View {
       wx = Math.round(wpt.x);
       wy = Math.round(wpt.y);
     } else {
-      const wpt = screenToWorld(Math.round((cw - w) / 2), Math.round((ch - h) / 2), this.camera);
+      const wpt = screenToWorld(Math.max(12, Math.round((cw - w) / 2)), Math.max(12, Math.round((ch - h) / 2)), this.camera);
       wx = Math.round(wpt.x);
       wy = Math.round(wpt.y);
     }
@@ -1308,7 +1387,7 @@ export default class MatrixView extends View {
     const ed = {
       key,
       isNew,
-      nodeId: isNew ? null : node.id,
+      nodeId: hasGridNode ? node.id : null,
       nodeType: isNew ? "my-node" : node.node_type,
       name: isNew ? "New Node" : (node.name || node.node_type),
       family: isNew ? "yours" : (node.family || "yours"),
@@ -1316,9 +1395,21 @@ export default class MatrixView extends View {
       isFactoryOverride: isNew ? false : Boolean(node.is_factory_override),
       hasFactoryDefault: isNew ? false : Boolean(node.has_factory_default),
       tab,
+      activePane: tab === "kdl" ? "kdl" : "bash",
       split: wantSplit && tab !== "help",
       wrap: false,
       focused: tab !== "help",
+      findOpen: false,
+      findQuery: "",
+      replaceText: "",
+      findCase: false,
+      findRegex: false,
+      findIdx: 0,
+      findFocused: false,
+      replaceFocused: false,
+      findState: null,
+      replaceState: null,
+      history: { bash: { undo: [], redo: [] }, kdl: { undo: [], redo: [] } },
       wx,
       wy,
       w,
@@ -1375,8 +1466,12 @@ export default class MatrixView extends View {
     ed.closed = true;
     this.retireEditorState(ed.bashState, cx);
     this.retireEditorState(ed.kdlState, cx);
+    this.retireEditorState(ed.findState, cx);
+    this.retireEditorState(ed.replaceState, cx);
     ed.bashState = null;
     ed.kdlState = null;
+    ed.findState = null;
+    ed.replaceState = null;
     if (!quiet) {
       if (this.floatingEditors.length === 0) this.focusSelf(cx);
       this.notifyAll(cx);
@@ -1390,8 +1485,12 @@ export default class MatrixView extends View {
       ed.closed = true;
       this.retireEditorState(ed.bashState, cx);
       this.retireEditorState(ed.kdlState, cx);
+      this.retireEditorState(ed.findState, cx);
+      this.retireEditorState(ed.replaceState, cx);
       ed.bashState = null;
       ed.kdlState = null;
+      ed.findState = null;
+      ed.replaceState = null;
     }
     if (!quiet && cx) {
       this.focusSelf(cx);
@@ -1403,7 +1502,12 @@ export default class MatrixView extends View {
     const ed = this.floatingEditors.find(e => e.key === key);
     if (!ed) return;
     ed.tab = tab;
-    if (tab === "help") ed.split = false;
+    if (tab === "help") {
+      ed.split = false;
+      ed.findOpen = false;
+    } else {
+      ed.activePane = tab === "kdl" ? "kdl" : "bash";
+    }
     this.bringFloatingEditorToFront(key, cx);
     try {
       if (tab === "bash") ed.bashState?.focus?.();
@@ -1411,6 +1515,372 @@ export default class MatrixView extends View {
     } catch (_) {}
     this.notifyOverlayOnly(cx);
     cx.notify();
+  }
+
+  // ---- UI-Driven Code Editor Actions (Find/Replace, Comment, Indent, Move, Dup, KDL Chips) ----
+
+  getFloatingEditorActive(ed) {
+    if (!ed) return null;
+    const kind = ed.split ? (ed.activePane === "kdl" ? "kdl" : "bash") : (ed.tab === "kdl" ? "kdl" : "bash");
+    const state = kind === "kdl" ? ed.kdlState : ed.bashState;
+    let text = kind === "kdl" ? String(ed.kdlText || "") : String(ed.bashText || "");
+    try {
+      if (state) text = state.value();
+    } catch (_) {}
+    return { kind, state, text };
+  }
+
+  getFloatingEditorCursorInfo(ed) {
+    const active = this.getFloatingEditorActive(ed);
+    if (!active) return { line: 1, col: 1, selLen: 0, totalLines: 1, lang: "Bash" };
+    const { kind, state, text } = active;
+    let range = { start: 0, end: 0 };
+    try {
+      if (state?.selected_range) range = state.selected_range();
+    } catch (_) {}
+    const pos = clamp(Number(range?.end ?? 0), 0, text.length);
+    const start = clamp(Number(range?.start ?? pos), 0, text.length);
+    const prefix = text.slice(0, pos);
+    const linesBefore = prefix.split("\n");
+    return {
+      line: linesBefore.length,
+      col: linesBefore[linesBefore.length - 1].length + 1,
+      selLen: Math.abs(pos - start),
+      totalLines: text ? text.split("\n").length : 1,
+      lang: kind === "kdl" ? "KDL" : "Bash",
+    };
+  }
+
+  pushEditorHistory(ed, kind, snapshot) {
+    if (!ed?.history) return;
+    const h = kind === "kdl" ? ed.history.kdl : ed.history.bash;
+    if (h.undo[h.undo.length - 1] === snapshot) return;
+    h.undo.push(snapshot);
+    if (h.undo.length > 50) h.undo.shift();
+    h.redo.length = 0;
+  }
+
+  applyFloatingEditorBufferEdit(ed, kind, nextText, nextSelRange = null, recordUndo = true) {
+    const state = kind === "kdl" ? ed.kdlState : ed.bashState;
+    const prevText = kind === "kdl" ? String(ed.kdlText || "") : String(ed.bashText || "");
+    if (recordUndo && prevText !== nextText) {
+      this.pushEditorHistory(ed, kind, prevText);
+    }
+    ed._suppressHistory = true;
+    try {
+      if (state) {
+        state.set_value(nextText);
+        if (nextSelRange && state.set_selected_range) {
+          state.set_selected_range(nextSelRange);
+        }
+      }
+    } catch (_) {
+    } finally {
+      ed._suppressHistory = false;
+    }
+    if (kind === "kdl") ed.kdlText = nextText;
+    else ed.bashText = nextText;
+    ed.dirty = true;
+  }
+
+  undoRedoFloatingEditor(key, isRedo, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    const active = this.getFloatingEditorActive(ed);
+    if (!ed || !active || !ed.history) return;
+    const { kind, text } = active;
+    const h = kind === "kdl" ? ed.history.kdl : ed.history.bash;
+    const src = isRedo ? h.redo : h.undo;
+    const dst = isRedo ? h.undo : h.redo;
+    if (src.length === 0) return;
+    const nextText = src.pop();
+    dst.push(text);
+    if (dst.length > 50) dst.shift();
+    this.applyFloatingEditorBufferEdit(ed, kind, nextText, null, false);
+    this.notifyOverlayOnly(cx);
+  }
+
+  floatingEditorEditLines(key, action, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    const active = this.getFloatingEditorActive(ed);
+    if (!ed || !active?.state) return;
+    const { kind, state, text } = active;
+    let range = { start: 0, end: 0 };
+    try { range = state.selected_range(); } catch (_) {}
+    const selStart = clamp(Math.min(range.start || 0, range.end || 0), 0, text.length);
+    const selEnd = clamp(Math.max(range.start || 0, range.end || 0), 0, text.length);
+
+    if (action === "undo") {
+      this.undoRedoFloatingEditor(key, false, cx);
+      return;
+    }
+    if (action === "redo") {
+      this.undoRedoFloatingEditor(key, true, cx);
+      return;
+    }
+    if (action === "select_all") {
+      try {
+        state.focus?.();
+        state.set_selected_range({ start: 0, end: text.length });
+      } catch (_) {}
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+
+    const lineStart = text.lastIndexOf("\n", Math.max(0, selStart - 1)) + 1;
+    const effEnd = selEnd > selStart && text[selEnd - 1] === "\n" ? selEnd - 1 : selEnd;
+    const nextNl = text.indexOf("\n", effEnd);
+    const lineEnd = nextNl < 0 ? text.length : nextNl;
+    const block = text.slice(lineStart, lineEnd);
+    const lines = block.split("\n");
+
+    let replacement = block;
+    let replaceFrom = lineStart;
+    let replaceTo = lineEnd;
+    let nextSelStart = lineStart;
+    let nextSelEnd = lineEnd;
+
+    if (action === "comment") {
+      const prefix = kind === "kdl" ? "// " : "# ";
+      const rawPrefix = kind === "kdl" ? "//" : "#";
+      const allCommented = lines.every(l => !l.trim() || l.trimStart().startsWith(rawPrefix));
+      const updated = lines.map(l => {
+        if (!l.trim()) return l;
+        if (allCommented) {
+          return l.replace(kind === "kdl" ? /^(\s*)\/\/\s?/ : /^(\s*)#\s?/, "$1");
+        }
+        return l.replace(/^(\s*)/, `$1${prefix}`);
+      });
+      replacement = updated.join("\n");
+      nextSelEnd = replaceFrom + replacement.length;
+    } else if (action === "indent") {
+      replacement = lines.map(l => `  ${l}`).join("\n");
+      nextSelEnd = replaceFrom + replacement.length;
+    } else if (action === "outdent") {
+      replacement = lines.map(l => (l.startsWith("  ") ? l.slice(2) : l.startsWith("\t") || l.startsWith(" ") ? l.slice(1) : l)).join("\n");
+      nextSelEnd = replaceFrom + replacement.length;
+    } else if (action === "duplicate") {
+      replacement = `${block}\n${block}`;
+      nextSelStart = lineStart + block.length + 1;
+      nextSelEnd = lineStart + replacement.length;
+    } else if (action === "move_up") {
+      if (lineStart === 0) return;
+      const prevStart = text.lastIndexOf("\n", Math.max(0, lineStart - 2)) + 1;
+      const prevLine = text.slice(prevStart, lineStart - 1);
+      replaceFrom = prevStart;
+      replaceTo = lineEnd;
+      replacement = `${block}\n${prevLine}`;
+      nextSelStart = prevStart;
+      nextSelEnd = prevStart + block.length;
+    } else if (action === "move_down") {
+      if (nextNl < 0) return;
+      const afterEnd = text.indexOf("\n", nextNl + 1);
+      const nextLineEnd = afterEnd < 0 ? text.length : afterEnd;
+      const nextLine = text.slice(nextNl + 1, nextLineEnd);
+      replaceFrom = lineStart;
+      replaceTo = nextLineEnd;
+      replacement = `${nextLine}\n${block}`;
+      nextSelStart = lineStart + nextLine.length + 1;
+      nextSelEnd = nextSelStart + block.length;
+    } else {
+      return;
+    }
+
+    const nextText = text.slice(0, replaceFrom) + replacement + text.slice(replaceTo);
+    this.applyFloatingEditorBufferEdit(ed, kind, nextText, { start: nextSelStart, end: nextSelEnd }, true);
+    try { state.focus?.(); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  insertKdlSnippetIntoFloatingEditor(key, chipKind, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    if (ed.tab === "help") ed.tab = "kdl";
+    if (!ed.split) ed.tab = "kdl";
+    ed.activePane = "kdl";
+    const snippets = {
+      text: '    row { text "query" label="Query" default="" placeholder="type here…" port=#true flex=1 }',
+      toggle: '    row { toggle "flag" label="Flag" flag="-i" default=#false width="half" }',
+      number: '    row { number "limit" label="Limit" default=10 min=1 max=500 step=1 port=#true }',
+      dropdown: '    row { dropdown "mode" label="Mode" options="lines,words,chars" default="lines" }',
+      path: '    row { path "file" label="File" kind="file" default="" placeholder="path…" port=#true flex=1 }',
+      code: '    row { code "expr" label="Script" lang="jq" lines=3 default="." flex=1 }',
+      section: '    section "Advanced" collapsed=#true {\n      row { text "extra" label="Extra" default="" flex=1 }\n    }',
+      preview: '    preview lines=2',
+      port: '    in "extra" kind="value" help="extra input"',
+    };
+    const snippet = snippets[chipKind];
+    if (!snippet) return;
+    const st = ed.kdlState;
+    let cur = String(ed.kdlText || "");
+    try { if (st) cur = st.value(); } catch (_) {}
+    let pos = cur.length;
+    try {
+      const r = st?.selected_range?.();
+      if (r && Number.isFinite(r.end) && r.end > 0) pos = clamp(r.end, 0, cur.length);
+      else {
+        // Smart default: insert right inside `layout { ... }` (or `ports { ... }` for `+port`)!
+        const anchorRe = chipKind === "port" ? /ports\s*\{/ : /layout[^{]*\{/;
+        const m = cur.match(anchorRe);
+        if (m && m.index != null) pos = m.index + m[0].length;
+      }
+    } catch (_) {}
+    const insertTxt = `\n${snippet}`;
+    const nextText = cur.slice(0, pos) + insertTxt + cur.slice(pos);
+    this.applyFloatingEditorBufferEdit(ed, "kdl", nextText, { start: pos + 1, end: pos + insertTxt.length }, true);
+    try { st?.focus?.(); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  toggleFloatingEditorFind(key, cx, forceOpen = null) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    const next = forceOpen === null ? !ed.findOpen : Boolean(forceOpen);
+    ed.findOpen = next;
+    if (next) {
+      if (ed.tab === "help") ed.tab = "bash";
+      if (!ed.findState) {
+        try {
+          const fs = InputState.new({ placeholder: "Find in buffer…", value: ed.findQuery || "" });
+          fs.on("focus", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            ed.findFocused = true;
+            this.notifyOverlayOnly(c);
+            c.notify();
+          });
+          fs.on("blur", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            ed.findFocused = false;
+            c.notify();
+          });
+          fs.on("change", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            try { ed.findQuery = fs.value(); } catch (_) {}
+            ed.findIdx = 0;
+            this.notifyOverlayOnly(c);
+          });
+          fs.on("submit", (ev, c) => {
+            if (!this.alive || ed.closed) return;
+            this.jumpFloatingEditorMatch(ed.key, ev?.shift ? -1 : 1, c);
+          });
+          ed.findState = fs;
+        } catch (_) {}
+      }
+      if (!ed.replaceState) {
+        try {
+          const rs = InputState.new({ placeholder: "Replace with…", value: ed.replaceText || "" });
+          rs.on("focus", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            ed.replaceFocused = true;
+            this.notifyOverlayOnly(c);
+            c.notify();
+          });
+          rs.on("blur", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            ed.replaceFocused = false;
+            c.notify();
+          });
+          rs.on("change", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            try { ed.replaceText = rs.value(); } catch (_) {}
+          });
+          rs.on("submit", (_e, c) => {
+            if (!this.alive || ed.closed) return;
+            this.replaceFloatingEditorMatch(ed.key, false, c);
+          });
+          ed.replaceState = rs;
+        } catch (_) {}
+      }
+      try { ed.findState?.focus?.(); } catch (_) {}
+    } else {
+      ed.findFocused = false;
+      ed.replaceFocused = false;
+      const active = this.getFloatingEditorActive(ed);
+      try { active?.state?.focus?.(); } catch (_) {}
+    }
+    this.notifyOverlayOnly(cx);
+    cx.notify();
+  }
+
+  computeFloatingEditorMatches(ed) {
+    const q = String(ed?.findQuery || "");
+    if (!q) return [];
+    const active = this.getFloatingEditorActive(ed);
+    const text = active?.text || "";
+    if (!text) return [];
+    const matches = [];
+    if (ed.findRegex) {
+      try {
+        const re = new RegExp(q, ed.findCase ? "g" : "gi");
+        let m;
+        while ((m = re.exec(text)) !== null && matches.length < 500) {
+          if (m[0].length === 0) {
+            re.lastIndex++;
+            continue;
+          }
+          matches.push({ start: m.index, end: m.index + m[0].length });
+        }
+      } catch (_) {
+        return [];
+      }
+      return matches;
+    }
+    const hay = ed.findCase ? text : text.toLowerCase();
+    const needle = ed.findCase ? q : q.toLowerCase();
+    let pos = 0;
+    while (pos <= hay.length - needle.length && matches.length < 500) {
+      const idx = hay.indexOf(needle, pos);
+      if (idx < 0) break;
+      matches.push({ start: idx, end: idx + needle.length });
+      pos = idx + Math.max(1, needle.length);
+    }
+    return matches;
+  }
+
+  jumpFloatingEditorMatch(key, delta, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed) return;
+    const matches = this.computeFloatingEditorMatches(ed);
+    if (matches.length === 0) {
+      ed.findIdx = 0;
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+    ed.findIdx = ((ed.findIdx || 0) + delta + matches.length * 1000) % matches.length;
+    const m = matches[ed.findIdx];
+    const active = this.getFloatingEditorActive(ed);
+    try {
+      active?.state?.focus?.();
+      active?.state?.set_selected_range?.({ start: m.start, end: m.end });
+    } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  replaceFloatingEditorMatch(key, replaceAll, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    const active = this.getFloatingEditorActive(ed);
+    if (!ed || !active?.state) return;
+    const matches = this.computeFloatingEditorMatches(ed);
+    if (matches.length === 0) return;
+    const repl = String(ed.replaceText ?? "");
+    const { kind, state, text } = active;
+    let nextText = text;
+    let nextRange = null;
+    if (replaceAll) {
+      let out = text;
+      for (let i = matches.length - 1; i >= 0; i--) {
+        out = out.slice(0, matches[i].start) + repl + out.slice(matches[i].end);
+      }
+      nextText = out;
+      ed.findIdx = 0;
+    } else {
+      const idx = clamp(ed.findIdx || 0, 0, matches.length - 1);
+      const m = matches[idx];
+      nextText = text.slice(0, m.start) + repl + text.slice(m.end);
+      nextRange = { start: m.start, end: m.start + repl.length };
+    }
+    this.applyFloatingEditorBufferEdit(ed, kind, nextText, nextRange, true);
+    try { state.focus?.(); } catch (_) {}
+    this.notifyOverlayOnly(cx);
   }
 
   toggleFloatingEditorSplit(key, cx) {
@@ -2658,7 +3128,7 @@ export default class MatrixView extends View {
     const left = this.inspectorOpen ? (this.inspectorWidth + 6) : 0;
     const top = 48
       + (this.bashBarOpen ? 46 : 0)
-      + (this.paletteOpen ? 200 : 0)
+      + (this.paletteOpen ? 224 : 0)
       + (this.graph?.subgrid ? 38 : 0);
     return { left: left + 1, top: top + 1 };
   }
@@ -5335,7 +5805,7 @@ export default class MatrixView extends View {
       .child(header)
       .when(this.bashBarOpen, el => el.child(bashBar))
       .when(this.paletteOpen, el =>
-        el.child(div().w_full().h(200).flex_none().child(this.palette))
+        el.child(div().w_full().h(224).flex_none().child(this.palette))
       )
       .when(Boolean(subgridBar), el => el.child(subgridBar))
       .child(workspace);
