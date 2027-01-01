@@ -8,7 +8,7 @@ import { h_flex, v_flex, Input } from "gpui-base";
 import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
-  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED, PINK,
   MATRIX_TERM_BLOCKS_KEY,
   sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META, safeText, truncate,
 } from "./theme.js";
@@ -54,14 +54,15 @@ export class PaletteView extends View {
       }
     }
 
-    const totalItems = blockCards.length + cards.length;
+    const showNewKdlCard = !query && (activeCat === "yours" || activeCat === "all");
+    const totalItems = blockCards.length + cards.length + (showNewKdlCard ? 1 : 0);
     const totalContentW = totalItems > 0 ? totalItems * CARD_W + (totalItems - 1) * CARD_GAP + 20 : 0;
     const maxScrollX = Math.max(0, totalContentW - Math.max(200, this.shelfW));
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
     if (scrollX !== (h.paletteScrollX || 0)) h.paletteScrollX = scrollX;
 
     // Top search + signal legend strip
-    const searchDisplay = h.paletteQuery || "Search command or primitive (cat, grep, sed, var=, if, for…)  [/]";
+    const searchDisplay = h.paletteQuery || "Search primitives or custom .kdl nodes (cat, grep, Tap…)  [/]";
 
     const topStrip = h_flex()
       .w_full()
@@ -241,8 +242,14 @@ export class PaletteView extends View {
     for (let i = 0; i < blockCards.length; i++) {
       track.child(this.renderTermBlockCard(blockCards[i]));
     }
+    if (showNewKdlCard && activeCat === "yours") {
+      track.child(this.renderNewKdlMakerCard());
+    }
     for (let i = 0; i < cards.length; i++) {
       track.child(this.renderMiniCard(cards[i]));
+    }
+    if (showNewKdlCard && activeCat === "all") {
+      track.child(this.renderNewKdlMakerCard());
     }
 
     const shelf = div()
@@ -328,6 +335,60 @@ export class PaletteView extends View {
       .child(topStrip)
       .child(catBar)
       .child(shelf);
+  }
+
+  renderNewKdlMakerCard() {
+    const h = this.host;
+    return v_flex()
+      .id("mx-pal-new-kdl")
+      .w(CARD_W)
+      .h(110)
+      .flex_none()
+      .rounded(9)
+      .bg(alpha(PINK, 0.08))
+      .border(2)
+      .border_color(alpha(PINK, 0.72))
+      .p(9)
+      .gap(4)
+      .justify_between()
+      .overflow_hidden()
+      .cursor_pointer()
+      .on_mouse_down("left", (_ev, cx) => {
+        cx.stop_propagation();
+        h.openNewKdlMaker(cx);
+      })
+      .child(
+        h_flex()
+          .items_center()
+          .justify_between()
+          .child(div().text_size(14).font_weight(700).text_color(WHITE).child("+ New Node"))
+          .child(
+            div()
+              .px(6)
+              .py(1)
+              .rounded(4)
+              .bg(alpha(PINK, 0.22))
+              .text_size(10.5)
+              .font_weight(700)
+              .text_color(PINK)
+              .child(".kdl")
+          )
+      )
+      .child(
+        div()
+          .text_size(11.5)
+          .text_color(MUTED)
+          .child("Design custom bash nodes & UI layouts")
+      )
+      .child(
+        div()
+          .w_full()
+          .truncate()
+          .text_size(10.5)
+          .font_weight(600)
+          .text_color(PINK)
+          .child("row · toggle · stepper · tap →")
+      );
   }
 
   renderTermBlockCard(tb) {

@@ -1,0 +1,21 @@
+// Internal Law-1 fallback node: arbitrary CLI command
+node "command" name="cmd" family="shell" effect="unknown" summary="CLI command" visible=#false {
+  words "command" "cmd" "cli" "exec" "run" "raw"
+
+  ports {
+    in "in" kind="stream" help="stdin"
+    out "out" kind="stream" help="stdout"
+    out "status" kind="status" help="exit status"
+  }
+
+  bash run="{raw}"
+
+  layout badge="cli cmd" {
+    row {
+      text-input "raw" label="Command" default="" placeholder="any CLI command…" flex=1 help="raw CLI command preserved losslessly"
+    }
+    preview lines=1
+  }
+
+  exit 0 means="ok" failed=#false
+}

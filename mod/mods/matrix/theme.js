@@ -301,6 +301,54 @@ export function kindsCompatible(outKind, inKind) {
   return false;
 }
 
+/**
+ * Compatibility rule for AUTO-WIRING on drop (hard guard: NEVER auto-wire `stderr` -> `stream`!).
+ */
+export function autoWireCompatible(outKind, inKind) {
+  if (outKind === "stderr" && inKind !== "stderr" && inKind !== "any") return false;
+  return kindsCompatible(outKind, inKind);
+}
+
+/**
+ * Detect when a wire drag hovers over a port that is INCOMPATIBLE or would create a CYCLE,
+ * so the UI can show `cursor_not_allowed()` + a clear red rejection ring.
+ */
+export function findInvalidPortTarget(graph, cam, sx, sy, opts) {
+  if (!graph || !Array.isArray(graph.nodes)) return null;
+  const { wantSide, wireKind, excludeNodeId, fromNodeForCycle, toNodeForCycle } = opts || {};
+  let best = null;
+  let bestDist = opts?.radius ?? 24;
+  for (let ni = 0; ni < graph.nodes.length; ni++) {
+    const n = graph.nodes[ni];
+    const ports = staticPortsForNode(n, wantSide);
+    for (let pi = 0; pi < ports.length; pi++) {
+      const p = ports[pi];
+      const pos = portScreenPos(n, p.id, wantSide, cam);
+      const d = Math.hypot(pos.x - sx, pos.y - sy);
+      if (d >= bestDist) continue;
+      if (excludeNodeId != null && n.id === excludeNodeId) {
+        bestDist = d;
+        best = { node: n, port: p, side: wantSide, x: pos.x, y: pos.y, reason: "Cannot connect node to itself" };
+        continue;
+      }
+      const compat = wantSide === "in" ? kindsCompatible(wireKind, p.kind) : kindsCompatible(p.kind, wireKind);
+      if (!compat) {
+        bestDist = d;
+        best = { node: n, port: p, side: wantSide, x: pos.x, y: pos.y, reason: `Incompatible (${wireKind} ✕ ${p.kind})` };
+        continue;
+      }
+      const cycle = wantSide === "in"
+        ? (fromNodeForCycle != null && isForbiddenPair(graph, fromNodeForCycle, n.id))
+        : (toNodeForCycle != null && isForbiddenPair(graph, n.id, toNodeForCycle));
+      if (cycle) {
+        bestDist = d;
+        best = { node: n, port: p, side: wantSide, x: pos.x, y: pos.y, reason: "Would create a cycle" };
+      }
+    }
+  }
+  return best;
+}
+
 export function isForbiddenPair(graph, fromNodeId, toNodeId) {
   if (!graph || fromNodeId === toNodeId) return true;
   const pairs = graph.snap_rules?.forbidden_pairs;
@@ -498,8 +546,9 @@ export function knifeTrailHitWires(graph, cam, trail) {
 }
 
 /**
- * Live zero-padding Bitwig auto-push preview BEFORE MouseUp (matches Rust `resolve_collisions` 1:1).
- * Supports single-node drags, multi-selected group drags, and palette drops.
+ * Live zero-padding Bitwig auto-push preview BEFORE MouseUp (matches Rust `resolve_collisions` 1:1):
+ *  - Shallow vertical skim (`ovY <= 2 && ovX >= 3`) pushes vertically instead of scattering horizontal chains
+ *  - Multi-selected group drags compute a rigid union `SelectionHull` domino push
  * Returns a `Map<nodeId, { gx, gy, node }>` of ONLY the displaced neighbor nodes.
  */
 export function previewCollisionShifts(graph, anchorRects) {
@@ -507,8 +556,31 @@ export function previewCollisionShifts(graph, anchorRects) {
   if (!nodes.length || !Array.isArray(anchorRects) || anchorRects.length === 0) return new Map();
   const anchorIds = new Set(anchorRects.map(a => a.id));
   const all = [];
-  for (let i = 0; i < anchorRects.length; i++) {
-    const a = anchorRects[i];
+  if (anchorRects.length > 1) {
+    // Rigid multi-select SelectionHull domino push (never splits internal selection!)
+    let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+    for (let i = 0; i < anchorRects.length; i++) {
+      const a = anchorRects[i];
+      const w = Math.max(14, a.gw || 16);
+      const h = Math.max(8, a.gh || 9);
+      if (a.gx < minX) minX = a.gx;
+      if (a.gy < minY) minY = a.gy;
+      if (a.gx + w > maxX) maxX = a.gx + w;
+      if (a.gy + h > maxY) maxY = a.gy + h;
+    }
+    all.push({
+      isAnchor: true,
+      id: -999,
+      gx: minX,
+      gy: minY,
+      origGx: minX,
+      origGy: minY,
+      gw: maxX - minX,
+      gh: maxY - minY,
+      node: null,
+    });
+  } else {
+    const a = anchorRects[0];
     all.push({
       isAnchor: true,
       id: a.id,
@@ -549,16 +621,22 @@ export function previewCollisionShifts(graph, anchorRects) {
         const ox = a.gx < b.gx + b.gw && a.gx + a.gw > b.gx;
         const oy = a.gy < b.gy + b.gh && a.gy + a.gh > b.gy;
         if (ox && oy) {
+          const ovX = Math.min(a.gx + a.gw, b.gx + b.gw) - Math.max(a.gx, b.gx);
+          const ovY = Math.min(a.gy + a.gh, b.gy + b.gh) - Math.max(a.gy, b.gy);
           const pushR = a.gx + a.gw - b.gx;
           const pushL = b.gx + b.gw - a.gx;
           const pushD = a.gy + a.gh - b.gy;
           const pushU = b.gy + b.gh - a.gy;
-          const minX = Math.min(pushR, pushL);
-          const minY = Math.min(pushD, pushU);
-          if (minX <= minY + 4) {
-            b.gx = clamp(pushR <= pushL ? a.gx + a.gw : a.gx - b.gw, -10000, 10000);
-          } else {
+          if (ovY <= 2 && ovX >= 3) {
             b.gy = clamp(pushD <= pushU ? a.gy + a.gh : a.gy - b.gh, -10000, 10000);
+          } else {
+            const minX = Math.min(pushR, pushL);
+            const minY = Math.min(pushD, pushU);
+            if (minX <= minY + 4) {
+              b.gx = clamp(pushR <= pushL ? a.gx + a.gw : a.gx - b.gw, -10000, 10000);
+            } else {
+              b.gy = clamp(pushD <= pushU ? a.gy + a.gh : a.gy - b.gh, -10000, 10000);
+            }
           }
           moved = true;
         }
@@ -705,6 +783,8 @@ export function findModuleDropTarget(graph, cam, sx, sy, opts) {
     dragPortsOut = [],
     excludeNodeId = null,
     autoWire = true,
+    lastDockTargetId = null,
+    lastDockSide = null,
   } = opts || {};
 
   const wpt = screenToWorld(sx, sy, cam);
@@ -722,7 +802,18 @@ export function findModuleDropTarget(graph, cam, sx, sy, opts) {
   if (!target) return null;
 
   const tr = nodeWorldRect(target);
-  const side = wpt.x < tr.x + tr.w / 2 ? "left" : "right";
+  const midX = tr.x + tr.w / 2;
+  const deadzone = GRID_UNIT * 0.5; // 0.5-cell midpoint hysteresis prevents left/right strobing!
+  let side;
+  if (lastDockTargetId === target.id && (lastDockSide === "left" || lastDockSide === "right")) {
+    if (lastDockSide === "left") {
+      side = wpt.x > midX + deadzone ? "right" : "left";
+    } else {
+      side = wpt.x < midX - deadzone ? "left" : "right";
+    }
+  } else {
+    side = wpt.x < midX ? "left" : "right";
+  }
   const tw = Math.max(14, target.gw || 16);
   const th = Math.max(8, target.gh || 9);
   const targetGx = side === "left" ? target.gx : clamp(target.gx + tw, -10000, 10000);
@@ -746,10 +837,10 @@ export function findModuleDropTarget(graph, cam, sx, sy, opts) {
       const tIn = tIns.find(p => p.id === w.to_port);
       const tInKind = tIn?.kind || w.kind;
       const bestIn = bIns
-        .filter(p => kindsCompatible(w.kind, p.kind))
+        .filter(p => autoWireCompatible(w.kind, p.kind))
         .sort((a, b) => portPairPriority(w.kind, b.kind, w.from_port, b.id) - portPairPriority(w.kind, a.kind, w.from_port, a.id))[0];
       const bestOut = bOuts
-        .filter(p => kindsCompatible(p.kind, tInKind))
+        .filter(p => autoWireCompatible(p.kind, tInKind))
         .sort((a, b) => portPairPriority(b.kind, tInKind, b.id, w.to_port) - portPairPriority(a.kind, tInKind, a.id, w.to_port))[0];
       if (!bestIn || !bestOut) continue;
       if (excludeNodeId != null && (isForbiddenPair(graph, w.from_node, excludeNodeId) || isForbiddenPair(graph, excludeNodeId, target.id))) continue;
@@ -777,10 +868,10 @@ export function findModuleDropTarget(graph, cam, sx, sy, opts) {
         const dIn = dstIns.find(p => p.id === w.to_port);
         const dInKind = dIn?.kind || w.kind;
         const bestIn = bIns
-          .filter(p => kindsCompatible(w.kind, p.kind))
+          .filter(p => autoWireCompatible(w.kind, p.kind))
           .sort((a, b) => portPairPriority(w.kind, b.kind, w.from_port, b.id) - portPairPriority(w.kind, a.kind, w.from_port, a.id))[0];
         const bestOut = bOuts
-          .filter(p => kindsCompatible(p.kind, dInKind))
+          .filter(p => autoWireCompatible(p.kind, dInKind))
           .sort((a, b) => portPairPriority(b.kind, dInKind, b.id, w.to_port) - portPairPriority(a.kind, dInKind, a.id, w.to_port))[0];
         if (
           bestIn &&
@@ -801,7 +892,7 @@ export function findModuleDropTarget(graph, cam, sx, sy, opts) {
   }
 
   if (!wirePreview) {
-    // Direct smart auto-wire between facing edges
+    // Direct parallel row-aligned / smart auto-wire between facing edges (hard stderr -> stream guard!)
     const leftPorts = side === "left" ? bOuts : tOuts;
     const rightPorts = side === "left" ? tIns : bIns;
     const rightNodeId = side === "left" ? target.id : excludeNodeId;
@@ -810,25 +901,63 @@ export function findModuleDropTarget(graph, cam, sx, sy, opts) {
         ? isForbiddenPair(graph, excludeNodeId, target.id)
         : isForbiddenPair(graph, target.id, excludeNodeId)
     );
-    if (!cycleBlocked) {
-      let bestScore = -1;
+    if (!cycleBlocked && leftPorts.length > 0 && rightPorts.length > 0) {
+      // Pass 1: row-aligned facing pairs
+      const alignedPairs = [];
+      const usedIn = new Set();
       for (let oi = 0; oi < leftPorts.length; oi++) {
         const op = leftPorts[oi];
+        const oy = (oi + 0.5) / leftPorts.length;
+        let bestRow = null;
         for (let ii = 0; ii < rightPorts.length; ii++) {
+          if (usedIn.has(ii)) continue;
           const ip = rightPorts[ii];
-          if (!kindsCompatible(op.kind, ip.kind)) continue;
+          if (!autoWireCompatible(op.kind, ip.kind)) continue;
           if (rightNodeId != null && wires.some(w => w.to_node === rightNodeId && w.to_port === ip.id)) continue;
-          const score = portPairPriority(op.kind, ip.kind, op.id, ip.id);
-          if (score > bestScore) {
-            bestScore = score;
-            wirePreview = {
-              mode: "connect",
-              kind: op.kind === "any" ? ip.kind : op.kind,
-              srcNode: side === "left" ? null : target,
-              dstNode: side === "left" ? target : null,
-              outLabel: op.label,
-              inLabel: ip.label,
-            };
+          const iy = (ii + 0.5) / rightPorts.length;
+          if (Math.abs(oy - iy) <= 0.14) {
+            const sc = portPairPriority(op.kind, ip.kind, op.id, ip.id) + (op.kind === ip.kind ? 50 : 0);
+            if (!bestRow || sc > bestRow.sc) bestRow = { sc, ii, op, ip };
+          }
+        }
+        if (bestRow) {
+          usedIn.add(bestRow.ii);
+          alignedPairs.push(bestRow);
+        }
+      }
+      if (alignedPairs.length > 0) {
+        const primary = alignedPairs[0];
+        wirePreview = {
+          mode: "connect",
+          kind: primary.op.kind === "any" ? primary.ip.kind : primary.op.kind,
+          srcNode: side === "left" ? null : target,
+          dstNode: side === "left" ? target : null,
+          outLabel: alignedPairs.length > 1 ? `${alignedPairs.length} ports` : primary.op.label,
+          inLabel: alignedPairs.length > 1 ? "parallel" : primary.ip.label,
+          pairCount: alignedPairs.length,
+        };
+      } else {
+        // Pass 2: at most 1 best compatible pair
+        let bestScore = -1;
+        for (let oi = 0; oi < leftPorts.length; oi++) {
+          const op = leftPorts[oi];
+          for (let ii = 0; ii < rightPorts.length; ii++) {
+            const ip = rightPorts[ii];
+            if (!autoWireCompatible(op.kind, ip.kind)) continue;
+            if (rightNodeId != null && wires.some(w => w.to_node === rightNodeId && w.to_port === ip.id)) continue;
+            const score = portPairPriority(op.kind, ip.kind, op.id, ip.id) + (op.kind === ip.kind ? 40 : 0);
+            if (score > bestScore) {
+              bestScore = score;
+              wirePreview = {
+                mode: "connect",
+                kind: op.kind === "any" ? ip.kind : op.kind,
+                srcNode: side === "left" ? null : target,
+                dstNode: side === "left" ? target : null,
+                outLabel: op.label,
+                inLabel: ip.label,
+                pairCount: 1,
+              };
+            }
           }
         }
       }
@@ -868,14 +997,14 @@ export function formatBytes(b) {
   return `${(n / (1024 * 1024)).toFixed(1)} MB`;
 }
 
-export function hitTestWire(graph, cam, px, py) {
+export function hitTestWire(graph, cam, px, py, maxDist = 11) {
   if (!graph || !Array.isArray(graph.wires)) return null;
   const nodeById = new Map();
   for (let i = 0; i < (graph.nodes || []).length; i++) {
     nodeById.set(graph.nodes[i].id, graph.nodes[i]);
   }
   let best = null;
-  let bestDist = 12;
+  let bestDist = maxDist;
   for (let wi = 0; wi < graph.wires.length; wi++) {
     const w = graph.wires[wi];
     const fn = nodeById.get(w.from_node);
@@ -883,6 +1012,16 @@ export function hitTestWire(graph, cam, px, py) {
     if (!fn || !tn) continue;
     const p0 = portScreenPos(fn, w.from_port, "out", cam);
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
+    if (isFlushDocked(fn, tn, p0, p1, cam.zoom)) {
+      const mx = (p0.x + p1.x) / 2;
+      const my = (p0.y + p1.y) / 2;
+      const d = Math.hypot(mx - px, my - py);
+      if (d < Math.max(12, maxDist + 2) && d < bestDist) {
+        bestDist = d;
+        best = w;
+      }
+      continue;
+    }
     const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
     for (let s = 1; s <= 15; s++) {
       const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 16);
@@ -894,6 +1033,159 @@ export function hitTestWire(graph, cam, px, py) {
     }
   }
   return best;
+}
+
+/**
+ * Single unified spatial hit-test stack driving BOTH hover cursors AND Focus Spotlight / Wire Peek:
+ *   1. Minimap  2. Ports (magnetic 13px)  3. Resizable corner handle  4. Node body  5. Wire curves  6. Empty canvas
+ */
+export function hitTestStage(graph, cam, sx, sy, canvasSize) {
+  if (!graph || !Array.isArray(graph.nodes)) return { kind: "empty" };
+  const cw = canvasSize?.w || 960;
+  const ch = canvasSize?.h || 520;
+  if (cw >= 340 && ch >= 200 && sx >= cw - 14 - 204 && sx <= cw - 14 && sy >= ch - 14 - 118 && sy <= ch - 14) {
+    return { kind: "minimap" };
+  }
+
+  // 2. Ports (top priority over card body!)
+  const portR = Math.max(10, Math.min(16, 13 * Math.max(0.75, cam.zoom)));
+  let bestPort = null;
+  let bestPortD = portR;
+  for (let i = graph.nodes.length - 1; i >= 0; i--) {
+    const n = graph.nodes[i];
+    for (const side of ["in", "out"]) {
+      const list = staticPortsForNode(n, side);
+      for (let pi = 0; pi < list.length; pi++) {
+        const p = list[pi];
+        const pos = portScreenPos(n, p.id, side, cam);
+        const d = Math.hypot(pos.x - sx, pos.y - sy);
+        if (d < bestPortD) {
+          bestPortD = d;
+          bestPort = { kind: "port", node: n, port: p, side, x: pos.x, y: pos.y };
+        }
+      }
+    }
+  }
+  if (bestPort) return bestPort;
+
+  // 3. Resizable card corner handle + 4. Card body
+  for (let i = graph.nodes.length - 1; i >= 0; i--) {
+    const n = graph.nodes[i];
+    const r = nodeScreenRect(n, cam);
+    if (sx >= r.x && sx <= r.x + r.w && sy >= r.y && sy <= r.y + r.h) {
+      if (n.resizable && sx >= r.x + r.w - 20 && sy >= r.y + r.h - 20) {
+        return { kind: "resize", node: n };
+      }
+      return { kind: "node", node: n };
+    }
+  }
+
+  // 5. Patch cords (clickable + Wire-Hover Live Stream Peek!)
+  const w = hitTestWire(graph, cam, sx, sy, 9);
+  if (w) {
+    const fn = graph.nodes.find(n => n.id === w.from_node) || null;
+    const tn = graph.nodes.find(n => n.id === w.to_node) || null;
+    return { kind: "wire", wire: w, fromNode: fn, toNode: tn, x: sx, y: sy };
+  }
+
+  return { kind: "empty" };
+}
+
+/**
+ * Compute Bitwig Focus Spotlight dimming sets:
+ *  - Port hover  -> wires touching that port = 1.00, unrelated = 0.15
+ *  - Wire hover  -> that wire = 1.00 + BOTH endpoint jacks highlight
+ *  - Node hover  -> 1-hop incoming/outgoing wires = 1.00 (or FULL transitive BFS chain when `altHeld`!)
+ *  - Selection   -> selected wires + 1-hop wires touching selected nodes = 1.00
+ *  - Neutral     -> `active: false` (all cables render at balanced 0.60 alpha)
+ */
+export function computeSpotlightState(graph, hoverTarget, sel, altHeld = false) {
+  const wires = graph?.wires || [];
+  const wireIds = new Set();
+  const portKeys = new Set();
+  if (!wires.length) return { active: false, wireIds, portKeys };
+
+  if (hoverTarget?.kind === "wire" && hoverTarget.wire) {
+    const w = hoverTarget.wire;
+    wireIds.add(w.id);
+    portKeys.add(`${w.from_node}:out:${w.from_port}`);
+    portKeys.add(`${w.to_node}:in:${w.to_port}`);
+    return { active: true, wireIds, portKeys };
+  }
+
+  if (hoverTarget?.kind === "port" && hoverTarget.node && hoverTarget.port) {
+    const nid = hoverTarget.node.id;
+    const pid = hoverTarget.port.id;
+    const side = hoverTarget.side;
+    portKeys.add(`${nid}:${side}:${pid}`);
+    for (let i = 0; i < wires.length; i++) {
+      const w = wires[i];
+      if ((side === "out" && w.from_node === nid && w.from_port === pid) || (side === "in" && w.to_node === nid && w.to_port === pid)) {
+        wireIds.add(w.id);
+        portKeys.add(`${w.from_node}:out:${w.from_port}`);
+        portKeys.add(`${w.to_node}:in:${w.to_port}`);
+      }
+    }
+    return { active: true, wireIds, portKeys };
+  }
+
+  if (hoverTarget?.kind === "node" && hoverTarget.node) {
+    const rootId = hoverTarget.node.id;
+    if (altHeld) {
+      // Transitive BFS upstream & downstream full pipeline trace!
+      const seenNodes = new Set([rootId]);
+      const upQ = [rootId];
+      while (upQ.length > 0) {
+        const cur = upQ.shift();
+        for (let i = 0; i < wires.length; i++) {
+          const w = wires[i];
+          if (w.to_node === cur) {
+            wireIds.add(w.id);
+            if (!seenNodes.has(w.from_node)) {
+              seenNodes.add(w.from_node);
+              upQ.push(w.from_node);
+            }
+          }
+        }
+      }
+      const downQ = [rootId];
+      while (downQ.length > 0) {
+        const cur = downQ.shift();
+        for (let i = 0; i < wires.length; i++) {
+          const w = wires[i];
+          if (w.from_node === cur) {
+            wireIds.add(w.id);
+            if (!seenNodes.has(w.to_node)) {
+              seenNodes.add(w.to_node);
+              downQ.push(w.to_node);
+            }
+          }
+        }
+      }
+    } else {
+      for (let i = 0; i < wires.length; i++) {
+        const w = wires[i];
+        if (w.from_node === rootId || w.to_node === rootId) {
+          wireIds.add(w.id);
+        }
+      }
+    }
+    return { active: true, wireIds, portKeys };
+  }
+
+  const selNodes = sel?.nodeIds || [];
+  const selWires = sel?.wireIds || [];
+  if (selNodes.length > 0 || selWires.length > 0) {
+    const ns = new Set(selNodes);
+    for (let i = 0; i < selWires.length; i++) wireIds.add(selWires[i]);
+    for (let i = 0; i < wires.length; i++) {
+      const w = wires[i];
+      if (ns.has(w.from_node) || ns.has(w.to_node)) wireIds.add(w.id);
+    }
+    return { active: true, wireIds, portKeys };
+  }
+
+  return { active: false, wireIds, portKeys };
 }
 
 /**

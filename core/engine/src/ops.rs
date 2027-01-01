@@ -4,7 +4,8 @@
 //! wire-only vs marquee deletion, middle-node auto-bridge, progressive Script
 //! split/collapse, Save-as-node, Undo/Redo) executes deterministically here in Rust.
 use crate::graph::{GraphNode, GraphState, GraphWire};
-use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, toml_to_json_pub, write_user_node_toml, NodeRegistry};
+use crate::kdl_nodes::{render_saved_kdl, synthesize_default_layout, STARTER_KDL_TEMPLATE};
+use crate::nodes::{delete_user_node, port_display_label, reset_factory_node, toml_to_json_pub, write_user_node_config, NodeRegistry};
 use crate::preview::{compute_for_each_items, evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, sanitize_slug, split_extra_flags};
@@ -71,6 +72,8 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             node_type: "script".into(),
                             gx: 1,
                             gy: 1,
+                            gw: None,
+                            gh: None,
                             fields,
                             span: Some((0, raw_bash.len())),
                             bypassed: false,
@@ -157,6 +160,8 @@ pub fn apply_in_memory(
                 node_type: node_type.clone(),
                 gx: gx.clamp(-10000, 10000),
                 gy: gy.clamp(-10000, 10000),
+                gw: None,
+                gh: None,
                 fields: reg.default_fields(&node_type),
                 span: None,
                 bypassed: false,
@@ -198,6 +203,8 @@ pub fn apply_in_memory(
                 node_type: "block".into(),
                 gx: gx.clamp(-10000, 10000),
                 gy: gy.clamp(-10000, 10000),
+                gw: None,
+                gh: None,
                 fields,
                 span: None,
                 bypassed: false,
@@ -249,6 +256,8 @@ pub fn apply_in_memory(
                 node_type: node_type.clone(),
                 gx,
                 gy,
+                gw: None,
+                gh: None,
                 fields: reg.default_fields(&node_type),
                 span: None,
                 bypassed: false,
@@ -337,6 +346,22 @@ pub fn apply_in_memory(
             }
         }
 
+        MatrixCommand::ResizeNode { node_id, gw, gh } => {
+            let cw = gw.clamp(16, 64);
+            let ch = gh.clamp(10, 42);
+            if let Some(n) = sess.graph.node(node_id) {
+                let (cur_w, cur_h) = node_grid_size(n, reg);
+                if cur_w != cw || cur_h != ch {
+                    sess.push_undo();
+                    if let Some(n2) = sess.graph.node_mut(node_id) {
+                        n2.gw = Some(cw);
+                        n2.gh = Some(ch);
+                    }
+                    resolve_collisions(&mut sess.graph, &[node_id], reg);
+                }
+            }
+        }
+
         MatrixCommand::InsertNodeOnWire {
             node_type,
             wire_id,
@@ -366,6 +391,8 @@ pub fn apply_in_memory(
                 node_type: node_type.clone(),
                 gx,
                 gy,
+                gw: None,
+                gh: None,
                 fields: reg.default_fields(&node_type),
                 span: None,
                 bypassed: false,
@@ -454,8 +481,15 @@ pub fn apply_in_memory(
                 return Err("dock_module requires node_id or node_type".into());
             };
 
-            let (tw, _th) = node_grid_size(&target.node_type, reg);
-            let (bw, _bh) = node_grid_size(&b_type, reg);
+            let (tw, _th) = node_grid_size(&target, reg);
+            let (bw, _bh) = if let Some(nid) = existing_id {
+                sess.graph
+                    .node(nid)
+                    .map(|n| node_grid_size(n, reg))
+                    .unwrap_or_else(|| node_type_default_size(&b_type, reg))
+            } else {
+                node_type_default_size(&b_type, reg)
+            };
 
             sess.push_undo();
 
@@ -478,6 +512,8 @@ pub fn apply_in_memory(
                     node_type: b_type.clone(),
                     gx: b_gx,
                     gy: b_gy,
+                    gw: None,
+                    gh: None,
                     fields: reg.default_fields(&b_type),
                     span: None,
                     bypassed: false,
@@ -520,8 +556,8 @@ pub fn apply_in_memory(
                     } else {
                         (target_node, target.node_type.as_str(), b_id, b_type.as_str())
                     };
-                    if let Some((out_port, in_port)) =
-                        find_auto_wire_pair(&sess.graph, left_id, left_type, right_id, right_type, reg)
+                    for (out_port, in_port) in
+                        find_auto_wire_pairs(&sess.graph, left_id, left_type, right_id, right_type, reg)
                     {
                         add_wire_checked(&mut sess.graph, left_id, &out_port, right_id, &in_port, reg, problems);
                     }
@@ -558,6 +594,8 @@ pub fn apply_in_memory(
                     node_type: n.node_type.clone(),
                     gx: (n.gx + 4).clamp(-10000, 10000),
                     gy: (n.gy + 12).clamp(-10000, 10000),
+                    gw: n.gw,
+                    gh: n.gh,
                     fields: n.fields.clone(),
                     span: None,
                     bypassed: n.bypassed,
@@ -873,6 +911,8 @@ pub fn apply_in_memory(
                 node_type: "set-var".into(),
                 gx: (target.gx - 18).clamp(-10000, 10000),
                 gy: target.gy,
+                gw: None,
+                gh: None,
                 fields,
                 span: None,
                 bypassed: false,
@@ -961,6 +1001,8 @@ pub fn apply_in_memory(
                     node_type: sn.node_type,
                     gx: sn.gx,
                     gy: sn.gy,
+                    gw: sn.gw,
+                    gh: sn.gh,
                     fields: sn.fields,
                     span: None,
                     bypassed: false,
@@ -1068,6 +1110,8 @@ pub fn apply_in_memory(
                 node_type: "script".into(),
                 gx: min_x.clamp(-10000, 10000),
                 gy: min_y.clamp(-10000, 10000),
+                gw: None,
+                gh: None,
                 fields,
                 span: None,
                 bypassed: false,
@@ -1148,6 +1192,8 @@ pub fn apply_in_memory(
                     node_type: pn.node_type,
                     gx: pn.gx - 2 + base_x,
                     gy: pn.gy - 2 + base_y,
+                    gw: pn.gw,
+                    gh: pn.gh,
                     fields: pn.fields,
                     span: None,
                     bypassed: false,
@@ -1219,21 +1265,17 @@ pub fn apply_in_memory(
             if bash_body.trim().is_empty() {
                 return Err("cannot save empty bash as a node".into());
             }
-            let escaped = bash_body.replace('\\', "\\\\").replace('"', "\\\"");
-            let raw_toml = format!(
-                "version = 1\nid = \"{slug}\"\nname = \"{}\"\nfamily = \"{fam}\"\neffect = \"{effect_str}\"\nsummary = \"Custom bash node.\"\n\n[ports]\nin = [{{ id = \"in\", kind = \"stream\", help = \"stdin\" }}]\nout = [{{ id = \"out\", kind = \"stream\", help = \"stdout\" }}, {{ id = \"status\", kind = \"status\", help = \"exit status\" }}]\n\n[bash]\nrun = \"{escaped}\"\n",
-                name.replace('"', "")
-            );
-            write_user_node_toml(&raw_toml, Some(&sess.cwd), project_only)?;
+            let raw_kdl = render_saved_kdl(&slug, &name, &fam, effect_str, &bash_body);
+            write_user_node_config(&raw_kdl, Some(&sess.cwd), project_only)?;
             *reg = NodeRegistry::load(Some(&sess.cwd));
         }
 
         MatrixCommand::SaveNodeConfig {
             node_type: _,
-            toml: raw_toml,
+            source: raw_cfg,
             project_only,
         } => {
-            match write_user_node_toml(&raw_toml, Some(&sess.cwd), project_only) {
+            match write_user_node_config(&raw_cfg, Some(&sess.cwd), project_only) {
                 Ok((_spec, _path)) => {
                     *reg = NodeRegistry::load(Some(&sess.cwd));
                 }
@@ -1242,7 +1284,7 @@ pub fn apply_in_memory(
                         severity: "error".into(),
                         message: msg,
                         node_id: None,
-                        help: Some("Fix the TOML or bash syntax and save again".into()),
+                        help: Some("Fix the KDL or bash syntax and save again".into()),
                     });
                 }
             }
@@ -1254,15 +1296,23 @@ pub fn apply_in_memory(
                 .ok_or_else(|| format!("node '{node_type}' not found"))?;
             let new_id = format!("{}-custom", sanitize_slug(&item.spec.id, "node"));
             let new_name = format!("{} (custom)", item.spec.name);
-            let mut dup_toml = item
-                .toml_source
-                .replace(&format!("id = \"{}\"", item.spec.id), &format!("id = \"{new_id}\""))
-                .replace(&format!("name = \"{}\"", item.spec.name), &format!("name = \"{new_name}\""))
-                .replace(&format!("family = \"{}\"", item.spec.family), "family = \"yours\"");
-            if !dup_toml.contains("family = \"yours\"") {
-                dup_toml.push_str("\nfamily = \"yours\"\n");
-            }
-            write_user_node_toml(&dup_toml, Some(&sess.cwd), false)?;
+            let dup_src = if item.is_kdl {
+                item.source
+                    .replace(&format!("node \"{}\"", item.spec.id), &format!("node \"{new_id}\""))
+                    .replace(&format!("name=\"{}\"", item.spec.name), &format!("name=\"{new_name}\""))
+                    .replace(&format!("family=\"{}\"", item.spec.family), "family=\"yours\"")
+            } else {
+                let mut s = item
+                    .source
+                    .replace(&format!("id = \"{}\"", item.spec.id), &format!("id = \"{new_id}\""))
+                    .replace(&format!("name = \"{}\"", item.spec.name), &format!("name = \"{new_name}\""))
+                    .replace(&format!("family = \"{}\"", item.spec.family), "family = \"yours\"");
+                if !s.contains("family = \"yours\"") {
+                    s.push_str("\nfamily = \"yours\"\n");
+                }
+                s
+            };
+            write_user_node_config(&dup_src, Some(&sess.cwd), false)?;
             *reg = NodeRegistry::load(Some(&sess.cwd));
         }
 
@@ -1573,21 +1623,45 @@ pub fn apply_in_memory(
     Ok(())
 }
 
-fn node_grid_size(node_type: &str, reg: &NodeRegistry) -> (i32, i32) {
-    if node_type == "probe" {
-        return (22, 13);
+fn node_type_default_size(node_type: &str, reg: &NodeRegistry) -> (i32, i32) {
+    if let Some(r) = reg.get(node_type) {
+        let def_w = r.spec.ui.gw.unwrap_or(if node_type == "probe" {
+            22
+        } else if r.spec.ui.frame || matches!(node_type, "script" | "awk" | "jq") {
+            18
+        } else {
+            16
+        });
+        let def_h = r.spec.ui.gh.unwrap_or(if node_type == "probe" {
+            13
+        } else if r.spec.ui.frame || matches!(node_type, "script" | "awk" | "jq") {
+            10
+        } else {
+            9
+        });
+        return (def_w, def_h);
     }
-    let is_frame = reg.get(node_type).map(|r| r.spec.ui.frame).unwrap_or(false);
-    if is_frame || matches!(node_type, "script" | "awk" | "jq") {
+    if node_type == "probe" {
+        (22, 13)
+    } else if matches!(node_type, "script" | "awk" | "jq") {
         (18, 10)
     } else {
         (16, 9)
     }
 }
 
+fn node_grid_size(node: &GraphNode, reg: &NodeRegistry) -> (i32, i32) {
+    let (def_w, def_h) = node_type_default_size(&node.node_type, reg);
+    (
+        node.gw.unwrap_or(def_w).clamp(14, 64),
+        node.gh.unwrap_or(def_h).clamp(8, 42),
+    )
+}
+
 /// Bitwig-style zero-padding auto-push overlap prevention:
-/// allows tight / flush side-by-side placement (`pad = 0`) and ONLY shifts neighbors
-/// when bounding boxes strictly overlap, along the minimum directional escape axis.
+/// - Allows tight / flush side-by-side placement (`pad = 0`)
+/// - Shallow vertical skim (`ov_y <= 2 && ov_x >= 3`) pushes vertically instead of scattering horizontal chains!
+/// - Otherwise shifts along the minimum directional escape axis.
 fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegistry) {
     let anchors: HashSet<u32> = anchor_ids.iter().copied().collect();
     for _iter in 0..48 {
@@ -1596,7 +1670,7 @@ fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegi
         for i in 0..len {
             let (aid, ax, ay, aw, ah) = {
                 let a = &graph.nodes[i];
-                let (w, h) = node_grid_size(&a.node_type, reg);
+                let (w, h) = node_grid_size(a, reg);
                 (a.id, a.gx, a.gy, w, h)
             };
             for j in 0..len {
@@ -1605,7 +1679,7 @@ fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegi
                 }
                 let (bid, bx, by, bw, bh) = {
                     let b = &graph.nodes[j];
-                    let (w, h) = node_grid_size(&b.node_type, reg);
+                    let (w, h) = node_grid_size(b, reg);
                     (b.id, b.gx, b.gy, w, h)
                 };
                 if anchors.contains(&bid) && !anchors.contains(&aid) {
@@ -1621,22 +1695,33 @@ fn resolve_collisions(graph: &mut GraphState, anchor_ids: &[u32], reg: &NodeRegi
                 let overlap_x = ax < bx + bw && ax + aw > bx;
                 let overlap_y = ay < by + bh && ay + ah > by;
                 if overlap_x && overlap_y {
+                    let ov_x = (ax + aw).min(bx + bw) - ax.max(bx);
+                    let ov_y = (ay + ah).min(by + bh) - ay.max(by);
                     let push_right = (ax + aw) - bx;
                     let push_left = (bx + bw) - ax;
                     let push_down = (ay + ah) - by;
                     let push_up = (by + bh) - ay;
-                    let min_x = push_right.min(push_left);
-                    let min_y = push_down.min(push_up);
-                    if min_x <= min_y + 4 {
-                        if push_right <= push_left {
-                            graph.nodes[j].gx = (ax + aw).clamp(-10000, 10000);
+                    // Shallow vertical skim tie-breaker: skimming top/bottom edge pushes vertically, preserving horizontal chains!
+                    if ov_y <= 2 && ov_x >= 3 {
+                        if push_down <= push_up {
+                            graph.nodes[j].gy = (ay + ah).clamp(-10000, 10000);
                         } else {
-                            graph.nodes[j].gx = (ax - bw).clamp(-10000, 10000);
+                            graph.nodes[j].gy = (ay - bh).clamp(-10000, 10000);
                         }
-                    } else if push_down <= push_up {
-                        graph.nodes[j].gy = (ay + ah).clamp(-10000, 10000);
                     } else {
-                        graph.nodes[j].gy = (ay - bh).clamp(-10000, 10000);
+                        let min_x = push_right.min(push_left);
+                        let min_y = push_down.min(push_up);
+                        if min_x <= min_y + 4 {
+                            if push_right <= push_left {
+                                graph.nodes[j].gx = (ax + aw).clamp(-10000, 10000);
+                            } else {
+                                graph.nodes[j].gx = (ax - bw).clamp(-10000, 10000);
+                            }
+                        } else if push_down <= push_up {
+                            graph.nodes[j].gy = (ay + ah).clamp(-10000, 10000);
+                        } else {
+                            graph.nodes[j].gy = (ay - bh).clamp(-10000, 10000);
+                        }
                     }
                     pushed_any = true;
                 }
@@ -1659,7 +1744,7 @@ fn resolve_collisions_rightward(graph: &mut GraphState, anchor_ids: &[u32], reg:
         for i in 0..len {
             let (aid, ax, ay, aw, ah) = {
                 let a = &graph.nodes[i];
-                let (w, h) = node_grid_size(&a.node_type, reg);
+                let (w, h) = node_grid_size(a, reg);
                 (a.id, a.gx, a.gy, w, h)
             };
             for j in 0..len {
@@ -1668,7 +1753,7 @@ fn resolve_collisions_rightward(graph: &mut GraphState, anchor_ids: &[u32], reg:
                 }
                 let (bid, bx, by, bw, bh) = {
                     let b = &graph.nodes[j];
-                    let (w, h) = node_grid_size(&b.node_type, reg);
+                    let (w, h) = node_grid_size(b, reg);
                     (b.id, b.gx, b.gy, w, h)
                 };
                 if anchors.contains(&bid) {
@@ -1692,6 +1777,14 @@ fn resolve_collisions_rightward(graph: &mut GraphState, anchor_ids: &[u32], reg:
             break;
         }
     }
+}
+
+/// Compatibility rule for AUTO-WIRING on drop (hard safety guard: NEVER auto-wire `stderr` -> `stream`!).
+fn auto_wire_compatible(out_kind: PortKind, in_kind: PortKind) -> bool {
+    if matches!(out_kind, PortKind::Stderr) && !matches!(in_kind, PortKind::Stderr | PortKind::Any) {
+        return false;
+    }
+    port_kinds_compatible(out_kind, in_kind)
 }
 
 fn port_kinds_compatible(out_kind: PortKind, in_kind: PortKind) -> bool {
@@ -1762,35 +1855,81 @@ fn node_in_ports(node_type: &str, reg: &NodeRegistry) -> Vec<(String, PortKind)>
     out
 }
 
-fn find_auto_wire_pair(
+/// Parallel Row-Aligned Multi-Port Auto-Wire (Bitwig Grid + Unix safety):
+///  - Pass 1: pair ALL open compatible facing `(out, in)` ports sharing the same vertical row
+///    (never auto-wiring `stderr -> stream` on drop!).
+///  - Pass 2: if Pass 1 yields 0 matches, pick at most 1 best compatible pair (preferring exact `PortKind`).
+fn find_auto_wire_pairs(
     graph: &GraphState,
     left_id: u32,
     left_type: &str,
     right_id: u32,
     right_type: &str,
     reg: &NodeRegistry,
-) -> Option<(String, String)> {
+) -> Vec<(String, String)> {
     if left_id == right_id || graph.would_cycle(left_id, right_id) {
-        return None;
+        return Vec::new();
     }
     let outs = node_out_ports(left_type, reg);
     let ins = node_in_ports(right_type, reg);
-    let mut best: Option<(i32, String, String)> = None;
-    for (oid, ok) in &outs {
-        for (iid, ik) in &ins {
-            if !port_kinds_compatible(*ok, *ik) {
+    if outs.is_empty() || ins.is_empty() {
+        return Vec::new();
+    }
+
+    // Pass 1: row-aligned facing ports (comparing normalized vertical center `(idx + 0.5) / count`)
+    let mut aligned: Vec<(String, String)> = Vec::new();
+    let mut used_in: HashSet<usize> = HashSet::new();
+    let out_cnt = outs.len() as f32;
+    let in_cnt = ins.len() as f32;
+    for (oi, (oid, ok)) in outs.iter().enumerate() {
+        let oy = (oi as f32 + 0.5) / out_cnt;
+        let mut best_in: Option<(i32, usize)> = None;
+        for (ii, (iid, ik)) in ins.iter().enumerate() {
+            if used_in.contains(&ii) {
+                continue;
+            }
+            if !auto_wire_compatible(*ok, *ik) {
                 continue;
             }
             if graph.wires.iter().any(|w| w.to_node == right_id && w.to_port == *iid) {
                 continue;
             }
-            let score = port_pair_priority(*ok, *ik, oid, iid);
+            let iy = (ii as f32 + 0.5) / in_cnt;
+            if (oy - iy).abs() <= 0.14 {
+                let exact_bonus = if ok == ik { 50 } else { 0 };
+                let score = port_pair_priority(*ok, *ik, oid, iid) + exact_bonus;
+                if best_in.map(|b| score > b.0).unwrap_or(true) {
+                    best_in = Some((score, ii));
+                }
+            }
+        }
+        if let Some((_, ii)) = best_in {
+            used_in.insert(ii);
+            aligned.push((oid.clone(), ins[ii].0.clone()));
+        }
+    }
+    if !aligned.is_empty() {
+        return aligned;
+    }
+
+    // Pass 2: fallback to at most 1 best compatible pair (preferring exact PortKind, blocking `stderr -> stream`)
+    let mut best: Option<(i32, String, String)> = None;
+    for (oid, ok) in &outs {
+        for (iid, ik) in &ins {
+            if !auto_wire_compatible(*ok, *ik) {
+                continue;
+            }
+            if graph.wires.iter().any(|w| w.to_node == right_id && w.to_port == *iid) {
+                continue;
+            }
+            let exact_bonus = if ok == ik { 40 } else { 0 };
+            let score = port_pair_priority(*ok, *ik, oid, iid) + exact_bonus;
             if best.as_ref().map(|b| score > b.0).unwrap_or(true) {
                 best = Some((score, oid.clone(), iid.clone()));
             }
         }
     }
-    best.map(|(_, o, i)| (o, i))
+    best.into_iter().map(|(_, o, i)| (o, i)).collect()
 }
 
 fn find_left_splice_wire(
@@ -1819,7 +1958,7 @@ fn find_left_splice_wire(
             .unwrap_or(w.kind);
         let Some((in_score, b_in_id)) = b_ins
             .iter()
-            .filter(|(_, bk)| port_kinds_compatible(w.kind, *bk))
+            .filter(|(_, bk)| auto_wire_compatible(w.kind, *bk))
             .map(|(bid, bk)| (port_pair_priority(w.kind, *bk, &w.from_port, bid), bid.clone()))
             .max_by_key(|(s, _)| *s)
         else {
@@ -1827,7 +1966,7 @@ fn find_left_splice_wire(
         };
         let Some((out_score, b_out_id)) = b_outs
             .iter()
-            .filter(|(_, bk)| port_kinds_compatible(*bk, target_in_kind))
+            .filter(|(_, bk)| auto_wire_compatible(*bk, target_in_kind))
             .map(|(bid, bk)| (port_pair_priority(*bk, target_in_kind, bid, &w.to_port), bid.clone()))
             .max_by_key(|(s, _)| *s)
         else {
@@ -1883,12 +2022,12 @@ fn find_right_splice_wire(
         .unwrap_or(w.kind);
     let b_in_id = b_ins
         .iter()
-        .filter(|(_, bk)| port_kinds_compatible(w.kind, *bk))
+        .filter(|(_, bk)| auto_wire_compatible(w.kind, *bk))
         .max_by_key(|(bid, bk)| port_pair_priority(w.kind, *bk, &w.from_port, bid))
         .map(|(bid, _)| bid.clone())?;
     let b_out_id = b_outs
         .iter()
-        .filter(|(_, bk)| port_kinds_compatible(*bk, dst_in_kind))
+        .filter(|(_, bk)| auto_wire_compatible(*bk, dst_in_kind))
         .max_by_key(|(bid, bk)| port_pair_priority(*bk, dst_in_kind, bid, &w.to_port))
         .map(|(bid, _)| bid.clone())?;
     if graph.would_cycle(target_id, b_id) || graph.would_cycle(b_id, w.to_node) {
@@ -2285,7 +2424,31 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 None
             };
 
-            let (gw, gh) = node_grid_size(&n.node_type, reg);
+            let (gw, gh) = node_grid_size(n, reg);
+            let layout = spec
+                .map(|sp| {
+                    if !sp.ui.layout.is_empty() {
+                        sp.ui.layout.clone()
+                    } else {
+                        synthesize_default_layout(sp)
+                    }
+                })
+                .unwrap_or_default();
+            let resizable = spec.map(|sp| sp.ui.resizable).unwrap_or(false) || n.node_type == "probe";
+            let is_pure_override = (n.node_type == "script" || n.node_type == "block")
+                && n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false);
+            let ran_fresh = sess.last_run.as_ref().map(|r| r.rev == sess.rev).unwrap_or(false);
+            let needs_trigger = !n.bypassed
+                && !ran_fresh
+                && !has_spool
+                && match effect {
+                    NodeEffect::Changes | NodeEffect::Interactive => true,
+                    NodeEffect::Unknown => {
+                        !is_pure_override
+                            && scope.map(|sc| sc.exit_code.is_none() && sc.out_lines == 0).unwrap_or(true)
+                    }
+                    _ => false,
+                };
 
             let mut preview_wired_args: HashMap<String, String> = HashMap::new();
             let is_arith = reg.is_arithmetic_node(&n.node_type);
@@ -2402,6 +2565,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
             } else {
                 0
             };
+            let src_text = item.map(|r| r.source.clone()).unwrap_or_default();
             NodeView {
                 id: n.id,
                 node_type: n.node_type.clone(),
@@ -2417,6 +2581,9 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 ports_in,
                 ports_out,
                 controls,
+                layout,
+                resizable,
+                needs_trigger,
                 badge,
                 hero_value,
                 pin_label,
@@ -2441,11 +2608,13 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 can_delete: item.map(|r| r.base_dir.is_some() && !r.has_factory_default).unwrap_or(false),
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
                 is_factory_override: item.map(|r| r.is_factory_override).unwrap_or(false),
-                toml_source: item.map(|r| r.toml_source.clone()).unwrap_or_default(),
+                kdl_source: src_text.clone(),
+                toml_source: src_text,
             }
         })
         .collect();
 
+    let node_needs_trigger: HashMap<u32, bool> = nodes.iter().map(|n| (n.id, n.needs_trigger)).collect();
     let wires: Vec<WireView> = sess
         .graph
         .wires
@@ -2456,6 +2625,9 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
             let to_sc = scopes.get(&w.to_node);
             let gated = to_sc.map(|s| s.lifecycle == "gated").unwrap_or(false)
                 || from_sc.map(|s| s.lifecycle == "gated").unwrap_or(false);
+            let needs_run = !gated
+                && (node_needs_trigger.get(&w.from_node).copied().unwrap_or(false)
+                    || node_needs_trigger.get(&w.to_node).copied().unwrap_or(false));
             let active = !gated
                 && from_sc
                     .map(|sc| match w.role {
@@ -2466,16 +2638,27 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                         WireRole::Capture => !sc.out_head.is_empty(),
                     })
                     .unwrap_or(false);
-            let badge = if gated {
-                None
+            let ran_empty = !gated
+                && !active
+                && !needs_run
+                && from_sc.and_then(|sc| sc.exit_code).is_some();
+            let state = if gated {
+                "gated".to_string()
+            } else if active {
+                "active".to_string()
+            } else if needs_run {
+                "needs_run".to_string()
+            } else if ran_empty {
+                "empty".to_string()
             } else {
-                from_sc.and_then(|sc| match w.role {
-                    WireRole::Pipe | WireRole::List if sc.out_lines > 0 => Some(format!("{}", sc.out_lines)),
-                    WireRole::TriggerOk | WireRole::TriggerFail => sc.exit_code.map(|c| if c == 0 { "0 ✓".into() } else { format!("{c} ✕") }),
-                    WireRole::Stderr if !sc.stderr_head.is_empty() => Some(format!("!{}", sc.stderr_head.len())),
-                    _ => None,
-                })
+                "idle".to_string()
             };
+
+            let (shape, peek_header, peek_lines) = build_wire_peek(w, from_sc, &state);
+
+            // Hide static line-count badges on idle wires (hovering shows full live peek tooltip!)
+            let badge: Option<String> = None;
+
             let from_is_var = sess.graph.node(w.from_node).map(|n| n.node_type == "set-var").unwrap_or(false);
             let to_is_probe = sess.graph.node(w.to_node).map(|n| n.node_type == "probe").unwrap_or(false);
             let to_mode = sess.graph.node(w.to_node).map(|tn| reg.input_port_mode(&tn.node_type, &w.to_port));
@@ -2508,6 +2691,10 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 badge,
                 active,
                 gated,
+                state,
+                shape,
+                peek_header,
+                peek_lines,
                 adapter_label,
             }
         })
@@ -2575,8 +2762,139 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
         last_run: sess.last_run.clone(),
         solo_node_id: sess.graph.solo_node_id,
         subgrid,
+        starter_kdl: STARTER_KDL_TEMPLATE.to_string(),
         can_undo: !sess.undo.is_empty(),
         can_redo: !sess.redo.is_empty(),
+    }
+}
+
+/// Lightweight bounded stream data-shape sniffer (JSON, JSONL, CSV, TSV, Paths, Lines).
+pub fn sniff_stream_shape(lines: &[String]) -> Option<String> {
+    let non_empty: Vec<&str> = lines
+        .iter()
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .take(8)
+        .collect();
+    if non_empty.is_empty() {
+        return None;
+    }
+    let first = non_empty[0];
+    if (first.starts_with('{') && first.ends_with('}'))
+        || (first.starts_with('[') && first.ends_with(']'))
+    {
+        if non_empty.len() >= 2 && non_empty.iter().all(|l| l.starts_with('{') && l.ends_with('}')) {
+            return Some("JSONL".into());
+        }
+        return Some("JSON".into());
+    }
+    if first.starts_with('{') || first.starts_with('[') {
+        return Some("JSON".into());
+    }
+    if non_empty.len() >= 2 {
+        let tabs = first.matches('\t').count();
+        if tabs >= 1 && non_empty.iter().all(|l| l.matches('\t').count() == tabs) {
+            return Some(format!("TSV[{} cols]", tabs + 1));
+        }
+        let commas = first.matches(',').count();
+        if commas >= 1 && non_empty.iter().all(|l| l.matches(',').count() == commas) {
+            return Some(format!("CSV[{} cols]", commas + 1));
+        }
+    }
+    let path_hits = non_empty
+        .iter()
+        .filter(|l| {
+            !l.contains(' ')
+                && (l.contains('/')
+                    || l.ends_with(".log")
+                    || l.ends_with(".rs")
+                    || l.ends_with(".js")
+                    || l.ends_with(".kdl")
+                    || l.ends_with(".sh")
+                    || l.ends_with(".json")
+                    || l.ends_with(".txt"))
+        })
+        .count();
+    if path_hits * 2 >= non_empty.len() && path_hits >= 1 {
+        return Some("Paths".into());
+    }
+    Some("Lines".into())
+}
+
+fn fmt_wire_bytes(b: usize) -> String {
+    if b < 1024 {
+        format!("{b} B")
+    } else if b < 1024 * 1024 {
+        format!("{:.1} KB", b as f64 / 1024.0)
+    } else {
+        format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
+    }
+}
+
+fn build_wire_peek(
+    w: &GraphWire,
+    from_sc: Option<&NodeScope>,
+    state: &str,
+) -> (Option<String>, String, Vec<String>) {
+    if state == "gated" {
+        return (None, "Gated · branch not taken".into(), Vec::new());
+    }
+    if state == "needs_run" {
+        return (None, "⚡ Needs ^R to run".into(), Vec::new());
+    }
+    let Some(sc) = from_sc else {
+        return (None, "Idle · no data yet".into(), Vec::new());
+    };
+    match w.role {
+        WireRole::TriggerOk | WireRole::TriggerFail => {
+            let code = sc.exit_code;
+            let hdr = match code {
+                Some(0) => format!("exit 0 ✓{}", sc.duration_ms.map(|m| format!(" · {m}ms")).unwrap_or_default()),
+                Some(c) => format!("exit {c} ✕{}", sc.duration_ms.map(|m| format!(" · {m}ms")).unwrap_or_default()),
+                None => "waiting for exit status".into(),
+            };
+            let mut lines = Vec::new();
+            if !sc.status_text.is_empty() {
+                lines.push(sc.status_text.clone());
+            }
+            (Some("Status".into()), hdr, lines)
+        }
+        WireRole::Stderr | WireRole::StderrMerge => {
+            let lines: Vec<String> = sc.stderr_head.iter().take(8).cloned().collect();
+            let hdr = if lines.is_empty() {
+                "0 stderr lines".into()
+            } else {
+                format!("{} stderr line(s)", sc.stderr_head.len())
+            };
+            (Some("Stderr".into()), hdr, lines)
+        }
+        WireRole::Capture => {
+            let lines: Vec<String> = sc.out_head.iter().take(6).cloned().collect();
+            let hdr = if lines.is_empty() {
+                "empty value".into()
+            } else {
+                format!("value · {}", fmt_wire_bytes(sc.out_bytes))
+            };
+            (Some("Value".into()), hdr, lines)
+        }
+        WireRole::Pipe | WireRole::List => {
+            let lines: Vec<String> = sc.out_head.iter().take(8).cloned().collect();
+            let shape = sniff_stream_shape(&lines);
+            let hdr = if sc.out_lines == 0 {
+                format!(
+                    "0 lines · 0 B{}",
+                    sc.exit_code.map(|c| format!(" · exit {c}")).unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "{} ln · {}{}",
+                    sc.out_lines,
+                    fmt_wire_bytes(sc.out_bytes),
+                    sc.duration_ms.map(|m| format!(" · {m}ms")).unwrap_or_default()
+                )
+            };
+            (shape, hdr, lines)
+        }
     }
 }
 
@@ -2666,6 +2984,8 @@ fn parse_subgrid_lane_body(
                 node_type: "script".into(),
                 gx: 2,
                 gy: 2,
+                gw: None,
+                gh: None,
                 fields,
                 span: Some((0, trimmed.len())),
                 bypassed: false,

@@ -19,6 +19,10 @@ pub struct GraphNode {
     pub node_type: String,
     pub gx: i32,
     pub gy: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gw: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gh: Option<i32>,
     #[serde(default)]
     pub fields: HashMap<String, Value>,
     #[serde(default)]

@@ -1,10 +1,11 @@
-// Main modular canvas view — True Bitwig Grid Uniform 2D Vector Scaling + Live Telemetry:
-//   - Every module, port, cable, control, and label scales 1:1 proportionally with zoom (15%–300%)
-//   - Dedicated `Scope` (probe) live oscilloscope faceplates + inline micro-output telemetry & exit LEDs
-//   - Compatible target port illumination + incompatible port dimming while wiring
-//   - Natural Bezier gravity sag, Drag-to-Insert wire highlights, and Right-drag knife wire cutter
-//   - Inset rounded family accent bars INSIDE each card so all 4 curved corners stay crisp
-//   - Floating bottom-right live interactive Viewport Minimap
+// Main modular canvas view — Bitwig Grid Vector Canvas + Generic KDL Layout Renderer:
+//   - Wires render ABOVE module bodies (translucent idle, 100% spotlight + glow on hover/select,
+//     click-through passive GPU paths!) with Focus Spotlight dimming & Alt full-chain BFS trace
+//   - 200ms traveling glowing signal pulse beads (0% idle CPU once settled) & trigger/empty dash hints
+//   - Generic recursive KDL `layout { row { ... } column { ... } }` faceplate renderer
+//   - Resizable `Tap` card (bottom-right nwse corner grip + double-click Compact <-> Large)
+//     with hover-highlighted mouse-draggable vertical scrollbar & dynamic line count
+//   - Complete unified Cursor State Matrix across every target & gesture
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import {
@@ -14,7 +15,7 @@ import {
   sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
   staticPortsForNode, portScreenPos, wireControlPoints, isFlushDocked,
   kindsCompatible, isForbiddenPair, bezierPointAndTangent, arrowTriangle,
-  minimapGeometry, formatBytes, safeText, truncate,
+  computeSpotlightState, minimapGeometry, formatBytes, safeText, truncate,
 } from "./theme.js";
 
 const MM_W = 204;
@@ -39,34 +40,33 @@ export class CanvasView extends View {
     const wires = g?.wires || [];
     const isPanning = h.drag?.kind === "pan";
     const isDraggingNodes = h.drag?.kind === "node";
+    const isResizingNode = h.drag?.kind === "resize_node";
     const panCursor = isPanning || h.panReady;
     const livePos = h.drag?.livePositions || null;
+    const spotlight = computeSpotlightState(g, h.hoverTarget, h.sel, h.altDown);
 
-    // Build effective node view with LIVE grid-quantized drag & auto-push neighbor positions
-    // so both cards AND all attached patch cords flex live in real time!
+    // Build effective node view with LIVE grid-quantized drag, resize & auto-push positions
     const effNodes = [];
     const nodeMap = new Map();
     for (let i = 0; i < rawNodes.length; i++) {
       const n = rawNodes[i];
       const lp = livePos ? livePos.get(n.id) : null;
-      const eff = lp ? { ...n, gx: lp.gx, gy: lp.gy } : n;
+      const eff = lp
+        ? { ...n, gx: lp.gx, gy: lp.gy, gw: lp.gw ?? n.gw, gh: lp.gh ?? n.gh }
+        : n;
       effNodes.push(eff);
       nodeMap.set(eff.id, eff);
     }
 
     const layers = [];
 
-    // 1. 4-tier adaptive blueprint snap grid (toggleable via header Grid button)
+    // 1. 4-tier adaptive blueprint snap grid
     if (h.showGrid !== false) {
       const gridEls = this.buildAdaptiveGrid(w, hPx, cam);
       for (let i = 0; i < gridEls.length; i++) layers.push(gridEls[i]);
     }
 
-    // 2. Patch cords (live flexing Bezier cables + flush docking pills + signal glow)
-    const wireEls = this.buildWireLayers(wires, nodeMap, w, hPx, cam, h);
-    for (let i = 0; i < wireEls.length; i++) layers.push(wireEls[i]);
-
-    // 3. Viewport-culled uniformly scaled module cards + clickable Pre-Cord stubs (lifted dragged cards paint last!)
+    // 2. Module bodies (cards + clickable Pre-Cord stubs; lifted/resized cards paint above other cards)
     const liftedCards = [];
     const preCordStubs = [];
     for (let i = 0; i < effNodes.length; i++) {
@@ -76,11 +76,10 @@ export class CanvasView extends View {
         continue;
       }
       const dragRole = livePos ? (livePos.get(n.id)?.role || null) : null;
-      const card = this.renderNodeCard(n, r, cam, dragRole);
-      if (dragRole === "drag") liftedCards.push(card);
+      const card = this.renderNodeCard(n, r, cam, dragRole, spotlight);
+      if (dragRole === "drag" || dragRole === "resize") liftedCards.push(card);
       else layers.push(card);
 
-      // Bitwig-style Pre-Cord ghost stubs (`-- $VAR` / `$1`) floating cleanly at the top-left of cards!
       if (!n.bypassed && !dragRole && cam.zoom >= 0.30 && Array.isArray(n.pre_cords) && n.pre_cords.length > 0 && r.y > 16) {
         const pcH = Math.max(12, Math.round(18 * cam.zoom));
         const pcRow = h_flex()
@@ -117,6 +116,11 @@ export class CanvasView extends View {
     for (let i = 0; i < preCordStubs.length; i++) layers.push(preCordStubs[i]);
     for (let i = 0; i < liftedCards.length; i++) layers.push(liftedCards[i]);
 
+    // 3. Patch cords rendered ABOVE module bodies (Bitwig Z-Order, 100% click-through GPU paths!)
+    //    Pass A: idle/dimmed translucent cables  ->  Pass B: 100% spotlighted/active cables + pulses + jack halos
+    const wireEls = this.buildWireLayers(wires, nodeMap, w, hPx, cam, h, spotlight);
+    for (let i = 0; i < wireEls.length; i++) layers.push(wireEls[i]);
+
     // 4. Empty-canvas welcome
     if (effNodes.length === 0) {
       layers.push(
@@ -144,7 +148,7 @@ export class CanvasView extends View {
                 div()
                   .text_size(13.5)
                   .text_color(MUTED)
-                  .child("Double-click canvas for Quick-Add · Drag a primitive above · Drop Scope anywhere to inspect output")
+                  .child("Drag cat, grep, or Tap above · Click + New (.kdl) to design custom nodes · Double-click canvas for Quick-Add")
               )
           )
       );
@@ -155,7 +159,7 @@ export class CanvasView extends View {
       layers.push(this.renderMinimap(effNodes, cam, w, hPx));
     }
 
-    // 6. Subtle Hand-Pan indicator pill when Alt/Shift held or panning
+    // 6. Subtle Hand-Pan / Alt-Trace indicator pill
     if (panCursor) {
       layers.push(
         div()
@@ -171,7 +175,13 @@ export class CanvasView extends View {
           .text_size(12.5)
           .font_weight(600)
           .text_color(CYAN)
-          .child(isPanning ? "✋ Panning canvas" : "✋ Drag to pan · Wheel = horizontal")
+          .child(
+            isPanning
+              ? "✋ Panning canvas"
+              : h.altDown && h.hoverTarget?.kind === "node"
+                ? "⚡ Tracing full upstream/downstream chain"
+                : "✋ Drag to pan · Alt+hover node = full chain"
+          )
       );
     }
 
@@ -186,7 +196,14 @@ export class CanvasView extends View {
       .on_scroll_wheel((ev, cx) => h.onCanvasWheel(ev, cx))
       .children(layers);
 
-    return (isPanning || isDraggingNodes) ? root.cursor_grabbing() : panCursor ? root.cursor_grab() : root.cursor_default();
+    // Unified Cursor State Matrix on Canvas Stage
+    if (isResizingNode) return root.cursor_nwse_resize();
+    if (isPanning || isDraggingNodes) return root.cursor_grabbing();
+    if (panCursor) return root.cursor_grab();
+    if (h.hoverTarget?.kind === "wire") return root.cursor_pointer();
+    if (h.hoverTarget?.kind === "port") return root.cursor_crosshair();
+    if (h.hoverTarget?.kind === "resize") return root.cursor_nwse_resize();
+    return root.cursor_default();
   }
 
   buildAdaptiveGrid(w, hPx, cam) {
@@ -228,20 +245,26 @@ export class CanvasView extends View {
     return out;
   }
 
-  buildWireLayers(wires, nodeMap, w, hPx, cam, h) {
+  buildWireLayers(wires, nodeMap, w, hPx, cam, h, spotlight) {
     const out = [];
     const z = cam.zoom;
     const unpluggedId = h.drag?.kind === "unplug" ? h.drag.wireId : null;
     const insertWireId = h.drag?.wireTarget?.wire?.id ?? null;
     const knifeHitIds = h.drag?.kind === "knife" ? (h.drag.hitWireIds || []) : [];
+    const hoveredWireId = h.hoverTarget?.kind === "wire" ? h.hoverTarget.wire?.id : null;
     const selWires = h.sel.wireIds;
+    const pulseT = h.pulsePhase || 0;
 
-    const strokeByColor = new Map();
-    const fillByColor = new Map();
-    const badges = [];
+    // Two-pass buckets so dimmed cables ALWAYS paint beneath spotlighted 100% cables!
+    const bgStrokes = new Map();
+    const bgFills = new Map();
+    const fgLayers = [];
+    const adapterPills = [];
     const flushBridges = [];
-    const strokeW = Math.max(1.0, 3.0 * z);
-    const arrowSz = Math.max(2.6, 8.0 * z);
+    const pulseBeads = [];
+
+    const baseStrokeW = Math.max(1.1, 2.8 * z);
+    const arrowSz = Math.max(2.6, 7.8 * z);
 
     for (let i = 0; i < wires.length; i++) {
       const wire = wires[i];
@@ -261,18 +284,30 @@ export class CanvasView extends View {
 
       const isKnifeCut = knifeHitIds.includes(wire.id);
       const isInsertTarget = wire.id === insertWireId;
+      const isHovered = wire.id === hoveredWireId;
       const selected = selWires.includes(wire.id);
-      const mutedWire = Boolean(fn.bypassed || tn.bypassed);
-      const gatedWire = Boolean(wire.gated);
-      const baseColor = sigColor(wire.kind);
-      const color = (gatedWire || mutedWire) && !selected && !isKnifeCut && !isInsertTarget
-        ? alpha(baseColor, gatedWire ? 0.22 : 0.36)
-        : baseColor;
+      const isSpot = spotlight.active && spotlight.wireIds.has(wire.id);
+      const isDimmed = spotlight.active && !isSpot && !isKnifeCut && !isInsertTarget && !selected && !isHovered;
 
-      // Bitwig Flush Docking: when connected cards abut flush (`fn.right == tn.left`),
-      // draw a sleek glowing bridge pill across the shared seam instead of a scrunched Bezier!
+      const wState = wire.state || (wire.gated ? "gated" : wire.active ? "active" : "idle");
+      const mutedWire = Boolean(fn.bypassed || tn.bypassed);
+      const gatedWire = wState === "gated" || Boolean(wire.gated);
+      const needsRun = wState === "needs_run";
+      const ranEmpty = wState === "empty";
+      const baseColor = needsRun ? AMBER : sigColor(wire.kind);
+
+      // Flush docked bridge pill across zero-gap abutting cards
       if (isFlushDocked(fn, tn, p0, p1, z)) {
-        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected ? WHITE : baseColor;
+        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected || isHovered ? WHITE : baseColor;
+        const pillAlpha = isSpot || selected || isHovered || isKnifeCut || isInsertTarget
+          ? 1.0
+          : isDimmed
+            ? 0.2
+            : gatedWire
+              ? 0.22
+              : mutedWire
+                ? 0.36
+                : 0.82;
         const bx = Math.min(p0.x, p1.x);
         const bw = Math.max(8, Math.abs(p1.x - p0.x));
         const bh = Math.max(4, Math.round(7.5 * z));
@@ -285,138 +320,220 @@ export class CanvasView extends View {
             .w(Math.round(bw))
             .h(bh)
             .rounded_full()
-            .bg((gatedWire || mutedWire) && !selected ? alpha(hiCol, gatedWire ? 0.24 : 0.4) : hiCol)
+            .bg(alpha(hiCol, pillAlpha))
             .border(Math.max(0.75, 1.2 * z))
-            .border_color(selected || isKnifeCut ? WHITE : alpha(WHITE, gatedWire ? 0.25 : 0.65))
+            .border_color(selected || isHovered || isKnifeCut ? WHITE : alpha(WHITE, pillAlpha * 0.65))
         );
         continue;
       }
 
       const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, z);
-      const hasLiveSignal = Boolean(!mutedWire && !gatedWire && wire.active);
+      const isForeground = isKnifeCut || isInsertTarget || selected || isHovered || isSpot;
 
-      if (isKnifeCut || isInsertTarget || selected) {
-        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : WHITE;
-        const halo = PathBuilder.stroke(Math.max(2.5, strokeW * 3.0))
+      if (isForeground) {
+        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected ? WHITE : baseColor;
+        const fgStrokeW = baseStrokeW + Math.max(0.6, 1.0 * z);
+
+        // Soft outer glow halo
+        const halo = PathBuilder.stroke(Math.max(3.0, fgStrokeW * 2.6))
           .move_to(p0.x, p0.y)
           .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
           .build();
-        if (halo) out.push(window.paint_path(halo, alpha(hiCol, 0.42)).absolute().left(0).top(0).w(w).h(hPx));
+        if (halo) fgLayers.push(window.paint_path(halo, alpha(hiCol, isHovered || selected ? 0.36 : 0.22)).absolute().left(0).top(0).w(w).h(hPx));
 
-        const core = PathBuilder.stroke(Math.max(1.3, strokeW * 1.4))
-          .move_to(p0.x, p0.y)
-          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
-          .build();
-        if (core) out.push(window.paint_path(core, hiCol).absolute().left(0).top(0).w(w).h(hPx));
+        // Crisp 100% foreground cable (dashed if needs_run or empty!)
+        const corePb = PathBuilder.stroke(fgStrokeW);
+        if (needsRun || ranEmpty) {
+          appendDashedBezier(corePb, p0, c1x, c1y, c2x, c2y, p1, 14);
+        } else {
+          corePb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+        }
+        const core = corePb.build();
+        if (core) fgLayers.push(window.paint_path(core, hiCol).absolute().left(0).top(0).w(w).h(hPx));
 
         const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
         const tri = PathBuilder.fill()
-          .add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, Math.max(2.8, arrowSz * 1.15)), true)
+          .add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, Math.max(3.0, arrowSz * 1.12)), true)
           .build();
-        if (tri) out.push(window.paint_path(tri, hiCol).absolute().left(0).top(0).w(w).h(hPx));
+        if (tri) fgLayers.push(window.paint_path(tri, hiCol).absolute().left(0).top(0).w(w).h(hPx));
       } else {
-        // Live signal illumination halo on cables actively carrying streams, triggers, or values!
-        if (hasLiveSignal) {
-          const glow = PathBuilder.stroke(Math.max(2.2, strokeW * 2.5))
-            .move_to(p0.x, p0.y)
-            .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
-            .build();
-          if (glow) out.push(window.paint_path(glow, alpha(baseColor, 0.2)).absolute().left(0).top(0).w(w).h(hPx));
-        }
+        // Translucent idle / dimmed background cable above modules
+        const wireAlpha = isDimmed
+          ? 0.15
+          : gatedWire
+            ? 0.16
+            : mutedWire
+              ? 0.28
+              : ranEmpty
+                ? 0.32
+                : needsRun
+                  ? 0.65
+                  : wState === "active"
+                    ? 0.72
+                    : 0.58;
+        const color = alpha(baseColor, wireAlpha);
 
-        let sb = strokeByColor.get(color);
+        let sb = bgStrokes.get(color);
         if (!sb) {
-          sb = PathBuilder.stroke(strokeW);
-          strokeByColor.set(color, sb);
+          sb = PathBuilder.stroke(baseStrokeW);
+          bgStrokes.set(color, sb);
         }
-        sb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+        if (needsRun || ranEmpty) {
+          appendDashedBezier(sb, p0, c1x, c1y, c2x, c2y, p1, 14);
+        } else {
+          sb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+        }
 
-        let fb = fillByColor.get(color);
+        let fb = bgFills.get(color);
         if (!fb) {
           fb = PathBuilder.fill();
-          fillByColor.set(color, fb);
+          bgFills.set(color, fb);
         }
         const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
         fb.add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, arrowSz), true);
       }
 
-      const pillParts = [];
-      if (wire.adapter_label) pillParts.push(wire.adapter_label);
-      if (wire.badge) pillParts.push(wire.badge);
-      else if (wire.split_fanout) pillParts.push("split");
-      const pillText = pillParts.join(" · ");
-      if (pillText && z >= 0.42) {
-        const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.36);
-        const bFs = Math.max(2.8, 11.2 * z);
-        badges.push(
+      // 200ms traveling glowing signal pulse bead on active populated wires!
+      if (pulseT > 0 && pulseT < 1 && wState === "active" && !mutedWire && !gatedWire && !isDimmed) {
+        const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, pulseT);
+        const beadR = Math.max(4, 7.5 * z);
+        pulseBeads.push(
           div()
             .absolute()
-            .left(Math.round(bp.x - 18 * z))
-            .top(Math.round(bp.y - 11 * z))
-            .px(Math.max(2, 6 * z))
-            .py(Math.max(0.5, 1.5 * z))
-            .rounded(Math.max(2, 5 * z))
-            .bg("#0b1712")
-            .border(Math.max(0.5, 1.1 * z))
-            .border_color(alpha(wire.adapter_label ? AMBER : baseColor, gatedWire ? 0.3 : 0.72))
+            .left(Math.round(bp.x - beadR * 1.6))
+            .top(Math.round(bp.y - beadR * 1.6))
+            .w(Math.round(beadR * 3.2))
+            .h(Math.round(beadR * 3.2))
+            .rounded_full()
+            .bg(alpha(baseColor, 0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+              div()
+                .w(Math.round(beadR * 1.5))
+                .h(Math.round(beadR * 1.5))
+                .rounded_full()
+                .bg(WHITE)
+                .border(Math.max(1, 1.5 * z))
+                .border_color(baseColor)
+            )
+        );
+      }
+
+      // Compact adapter tags ONLY (`$VAR`, `$((…))`, `2>&1`, `lines`, `printf`) — NO idle line-count pills!
+      if (wire.adapter_label && z >= 0.44 && !isDimmed) {
+        const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.36);
+        const bFs = Math.max(2.8, 10.5 * z);
+        adapterPills.push(
+          div()
+            .absolute()
+            .left(Math.round(bp.x - 16 * z))
+            .top(Math.round(bp.y - 10 * z))
+            .px(Math.max(2, 5.5 * z))
+            .py(Math.max(0.5, 1.2 * z))
+            .rounded(Math.max(2, 4.5 * z))
+            .bg("#0b1712e8")
+            .border(Math.max(0.5, 1.0 * z))
+            .border_color(alpha(AMBER, gatedWire ? 0.3 : 0.72))
             .text_size(bFs)
             .font_weight(600)
-            .text_color(gatedWire ? DIM : wire.adapter_label ? AMBER : baseColor)
-            .child(safeText(pillText))
+            .text_color(gatedWire ? DIM : AMBER)
+            .child(safeText(wire.adapter_label))
         );
       }
     }
 
-    for (const [color, sb] of strokeByColor.entries()) {
+    // Paint background translucent cables first
+    for (const [color, sb] of bgStrokes.entries()) {
       const path = sb.build();
       if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));
     }
-    for (const [color, fb] of fillByColor.entries()) {
+    for (const [color, fb] of bgFills.entries()) {
       const path = fb.build();
       if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));
     }
+    // Paint 100% foreground spotlighted cables & glow on top
+    for (let i = 0; i < fgLayers.length; i++) out.push(fgLayers[i]);
     for (let i = 0; i < flushBridges.length; i++) out.push(flushBridges[i]);
-    for (let i = 0; i < badges.length; i++) out.push(badges[i]);
+    for (let i = 0; i < pulseBeads.length; i++) out.push(pulseBeads[i]);
+    for (let i = 0; i < adapterPills.length; i++) out.push(adapterPills[i]);
+
+    // Paint crisp illuminated port-jack halos over endpoints of hovered wire / port!
+    if (spotlight.portKeys && spotlight.portKeys.size > 0) {
+      const ringSz = Math.max(8, Math.round(18 * z));
+      for (const pk of spotlight.portKeys) {
+        const parts = pk.split(":");
+        const nid = Number(parts[0]);
+        const side = parts[1];
+        const pid = parts.slice(2).join(":");
+        const n = nodeMap.get(nid);
+        if (!n) continue;
+        const p = staticPortsForNode(n, side).find(x => x.id === pid);
+        if (!p) continue;
+        const pos = portScreenPos(n, pid, side, cam);
+        const col = sigColor(p.kind);
+        out.push(
+          div()
+            .absolute()
+            .left(Math.round(pos.x - ringSz / 2))
+            .top(Math.round(pos.y - ringSz / 2))
+            .w(ringSz)
+            .h(ringSz)
+            .rounded_full()
+            .bg(alpha(col, 0.25))
+            .border(Math.max(1.2, 2.0 * z))
+            .border_color(WHITE)
+        );
+      }
+    }
+
     return out;
   }
 
-  portWireState(node, port, side) {
+  portWireState(node, port, side, spotlight) {
     const h = this.host;
     const d = h.drag;
-    if (!d || (d.kind !== "wire" && d.kind !== "unplug")) return "normal";
-    if (d.fromNodeId === node.id) return "dim";
-    const wantSide = d.fromSide === "out" ? "in" : "out";
-    if (side !== wantSide) return "dim";
-    const ok = side === "in"
-      ? kindsCompatible(d.wireKind, port.kind) && !isForbiddenPair(h.graph, d.fromNodeId, node.id)
-      : kindsCompatible(port.kind, d.wireKind) && !isForbiddenPair(h.graph, node.id, d.fromNodeId);
-    return ok ? "valid" : "dim";
+    if (d && (d.kind === "wire" || d.kind === "unplug")) {
+      if (d.fromNodeId === node.id) return "dim";
+      const wantSide = d.fromSide === "out" ? "in" : "out";
+      if (side !== wantSide) return "dim";
+      const ok = side === "in"
+        ? kindsCompatible(d.wireKind, port.kind) && !isForbiddenPair(h.graph, d.fromNodeId, node.id)
+        : kindsCompatible(port.kind, d.wireKind) && !isForbiddenPair(h.graph, node.id, d.fromNodeId);
+      return ok ? "valid" : "dim";
+    }
+    if (spotlight?.portKeys?.has(`${node.id}:${side}:${port.id}`)) {
+      return "valid";
+    }
+    return "normal";
   }
 
-  renderNodeCard(node, rect, cam, dragRole = null) {
+  renderNodeCard(node, rect, cam, dragRole = null, spotlight = null) {
     const h = this.host;
     const z = cam.zoom;
     const selected = h.sel.nodeIds.includes(node.id);
     const isLifted = dragRole === "drag";
+    const isResizing = dragRole === "resize";
     const isPushed = dragRole === "push";
+    const isNodeHovered = h.hoverTarget?.kind === "node" && h.hoverTarget.node?.id === node.id;
     const rawFamCol = familyColor(node.family);
     const eff = EFFECT_META[node.effect] || EFFECT_META.pure;
     const portsIn = staticPortsForNode(node, "in");
     const portsOut = staticPortsForNode(node, "out");
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
-    const isScopeNode = node.node_type === "probe";
+    const isTapNode = node.node_type === "probe" || (Array.isArray(node.layout) && node.layout.some(it => it.kind === "tap"));
     const isBypassed = Boolean(node.bypassed);
     const isSoloed = Boolean(node.soloed);
+    const needsTrigger = Boolean(node.needs_trigger);
     const lifecycle = scope?.lifecycle || (isBypassed ? "muted" : "idle");
     const isGated = !isBypassed && !isSoloed && lifecycle === "gated";
     const famCol = isSoloed ? CYAN : isBypassed ? MUTE_ACCENT : isGated ? "#3c4b44" : rawFamCol;
 
-    // Pure Bitwig 1:1 uniform vector proportions scaled to CATALYST U = 1.25!
-    // Full outer border carries crisp family/effect color coding (no line bar across the top!)
     const cardRadius = Math.max(2.5, 11 * z);
     const cardBorder = Math.max(
       1.5,
-      (isLifted ? 3.5 : isSoloed ? 3.3 : selected ? 3.1 : isPushed ? 2.8 : node.effect === "changes" ? 2.8 : 2.4) * z
+      (isLifted || isResizing ? 3.5 : isSoloed ? 3.3 : selected ? 3.1 : isPushed ? 2.8 : node.effect === "changes" ? 2.8 : 2.4) * z
     );
     const headerH = CARD_HEADER_H * z;
     const footerH = CARD_FOOTER_H * z;
@@ -428,7 +545,6 @@ export class CanvasView extends View {
     const portFs = Math.max(2.4, 12 * z);
     const footFs = Math.max(2.4, 11.5 * z);
 
-    // Clean uncluttered Header (Mute/Bypass lives in Inspector; muted cards gray out visually!)
     const header = h_flex()
       .w_full()
       .h(headerH)
@@ -516,7 +632,22 @@ export class CanvasView extends View {
                 .child("muted")
             )
           )
-          .when(!isBypassed && !isSoloed && !isGated && node.node_type === "block", e2 => {
+          .when(!isBypassed && !isSoloed && !isGated && needsTrigger, e2 =>
+            e2.child(
+              div()
+                .px(Math.max(2, 6 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(AMBER, 0.22))
+                .border(Math.max(0.5, 1.0 * z))
+                .border_color(AMBER)
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(AMBER)
+                .child("⚡ ^R")
+            )
+          )
+          .when(!isBypassed && !isSoloed && !isGated && !needsTrigger && node.node_type === "block", e2 => {
             const isPinned = node.source_mode === "pinned" && node.has_spool;
             const col = isPinned ? AMBER : CYAN;
             return e2.child(
@@ -533,7 +664,7 @@ export class CanvasView extends View {
                 .child(isPinned ? "🔒 PINNED" : "⚡ LIVE")
             );
           })
-          .when(!isBypassed && !isSoloed && !isGated && node.node_type !== "block" && Boolean(node.pin_label), e2 =>
+          .when(!isBypassed && !isSoloed && !isGated && !needsTrigger && node.node_type !== "block" && Boolean(node.pin_label), e2 =>
             e2.child(
               div()
                 .px(Math.max(2, 6 * z))
@@ -590,22 +721,22 @@ export class CanvasView extends View {
                 .child("Split")
             )
           )
-          .when(!isBypassed && !isSoloed && !isGated && node.node_type !== "block" && !node.pin_label && !node.can_split && !node.can_dive, e2 =>
+          .when(!isBypassed && !isSoloed && !isGated && !needsTrigger && node.node_type !== "block" && !node.pin_label && !node.can_split && !node.can_dive, e2 =>
             e2.child(
               div()
                 .px(Math.max(2, 6 * z))
                 .py(Math.max(0.5, 1.5 * z))
                 .rounded(Math.max(1.5, 4 * z))
-                .bg(alpha(isScopeNode ? CYAN : eff.color, 0.16))
+                .bg(alpha(isTapNode ? CYAN : eff.color, 0.16))
                 .text_size(tagFs)
                 .font_weight(600)
-                .text_color(isScopeNode ? CYAN : eff.color)
-                .child(isScopeNode ? "scope" : eff.label)
+                .text_color(isTapNode ? CYAN : eff.color)
+                .child(isTapNode ? (isNodeHovered ? "dbl-click size" : "tap") : eff.label)
             )
           )
       );
 
-    // 3-column uniform-scaled flex body (ports + live controls/micro-scope always proportional!)
+    // Left / Right port columns with `cursor_crosshair()`
     const leftPortCol = v_flex()
       .flex_none()
       .h_full()
@@ -616,19 +747,19 @@ export class CanvasView extends View {
     for (let i = 0; i < portsIn.length; i++) {
       const p = portsIn[i];
       const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
-      const wState = this.portWireState(node, p, "in");
+      const wState = this.portWireState(node, p, "in", spotlight);
       leftPortCol.child(
         h_flex()
           .id(`mx-port-${node.id}-in-${p.id}`)
           .items_center()
           .gap(Math.max(1.5, 5.5 * z))
-          .cursor_pointer()
+          .cursor_crosshair()
           .on_mouse_down("left", (ev, cx) => {
             cx.stop_propagation();
             h.onPortMouseDown(node, p, "in", ev, cx);
           })
           .child(portJack(dotSize, dotBorder, pCol, p.connected, wState))
-          .when(!isScopeNode, el =>
+          .when(!isTapNode, el =>
             el.child(
               div()
                 .text_size(portFs)
@@ -660,18 +791,18 @@ export class CanvasView extends View {
     for (let i = 0; i < portsOut.length; i++) {
       const p = portsOut[i];
       const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
-      const wState = this.portWireState(node, p, "out");
+      const wState = this.portWireState(node, p, "out", spotlight);
       rightPortCol.child(
         h_flex()
           .id(`mx-port-${node.id}-out-${p.id}`)
           .items_center()
           .gap(Math.max(1.5, 5.5 * z))
-          .cursor_pointer()
+          .cursor_crosshair()
           .on_mouse_down("left", (ev, cx) => {
             cx.stop_propagation();
             h.onPortMouseDown(node, p, "out", ev, cx);
           })
-          .when(!isScopeNode, el =>
+          .when(!isTapNode, el =>
             el.child(
               div()
                 .text_size(portFs)
@@ -693,9 +824,10 @@ export class CanvasView extends View {
       );
     }
 
-    const centerBody = isScopeNode
-      ? this.renderScopeFaceplate(node, cam, scope)
-      : this.renderCenterControls(node, cam, famCol, scope, isBypassed);
+    const bodyH = Math.max(20, rect.h - headerH - footerH);
+    const centerBody = isTapNode
+      ? this.renderTapFaceplate(node, bodyH, cam, scope)
+      : this.renderKdlFaceplate(node, cam, famCol, scope, isBypassed);
 
     const bodyRow = h_flex()
       .flex_1()
@@ -707,7 +839,7 @@ export class CanvasView extends View {
       .child(centerBody)
       .when(portsOut.length > 0, el => el.child(rightPortCol));
 
-    // Footer status strip with 4-state lifecycle telemetry LED + timing!
+    // Footer status strip with 4-state lifecycle LED + timing
     const hasErr = !isBypassed && !isGated && (lifecycle === "done_err" || Boolean(scope?.stderr_head?.length) || (scope?.exit_code != null && scope.exit_code !== 0));
     const ledCol = isBypassed
       ? MUTE_ACCENT
@@ -715,51 +847,36 @@ export class CanvasView extends View {
         ? alpha(AMBER, 0.55)
         : scope?.pinned
           ? CYAN
-          : node.effect === "changes"
-            ? ORANGE
-            : hasErr
-              ? RED
-              : lifecycle === "done_ok" || scope?.exit_code === 0
-                ? GREEN
-                : DIM;
+          : needsTrigger
+            ? AMBER
+            : node.effect === "changes"
+              ? ORANGE
+              : hasErr
+                ? RED
+                : lifecycle === "done_ok" || scope?.exit_code === 0
+                  ? GREEN
+                  : DIM;
     const msText = !isBypassed && !isGated && scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
-    let effectSummary = "";
-    if (node.effect === "changes") {
-      const ctrls = node.controls || [];
-      const fileV = ctrls.find(c => c.field === "file")?.value;
-      const pathV = ctrls.find(c => c.field === "path" || c.field === "dir")?.value;
-      effectSummary = fileV
-        ? `⚡ Writes: ${truncate(fileV, 20)}`
-        : pathV
-          ? `⚡ Creates: ${truncate(pathV, 20)}`
-          : "⚡ Side effect (Ctrl+R)";
-    }
-    const liveDryRun = node.effect === "changes" && scope?.status_text && (
-      scope.status_text.startsWith("Would ") ||
-      scope.status_text.startsWith("Already ") ||
-      scope.status_text.startsWith("Target ") ||
-      scope.status_text.startsWith("Existing ")
-    );
     const statusText = isBypassed
       ? "muted · pass-through"
       : isGated
         ? `⊘ ${scope?.status_text || "gated"}`
-        : liveDryRun
-          ? `⚡ ${scope.status_text}`
-          : (!hasErr && !scope?.out_lines && effectSummary)
-            ? effectSummary
-            : (scope?.status_text || node.badge || truncate(node.bash, 30));
+        : needsTrigger
+          ? "⚡ Press ^R to run"
+          : (scope?.status_text || node.badge || truncate(node.bash, 30));
     const statusCol = isBypassed
       ? "#5c6862"
       : isGated
         ? alpha(AMBER, 0.72)
         : hasErr
           ? RED
-          : node.effect === "changes"
-            ? ORANGE
-            : lifecycle === "done_ok" || scope?.out_lines > 0
-              ? GREEN
-              : DIM;
+          : needsTrigger
+            ? AMBER
+            : node.effect === "changes"
+              ? ORANGE
+              : lifecycle === "done_ok" || scope?.out_lines > 0
+                ? GREEN
+                : DIM;
     const ledSz = Math.max(2.5, 7 * z);
 
     const footer = h_flex()
@@ -793,13 +910,14 @@ export class CanvasView extends View {
         el.child(
           div()
             .flex_none()
+            .pr(node.resizable ? Math.max(6, 14 * z) : 0)
             .text_size(Math.max(2, 10.5 * z))
             .text_color(DIM)
             .child(msText)
         )
       );
 
-    const cardBg = isLifted
+    const cardBg = isLifted || isResizing
       ? (isBypassed ? "#141a17" : "#1f392c")
       : selected
         ? (isBypassed ? "#151b18" : CARD_SEL)
@@ -807,13 +925,13 @@ export class CanvasView extends View {
           ? MUTE_BG
           : isGated
             ? "#0b100e"
-            : isScopeNode
+            : isTapNode
               ? "#09130e"
               : node.is_frame
                 ? alpha("#151123", 0.96)
                 : CARD_BG;
 
-    const cardBorderCol = isLifted
+    const cardBorderCol = isLifted || isResizing
       ? WHITE
       : isSoloed
         ? CYAN
@@ -827,11 +945,14 @@ export class CanvasView extends View {
                 ? "#2f3d36"
                 : node.effect === "changes"
                   ? alpha(ORANGE, 0.94)
-                  : isScopeNode
+                  : isTapNode
                     ? alpha(CYAN, 0.9)
                     : node.is_frame
                       ? alpha(VIOLET, 0.88)
                       : alpha(famCol, 0.86);
+
+    const isResizeCornerHot = isResizing || (h.hoverTarget?.kind === "resize" && h.hoverTarget.node?.id === node.id);
+    const gripSz = Math.max(12, Math.round(18 * z));
 
     const card = div()
       .id(`mx-node-${node.id}`)
@@ -856,20 +977,45 @@ export class CanvasView extends View {
           .child(header)
           .child(bodyRow)
           .child(footer)
+      )
+      .when(Boolean(node.resizable), el =>
+        el.child(
+          div()
+            .id(`mx-resize-${node.id}`)
+            .absolute()
+            .right(0)
+            .bottom(0)
+            .w(gripSz)
+            .h(gripSz)
+            .flex()
+            .items_end()
+            .justify_end()
+            .pr(Math.max(2, 3.5 * z))
+            .pb(Math.max(1.5, 2.5 * z))
+            .bg(isResizeCornerHot ? alpha(CYAN, 0.22) : "#00000000")
+            .cursor_nwse_resize()
+            .on_mouse_down("left", (ev, cx) => {
+              cx.stop_propagation();
+              h.startNodeResizeDrag(node, ev, cx);
+            })
+            .child(
+              div()
+                .text_size(Math.max(7, 10.5 * z))
+                .font_weight(700)
+                .text_color(isResizeCornerHot ? CYAN : alpha(MUTED, 0.65))
+                .child("◢")
+            )
+        )
       );
 
-    // Open hand on hover, closed grabbing hand while dragging!
-    return isLifted ? card.cursor_grabbing() : card.cursor_grab();
+    return (isLifted || isResizing) ? card.cursor_grabbing() : card.cursor_grab();
   }
 
   /**
-   * Universal Auto-Morphing Bitwig Oscilloscope faceplate for `Scope` (`probe`) nodes:
-   *   - `stream`: phosphor scrollable stdout tail (`1-7/N ↕`)
-   *   - `stderr`: red diagnostic error monitor
-   *   - `value`:  amber latched scalar/variable readout
-   *   - `status`: logic-analyzer pulse banner (`● PULSE OK` / `✕ FAULT`)
+   * Resizable `Tap` faceplate (`Live stream tap`) with dynamic line count +
+   * hover-highlighted, mouse-draggable vertical scrollbar!
    */
-  renderScopeFaceplate(node, cam, scope) {
+  renderTapFaceplate(node, bodyH, cam, scope) {
     const h = this.host;
     const z = cam.zoom;
     const padX = Math.max(2.5, 8.5 * z);
@@ -906,18 +1052,25 @@ export class CanvasView extends View {
       for (let i = 0; i < errLines.length; i++) combined.push({ err: true, text: errLines[i] });
       for (let i = 0; i < outLines.length; i++) combined.push({ err: false, text: outLines[i] });
     }
-    const VISIBLE = 7;
+
+    // Dynamic line count scales smoothly as you resize Tap taller!
+    const innerH = Math.max(36, bodyH - 12 * z);
+    const headerRowH = Math.max(12, 22 * z);
+    const rowStep = Math.max(9, 15.8 * z);
+    const VISIBLE = Math.max(4, Math.min(36, Math.floor((innerH - headerRowH - padY * 2) / rowStep)));
     const maxS = Math.max(0, combined.length - VISIBLE);
     const curS = Math.max(0, Math.min(maxS, h.scopeScroll?.[node.id] || 0));
+    const maxChars = Math.max(24, Math.round((node.gw || 22) * 1.9));
 
     const screen = v_flex()
       .id(`mx-scope-scr-${node.id}`)
+      .relative()
       .flex_1()
       .w_full()
       .min_h(0)
       .px(padX)
       .py(padY)
-      .gap(Math.max(0.5, 2.5 * z))
+      .gap(Math.max(0.5, 2.2 * z))
       .rounded(Math.max(2, 6 * z))
       .bg("#050a07")
       .border(Math.max(0.5, 1 * z))
@@ -930,7 +1083,6 @@ export class CanvasView extends View {
         if (dy !== 0) h.scrollScopeCard(node.id, dy, maxS, cx);
       });
 
-    // Top mini telemetry header inside the oscilloscope screen
     const rangeTxt = smode === "status"
       ? (scope?.duration_ms != null ? `${scope.duration_ms}ms` : "pulse")
       : smode === "value"
@@ -983,7 +1135,7 @@ export class CanvasView extends View {
               .font_weight(700)
               .text_color(ok ? GREEN : RED)
               .truncate()
-              .child(truncate(combined[0].text, 34))
+              .child(truncate(combined[0].text, maxChars))
           )
           .when(combined.length > 1, el =>
             el.child(
@@ -991,7 +1143,7 @@ export class CanvasView extends View {
                 .truncate()
                 .text_size(lineFs)
                 .text_color(MUTED)
-                .child(truncate(combined[1].text, 38))
+                .child(truncate(combined[1].text, maxChars))
             )
           )
       );
@@ -1002,10 +1154,11 @@ export class CanvasView extends View {
         screen.child(
           div()
             .w_full()
+            .pr(maxS > 0 ? Math.max(8, 12 * z) : 0)
             .truncate()
             .text_size(lineFs)
             .text_color(row.err ? RED : smode === "value" ? AMBER : FG)
-            .child(truncate(row.text, 40))
+            .child(truncate(row.text, maxChars))
         );
       }
     } else {
@@ -1017,8 +1170,53 @@ export class CanvasView extends View {
           .justify_center()
           .text_size(lineFs)
           .text_color(DIM)
-          .child("Wire stream, status, stderr, or value →")
+          .child("Wire any stream, value, or exit →")
       );
+    }
+
+    // Hover-highlighted, mouse-draggable vertical scrollbar inside Tap!
+    if (maxS > 0 && z >= 0.25) {
+      const sbKey = `tap:${node.id}`;
+      const isSbDragging = h.drag?.kind === "scroll_tap" && h.drag.nodeId === node.id;
+      const isSbHot = isSbDragging || h.hoveredScrollbar === sbKey;
+      const trackTop = Math.round(headerRowH + padY);
+      const trackH = Math.max(24, Math.round(innerH - trackTop - padY - 4));
+      const thumbH = Math.max(14, Math.round((VISIBLE / combined.length) * trackH));
+      const thumbY = Math.round((curS / maxS) * (trackH - thumbH));
+      const trackW = Math.max(5, Math.round((isSbHot ? 10 : 7) * Math.max(0.65, z)));
+      const thumbW = Math.max(3, Math.round((isSbHot ? 7 : 4.5) * Math.max(0.65, z)));
+
+      const sb = div()
+        .id(`mx-tap-sb-${node.id}`)
+        .absolute()
+        .right(Math.max(2, 3 * z))
+        .top(trackTop)
+        .w(trackW)
+        .h(trackH)
+        .rounded_full()
+        .bg(isSbHot ? alpha(CYAN, 0.2) : alpha(WHITE, 0.08))
+        .on_hover((entering, cx) => {
+          const next = entering ? sbKey : (h.hoveredScrollbar === sbKey ? null : h.hoveredScrollbar);
+          if (next !== h.hoveredScrollbar) {
+            h.hoveredScrollbar = next;
+            cx.notify();
+          }
+        })
+        .on_mouse_down("left", (ev, cx) => {
+          cx.stop_propagation();
+          h.startTapScrollDrag(node.id, curS, maxS, trackH, thumbH, ev, cx);
+        })
+        .child(
+          div()
+            .absolute()
+            .left(Math.max(1, Math.round((trackW - thumbW) / 2)))
+            .top(thumbY)
+            .w(thumbW)
+            .h(thumbH)
+            .rounded_full()
+            .bg(isSbDragging ? WHITE : isSbHot ? CYAN : alpha(CYAN, 0.62))
+        );
+      screen.child(isSbDragging ? sb.cursor_grabbing() : sb.cursor_grab());
     }
 
     return v_flex()
@@ -1030,10 +1228,17 @@ export class CanvasView extends View {
       .child(screen);
   }
 
-  renderCenterControls(node, cam, famCol, scope, isBypassed = false) {
+  /**
+   * Generic Recursive KDL Declarative Layout Renderer:
+   * Paints ANY `layout { row { ... } column { ... } text-input ... toggle ... stepper ... select ... preview ... }`
+   * tree defined in a `.kdl` node file (factory or custom user UI Maker node)!
+   */
+  renderKdlFaceplate(node, cam, famCol, scope, isBypassed = false) {
     const h = this.host;
     const z = cam.zoom;
     const ctrls = node.controls || [];
+    const ctrlByField = new Map();
+    for (let i = 0; i < ctrls.length; i++) ctrlByField.set(ctrls[i].field, ctrls[i]);
 
     if (node.hero_value != null) {
       return v_flex()
@@ -1051,28 +1256,6 @@ export class CanvasView extends View {
         );
     }
 
-    if (node.node_type === "and-then" || node.node_type === "or-else") {
-      return v_flex()
-        .flex_1()
-        .min_w(0)
-        .h_full()
-        .items_center()
-        .justify_center()
-        .child(
-          div()
-            .px(Math.max(2.5, 12 * z))
-            .py(Math.max(1.5, 5 * z))
-            .rounded(Math.max(2, 7 * z))
-            .bg(alpha(famCol, 0.14))
-            .border(Math.max(0.5, 1 * z))
-            .border_color(alpha(famCol, 0.5))
-            .text_size(Math.max(5, 22 * z))
-            .font_weight(700)
-            .text_color(isBypassed ? MUTE_GRAY : famCol)
-            .child(safeText(node.name))
-        );
-    }
-
     const inner = v_flex()
       .flex_1()
       .min_w(0)
@@ -1083,557 +1266,32 @@ export class CanvasView extends View {
       .justify_center()
       .overflow_hidden();
 
-    const ctrlFs = Math.max(2.4, 13 * z);
-    const pillFs = Math.max(2.2, 11.5 * z);
-    const microFs = Math.max(2.2, 11 * z);
-    const padX = Math.max(2, 8 * z);
-    const padY = Math.max(1.5, 3.8 * z);
-    const rSm = Math.max(1.5, 5.5 * z);
-    const bSm = Math.max(0.5, 1 * z);
-    const canInlineEdit = !isBypassed && z >= 0.45;
-
-    const inlineBox = (fieldName, valText, wired, maxChars = 22, flexGrow = false) => {
-      const isEd = Boolean(
-        h.textEdit &&
-        h.textEdit.kind === "field" &&
-        h.textEdit.inline &&
-        h.textEdit.nodeId === node.id &&
-        h.textEdit.field === fieldName &&
-        h.textEdit.state
-      );
-      let el = div()
-        .id(`mx-card-fld-${node.id}-${fieldName}`)
-        .px(padX)
-        .py(isEd ? Math.max(1, 2 * z) : padY)
-        .rounded(rSm)
-        .bg(isEd ? "#050d09" : INPUT_BG)
-        .border(isEd ? Math.max(1, 1.4 * z) : bSm)
-        .border_color(isEd ? CYAN : isBypassed ? MUTE_BORDER : wired ? alpha(AMBER, 0.72) : BORDER_SUBTLE)
-        .overflow_hidden();
-      el = flexGrow ? el.flex_1().min_w(0) : el.w_full();
-      if (isEd) {
-        return el
-          .h(Math.max(18, Math.round(25 * z)))
-          .flex()
-          .items_center()
-          .cursor_text()
-          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-          .child(Input.new(h.textEdit.state).w_full().h_full().text_size(Math.max(9, ctrlFs)).text_color(WHITE));
-      }
-      if (canInlineEdit && !wired) {
-        el = el
-          .cursor_text()
-          .on_mouse_down("left", (ev, cx) => {
-            if (ev?.modifiers?.alt) return;
-            cx.stop_propagation();
-            h.beginInlineFieldEdit(node, fieldName, cx);
-          });
-      }
-      return el
-        .whitespace_nowrap()
-        .text_size(ctrlFs)
-        .text_color(isBypassed ? MUTE_GRAY : wired ? AMBER : FG)
-        .child(truncate(valText, maxChars));
+    const ctx = {
+      node,
+      cam,
+      z,
+      famCol,
+      scope,
+      isBypassed,
+      ctrlByField,
+      ctrlFs: Math.max(2.4, 13 * z),
+      pillFs: Math.max(2.2, 11.5 * z),
+      microFs: Math.max(2.2, 11 * z),
+      padX: Math.max(2, 8 * z),
+      padY: Math.max(1.5, 3.6 * z),
+      rSm: Math.max(1.5, 5.5 * z),
+      bSm: Math.max(0.5, 1 * z),
+      canInlineEdit: !isBypassed && z >= 0.45,
+      inRow: false,
+      h,
     };
 
-    if (node.node_type === "set-var") {
-      const nc = ctrls.find(c => c.field === "name");
-      const vc = ctrls.find(c => c.field === "value");
-      const nm = String(nc?.value ?? "VAR");
-      const vw = Boolean(vc?.wired);
-      const vv = vw ? "← wired" : String(vc?.value ?? "").replace(/\s+/g, " ").trim() || "(value)";
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(inlineBox("name", nm, false, 10, true))
-          .child(div().flex_none().text_size(ctrlFs).font_weight(700).text_color(DIM).child("="))
-          .child(inlineBox("value", vv, vw, 14, true))
-      );
-    } else if (node.node_type === "replace-text") {
-      const fc = ctrls.find(c => c.field === "find");
-      const rc = ctrls.find(c => c.field === "replace");
-      const fv = fc?.wired ? "← wired" : String(fc?.value ?? "") || "(find)";
-      const rv = rc?.wired ? "← wired" : String(rc?.value ?? "") || "(repl)";
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(inlineBox("find", fv, Boolean(fc?.wired), 10, true))
-          .child(div().flex_none().text_size(ctrlFs).text_color(DIM).child("→"))
-          .child(inlineBox("replace", rv, Boolean(rc?.wired), 10, true))
-      );
-    } else if (node.node_type === "math" || node.node_type === "compare") {
-      const ac = ctrls.find(c => c.field === "a");
-      const oc = ctrls.find(c => c.field === "op");
-      const bc = ctrls.find(c => c.field === "b");
-      const av = ac?.wired ? "← wired" : String(ac?.value ?? "0");
-      const bv = bc?.wired ? "← wired" : String(bc?.value ?? "0");
-      const opVal = String(oc?.value ?? (node.node_type === "math" ? "+" : ">"));
-      const opts = Array.isArray(oc?.options) && oc.options.length > 0
-        ? oc.options
-        : node.node_type === "math"
-          ? ["+", "-", "*", "/", "%"]
-          : ["==", "!=", ">", ">=", "<", "<="];
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(inlineBox("a", av, Boolean(ac?.wired), 9, true))
-          .child(
-            div()
-              .id(`mx-op-${node.id}`)
-              .flex_none()
-              .px(Math.max(3, 8 * z))
-              .py(padY)
-              .rounded(rSm)
-              .bg(alpha(famCol, 0.24))
-              .border(bSm)
-              .border_color(famCol)
-              .text_size(ctrlFs)
-              .font_weight(700)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (ev, cx) => {
-                if (ev?.modifiers?.alt || isBypassed) return;
-                cx.stop_propagation();
-                const idx = opts.indexOf(opVal);
-                const next = opts[(idx + 1) % opts.length];
-                h.setNodeField(node.id, "op", next, cx);
-              })
-              .child(safeText(opVal))
-          )
-          .child(inlineBox("b", bv, Boolean(bc?.wired), 9, true))
-      );
-      if (!isBypassed && node.node_type === "compare" && scope?.exit_code != null) {
-        const ok = scope.exit_code === 0;
-        inner.child(
-          h_flex()
-            .w_full()
-            .px(padX)
-            .py(Math.max(1, 2.5 * z))
-            .rounded(rSm)
-            .bg(alpha(ok ? GREEN : RED, 0.14))
-            .border(bSm)
-            .border_color(alpha(ok ? GREEN : RED, 0.45))
-            .items_center()
-            .justify_center()
-            .text_size(microFs)
-            .font_weight(700)
-            .text_color(ok ? GREEN : RED)
-            .child(ok ? "● true (exit 0)" : "✕ false (exit 1)")
-        );
-      }
-    } else if (node.node_type === "awk" || node.node_type === "jq") {
-      const codeField = node.node_type === "awk" ? "program" : "filter";
-      const codeCtrl = ctrls.find(c => c.field === codeField);
-      const rawCode = String(codeCtrl?.value ?? (node.node_type === "awk" ? "{ print $1 }" : "."));
-      const codeLines = rawCode.split("\n").slice(0, 2);
-      const isCodeEd = Boolean(
-        h.textEdit &&
-        h.textEdit.kind === "field" &&
-        h.textEdit.inline &&
-        h.textEdit.nodeId === node.id &&
-        h.textEdit.field === codeField &&
-        h.textEdit.state
-      );
-      if (isCodeEd) {
-        inner.child(
-          div()
-            .id(`mx-inline-${node.id}-${codeField}`)
-            .w_full()
-            .h(Math.max(16, Math.round(28 * z)))
-            .px(padX)
-            .flex()
-            .items_center()
-            .rounded(rSm)
-            .bg("#050c08")
-            .border(Math.max(1, 1.6 * z))
-            .border_color(CYAN)
-            .cursor_text()
-            .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
-            .child(Input.new(h.textEdit.state).w_full().h_full().text_size(ctrlFs).text_color(WHITE))
-        );
-      } else {
-        const codeBox = v_flex()
-          .id(`mx-inline-${node.id}-${codeField}`)
-          .w_full()
-          .px(padX)
-          .py(Math.max(1.5, 4 * z))
-          .rounded(rSm)
-          .bg("#050c08")
-          .border(bSm)
-          .border_color(isBypassed ? MUTE_BORDER : alpha(famCol, 0.55))
-          .gap(Math.max(0.5, 1.5 * z))
-          .overflow_hidden();
-        if (canInlineEdit) {
-          codeBox.cursor_text().on_mouse_down("left", (ev, cx) => {
-            if (ev?.modifiers?.alt) return;
-            cx.stop_propagation();
-            h.beginInlineFieldEdit(node, codeField, cx);
-          });
-        }
-        for (let ci = 0; ci < codeLines.length; ci++) {
-          codeBox.child(
-            div()
-              .w_full()
-              .truncate()
-              .text_size(microFs)
-              .font_weight(600)
-              .text_color(isBypassed ? MUTE_GRAY : CYAN)
-              .child(truncate(codeLines[ci] || " ", 24))
-          );
-        }
-        inner.child(codeBox);
-      }
-      if (node.node_type === "awk") {
-        const sc = ctrls.find(c => c.field === "sep");
-        const sv = sc?.wired ? "← wired" : String(sc?.value ?? "");
-        inner.child(
-          h_flex()
-            .w_full()
-            .items_center()
-            .gap(Math.max(2, 4 * z))
-            .child(div().flex_none().text_size(microFs).text_color(DIM).child("-F"))
-            .child(inlineBox("sep", sv || "(space)", Boolean(sc?.wired), 12, true))
-        );
-      }
-    } else if (node.node_type === "fzf") {
-      const pc = ctrls.find(c => c.field === "prompt");
-      const pv = pc?.wired ? "← wired" : String(pc?.value ?? "Pick> ");
-      inner.child(inlineBox("prompt", pv || "Pick> ", Boolean(pc?.wired), 18, false));
-      const picked = !isBypassed && scope?.out_head?.[0];
-      const totalC = scope?.in_head?.length || 0;
-      const pickIdx = (node.mock_pick || 0) + 1;
-      inner.child(
-        div()
-          .w_full()
-          .px(Math.max(2, 6 * z))
-          .py(Math.max(0.8, 2.5 * z))
-          .rounded(rSm)
-          .bg(alpha(VIOLET, 0.16))
-          .border(bSm)
-          .border_color(alpha(VIOLET, 0.55))
-          .whitespace_nowrap()
-          .overflow_hidden()
-          .text_size(microFs)
-          .font_weight(600)
-          .text_color(VIOLET)
-          .child(
-            picked
-              ? truncate(`◈ #${Math.min(pickIdx, Math.max(1, totalC))}/${totalC}: ${picked}`, 24)
-              : "◈ interactive TUI"
-          )
-      );
-    } else if (node.node_type === "curl") {
-      const mc = ctrls.find(c => c.field === "method");
-      const uc = ctrls.find(c => c.field === "url");
-      const mVal = String(mc?.value ?? "GET");
-      const mOpts = Array.isArray(mc?.options) && mc.options.length ? mc.options : ["GET", "POST", "PUT", "DELETE"];
-      const uVal = uc?.wired ? "← wired" : String(uc?.value ?? "https://...");
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(
-            div()
-              .id(`mx-curl-m-${node.id}`)
-              .flex_none()
-              .px(Math.max(2.5, 6 * z))
-              .py(padY)
-              .rounded(rSm)
-              .bg(alpha(ORANGE, 0.22))
-              .border(bSm)
-              .border_color(ORANGE)
-              .text_size(microFs)
-              .font_weight(700)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (ev, cx) => {
-                if (ev?.modifiers?.alt || isBypassed) return;
-                cx.stop_propagation();
-                const idx = mOpts.indexOf(mVal);
-                h.setNodeField(node.id, "method", mOpts[(idx + 1) % mOpts.length], cx);
-              })
-              .child(safeText(mVal))
-          )
-          .child(inlineBox("url", uVal, Boolean(uc?.wired), 15, true))
-      );
-    } else if (node.node_type === "cut-cols") {
-      const dc = ctrls.find(c => c.field === "delim");
-      const fc = ctrls.find(c => c.field === "fields");
-      const dv = dc?.wired ? "← wired" : String(dc?.value ?? ":");
-      const fv = fc?.wired ? "← wired" : String(fc?.value ?? "1");
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(div().flex_none().text_size(microFs).text_color(DIM).child("-d"))
-          .child(inlineBox("delim", dv, Boolean(dc?.wired), 6, true))
-          .child(div().flex_none().text_size(microFs).text_color(DIM).child("-f"))
-          .child(inlineBox("fields", fv, Boolean(fc?.wired), 6, true))
-      );
-    } else if (node.node_type === "if-cond") {
-      const cc = ctrls.find(c => c.field === "cond");
-      const cond = String(cc?.value ?? "") || "[ ... ]";
-      inner.child(inlineBox("cond", cond, Boolean(cc?.wired), 22, false));
-      const taken = node.taken_lane || null;
-      const ec = ctrls.find(c => c.field === "else_body");
-      const hasElse = Boolean(String(ec?.value ?? "").trim());
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(
-            div()
-              .id(`mx-if-then-${node.id}`)
-              .flex_1()
-              .px(Math.max(2, 5 * z))
-              .py(Math.max(0.8, 2 * z))
-              .rounded(rSm)
-              .bg(taken === "then" ? alpha(GREEN, 0.22) : INPUT_BG)
-              .border(bSm)
-              .border_color(taken === "then" ? GREEN : BORDER_SUBTLE)
-              .text_size(microFs)
-              .font_weight(700)
-              .text_color(isBypassed ? MUTE_GRAY : taken === "then" ? GREEN : MUTED)
-              .cursor_pointer()
-              .on_mouse_down("left", (ev, cx) => {
-                if (ev?.modifiers?.alt) return;
-                cx.stop_propagation();
-                h.diveSubGrid(node.id, "then", cx);
-              })
-              .child(taken === "then" ? "● THEN" : "THEN")
-          )
-          .child(
-            div()
-              .id(`mx-if-else-${node.id}`)
-              .flex_1()
-              .px(Math.max(2, 5 * z))
-              .py(Math.max(0.8, 2 * z))
-              .rounded(rSm)
-              .bg(taken === "else" ? alpha(AMBER, 0.22) : INPUT_BG)
-              .border(bSm)
-              .border_color(taken === "else" ? AMBER : hasElse ? alpha(AMBER, 0.4) : BORDER_SUBTLE)
-              .text_size(microFs)
-              .font_weight(700)
-              .text_color(isBypassed ? MUTE_GRAY : taken === "else" ? AMBER : hasElse ? FG : DIM)
-              .cursor_pointer()
-              .on_mouse_down("left", (ev, cx) => {
-                if (ev?.modifiers?.alt) return;
-                cx.stop_propagation();
-                h.diveSubGrid(node.id, "else", cx);
-              })
-              .child(taken === "else" ? "● ELSE" : hasElse ? "ELSE" : "+ ELSE")
-          )
-      );
-    } else if (node.node_type === "for-each") {
-      const pc = ctrls.find(c => c.field === "pattern");
-      const vc = ctrls.find(c => c.field === "var");
-      const pv = pc?.wired ? "← wired" : String(pc?.value ?? "*.log");
-      const vv = String(vc?.value ?? "f");
-      inner.child(inlineBox("pattern", pv || "*.log", Boolean(pc?.wired), 20, false));
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap(Math.max(2, 4 * z))
-          .child(
-            div()
-              .px(Math.max(2, 5 * z))
-              .py(Math.max(0.6, 1.8 * z))
-              .rounded(rSm)
-              .bg(alpha(AMBER, 0.14))
-              .border(bSm)
-              .border_color(alpha(AMBER, 0.45))
-              .text_size(microFs)
-              .font_weight(700)
-              .text_color(isBypassed ? MUTE_GRAY : AMBER)
-              .child(safeText(`$${vv}`))
-          )
-          .child(
-            div()
-              .px(Math.max(2, 5 * z))
-              .py(Math.max(0.6, 1.8 * z))
-              .rounded(rSm)
-              .bg(alpha(VIOLET, 0.16))
-              .border(bSm)
-              .border_color(alpha(VIOLET, 0.45))
-              .text_size(microFs)
-              .font_weight(600)
-              .text_color(isBypassed ? MUTE_GRAY : VIOLET)
-              .child(node.iter_count > 0 ? `${node.iter_count} items` : "sub-grid")
-          )
-      );
-    } else if (node.node_type === "while-lines") {
-      const vc = ctrls.find(c => c.field === "var");
-      const bc = ctrls.find(c => c.field === "body");
-      const vv = String(vc?.value ?? "line");
-      const bv = String(bc?.value ?? "").replace(/\s+/g, " ").trim() || "echo \"$line\"";
-      inner.child(inlineBox("body", bv, false, 20, false));
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .justify_between()
-          .gap(Math.max(2, 4 * z))
-          .child(
-            div()
-              .px(Math.max(2, 5 * z))
-              .py(Math.max(0.6, 1.8 * z))
-              .rounded(rSm)
-              .bg(alpha(AMBER, 0.14))
-              .border(bSm)
-              .border_color(alpha(AMBER, 0.45))
-              .text_size(microFs)
-              .font_weight(700)
-              .text_color(isBypassed ? MUTE_GRAY : AMBER)
-              .child(safeText(`$${vv}`))
-          )
-          .child(
-            div()
-              .px(Math.max(2, 5 * z))
-              .py(Math.max(0.6, 1.8 * z))
-              .rounded(rSm)
-              .bg(alpha(VIOLET, 0.16))
-              .border(bSm)
-              .border_color(alpha(VIOLET, 0.45))
-              .text_size(microFs)
-              .font_weight(600)
-              .text_color(isBypassed ? MUTE_GRAY : VIOLET)
-              .child(node.iter_count > 0 ? `${node.iter_count} lines` : "per line")
-          )
-      );
-    } else if (node.node_type === "func-def") {
-      const nc = ctrls.find(c => c.field === "name");
-      const bc = ctrls.find(c => c.field === "body");
-      const nm = String(nc?.value ?? "process");
-      const bodyPreview = String(bc?.value ?? "").split("\n")[0]?.trim() || ":";
-      inner.child(
-        h_flex()
-          .w_full()
-          .items_center()
-          .gap(Math.max(2, 4 * z))
-          .child(div().flex_none().text_size(microFs).font_weight(700).text_color(VIOLET).child("fn"))
-          .child(inlineBox("name", nm, false, 14, true))
-          .child(div().flex_none().text_size(microFs).font_weight(700).text_color(DIM).child("()"))
-      );
-      inner.child(
-        div()
-          .w_full()
-          .px(padX)
-          .py(Math.max(1, 2.5 * z))
-          .rounded(rSm)
-          .bg("#050c08")
-          .border(bSm)
-          .border_color(alpha(VIOLET, 0.45))
-          .truncate()
-          .text_size(microFs)
-          .text_color(isBypassed ? MUTE_GRAY : CYAN)
-          .child(truncate(bodyPreview, 24))
-      );
-    } else {
-      const mainCtrl = ctrls.find(c => c.widget !== "switch" && c.widget !== "stepper");
-      if (mainCtrl) {
-        const mainWired = Boolean(mainCtrl.wired);
-        const txt = mainWired
-          ? "← wired"
-          : String(mainCtrl.value ?? "").replace(/\s+/g, " ").trim() || "(click to type)";
-        inner.child(inlineBox(mainCtrl.field, txt, mainWired, 22, false));
-      }
+    const layoutItems = Array.isArray(node.layout) && node.layout.length > 0 ? node.layout : [];
+    for (let i = 0; i < layoutItems.length; i++) {
+      const el = this.renderLayoutItem(layoutItems[i], ctx, `r${i}`);
+      if (el) inner.child(el);
     }
 
-    // Live interactive switches & steppers stay active at ANY zoom (Bitwig rule!)
-    const inlineCtrls = ctrls.filter(c => c.widget === "switch" || c.widget === "stepper");
-    if (inlineCtrls.length > 0) {
-      const row = h_flex().gap(Math.max(1.5, 5 * z)).items_center().overflow_hidden();
-      for (let i = 0; i < Math.min(2, inlineCtrls.length); i++) {
-        const c = inlineCtrls[i];
-        if (c.widget === "switch") {
-          const on = Boolean(c.value);
-          row.child(
-            div()
-              .id(`mx-sw-${node.id}-${c.field}`)
-              .px(Math.max(2, 7.5 * z))
-              .py(Math.max(0.8, 2.8 * z))
-              .rounded(Math.max(1.5, 4.5 * z))
-              .bg(on ? alpha(famCol, 0.25) : INPUT_BG)
-              .border(bSm)
-              .border_color(on ? famCol : BORDER)
-              .text_size(pillFs)
-              .font_weight(on ? 600 : 400)
-              .text_color(isBypassed ? MUTE_GRAY : on ? WHITE : MUTED)
-              .whitespace_nowrap()
-              .cursor_pointer()
-              .on_mouse_down("left", (_ev, cx) => {
-                cx.stop_propagation();
-                h.setNodeField(node.id, c.field, !on, cx);
-              })
-              .child(safeText(c.label))
-          );
-        } else if (c.widget === "stepper") {
-          const cur = Number(c.value ?? 5);
-          const min = c.min ?? 1;
-          const max = c.max ?? 9999;
-          row.child(
-            h_flex()
-              .id(`mx-step-${node.id}-${c.field}`)
-              .items_center()
-              .gap(Math.max(1.5, 5.5 * z))
-              .px(Math.max(2, 7 * z))
-              .py(Math.max(0.8, 2.8 * z))
-              .rounded(rSm)
-              .bg(INPUT_BG)
-              .border(bSm)
-              .border_color(isBypassed ? MUTE_BORDER : BORDER_HI)
-              .on_scroll_wheel((ev, cx) => {
-                cx.stop_propagation();
-                const dy = Number(ev?.delta?.y ?? 0);
-                if (dy === 0) return;
-                const next = Math.max(min, Math.min(max, cur + (dy > 0 ? 1 : -1)));
-                if (next !== cur) h.setNodeField(node.id, c.field, next, cx);
-              })
-              .child(
-                div()
-                  .id(`mx-step-dec-${node.id}-${c.field}`)
-                  .px(Math.max(1.5, 4.5 * z))
-                  .text_size(ctrlFs)
-                  .text_color(MUTED)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_ev, cx) => {
-                    cx.stop_propagation();
-                    h.setNodeField(node.id, c.field, Math.max(min, cur - 1), cx);
-                  })
-                  .child("−")
-              )
-              .child(div().text_size(ctrlFs).font_weight(700).text_color(isBypassed ? MUTE_GRAY : WHITE).child(String(cur)))
-              .child(
-                div()
-                  .id(`mx-step-inc-${node.id}-${c.field}`)
-                  .px(Math.max(1.5, 4.5 * z))
-                  .text_size(ctrlFs)
-                  .text_color(MUTED)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_ev, cx) => {
-                    cx.stop_propagation();
-                    h.setNodeField(node.id, c.field, Math.min(max, cur + 1), cx);
-                  })
-                  .child("+")
-              )
-          );
-        }
-      }
-      inner.child(row);
-    }
-
-    // Subtle Extra Flags badge when power-user flags are set on a CLI node
     if (!isBypassed && node.extra_flags) {
       inner.child(
         div()
@@ -1642,59 +1300,305 @@ export class CanvasView extends View {
           .py(Math.max(0.5, 2 * z))
           .rounded(Math.max(1.5, 4 * z))
           .bg(alpha(CYAN, 0.14))
-          .border(bSm)
+          .border(ctx.bSm)
           .border_color(alpha(CYAN, 0.45))
           .whitespace_nowrap()
           .overflow_hidden()
-          .text_size(microFs)
+          .text_size(ctx.microFs)
           .font_weight(600)
           .text_color(CYAN)
           .child(truncate(`⚙ ${node.extra_flags}`, 24))
       );
     }
 
-    // Inline Bitwig-style Micro-Visualizer strip (live 1-line stdout or stderr peek right on the faceplate!)
-    const cwdDrift = !isBypassed && node.node_type === "block" && node.block_cwd && h.graph?.cwd && node.block_cwd !== h.graph.cwd;
-    if (cwdDrift) {
-      const parts = String(node.block_cwd).split("/").filter(Boolean);
-      const tail = parts.length ? parts[parts.length - 1] : node.block_cwd;
-      inner.child(
-        div()
-          .w_full()
-          .px(Math.max(2, 6 * z))
-          .py(Math.max(0.5, 2 * z))
-          .rounded(Math.max(1.5, 4 * z))
-          .bg(alpha(AMBER, 0.12))
-          .border(bSm)
-          .border_color(alpha(AMBER, 0.45))
-          .whitespace_nowrap()
-          .overflow_hidden()
-          .text_size(microFs)
-          .text_color(AMBER)
-          .child(truncate(node.wrap_cwd ? `cd …/${tail} ✓` : `in …/${tail}`, 22))
-      );
-    }
-    const microErr = !isBypassed && scope?.stderr_head?.[0];
-    const microOut = !isBypassed && node.node_type !== "fzf" && scope?.out_head?.[0];
-    if (microErr || microOut) {
-      inner.child(
-        div()
-          .w_full()
-          .px(Math.max(2, 6 * z))
-          .py(Math.max(0.8, 2.5 * z))
-          .rounded(Math.max(1.5, 4.5 * z))
-          .bg(microErr ? alpha(RED, 0.12) : "#050b08")
-          .border(bSm)
-          .border_color(microErr ? alpha(RED, 0.45) : alpha(GREEN, 0.25))
-          .whitespace_nowrap()
-          .overflow_hidden()
-          .text_size(microFs)
-          .text_color(microErr ? RED : GREEN)
-          .child(truncate(microErr ? `✕ ${microErr}` : `▸ ${microOut}`, 20))
-      );
+    return inner;
+  }
+
+  renderLayoutItem(item, ctx, key) {
+    if (!item || !item.kind) return null;
+    const { node, z, famCol, scope, isBypassed, ctrlByField, ctrlFs, pillFs, microFs, padX, padY, rSm, bSm, canInlineEdit, h } = ctx;
+
+    if (item.kind === "row") {
+      const row = h_flex()
+        .w_full()
+        .min_w(0)
+        .items_center()
+        .gap(Math.max(1.5, 5 * z))
+        .overflow_hidden();
+      const childCtx = { ...ctx, inRow: true };
+      const kids = item.children || [];
+      for (let i = 0; i < kids.length; i++) {
+        const k = this.renderLayoutItem(kids[i], childCtx, `${key}_${i}`);
+        if (k) row.child(k);
+      }
+      return row;
     }
 
-    return inner;
+    if (item.kind === "column") {
+      const col = v_flex()
+        .flex_1()
+        .min_w(0)
+        .gap(Math.max(1.5, 4 * z))
+        .overflow_hidden();
+      const childCtx = { ...ctx, inRow: false };
+      const kids = item.children || [];
+      for (let i = 0; i < kids.length; i++) {
+        const k = this.renderLayoutItem(kids[i], childCtx, `${key}_${i}`);
+        if (k) col.child(k);
+      }
+      return col;
+    }
+
+    if (item.kind === "label") {
+      return div()
+        .flex_none()
+        .text_size(microFs)
+        .font_weight(600)
+        .text_color(isBypassed ? MUTE_GRAY : MUTED)
+        .whitespace_nowrap()
+        .child(safeText(item.text || ""));
+    }
+
+    if (item.kind === "divider") {
+      return div().w_full().h(Math.max(0.5, 1 * z)).bg(BORDER_SUBTLE);
+    }
+
+    if (item.kind === "preview") {
+      if (isBypassed) return null;
+      const maxLines = Math.max(1, Math.min(4, item.lines || 1));
+      const errLines = scope?.stderr_head || [];
+      const outLines = scope?.out_head || [];
+      if (errLines.length === 0 && outLines.length === 0) return null;
+      const isErr = errLines.length > 0;
+      const srcLines = isErr ? errLines : outLines;
+      const box = v_flex()
+        .w_full()
+        .px(Math.max(2, 6 * z))
+        .py(Math.max(0.8, 2.4 * z))
+        .gap(Math.max(0.5, 1.5 * z))
+        .rounded(Math.max(1.5, 4.5 * z))
+        .bg(isErr ? alpha(RED, 0.12) : "#050b08")
+        .border(bSm)
+        .border_color(isErr ? alpha(RED, 0.45) : alpha(GREEN, 0.25))
+        .overflow_hidden();
+      for (let i = 0; i < Math.min(maxLines, srcLines.length); i++) {
+        box.child(
+          div()
+            .w_full()
+            .truncate()
+            .text_size(microFs)
+            .text_color(isErr ? RED : GREEN)
+            .child(truncate((i === 0 ? (isErr ? "✕ " : "▸ ") : "  ") + srcLines[i], 24))
+        );
+      }
+      return box;
+    }
+
+    if (item.kind === "control") {
+      const c = ctrlByField.get(item.field) || {
+        field: item.field,
+        widget: item.widget || "text",
+        label: item.label || item.field,
+        value: "",
+        wired: false,
+      };
+      const w = item.widget || c.widget || "text";
+      const expand = ctx.inRow && (item.flex != null || item.width === "half" || item.width === "full");
+
+      if (w === "switch") {
+        const on = Boolean(c.value);
+        let el = div()
+          .id(`mx-sw-${node.id}-${c.field}-${key}`)
+          .px(Math.max(2, 7.5 * z))
+          .py(Math.max(0.8, 2.8 * z))
+          .rounded(Math.max(1.5, 4.5 * z))
+          .bg(on ? alpha(famCol, 0.25) : INPUT_BG)
+          .border(bSm)
+          .border_color(on ? famCol : BORDER)
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(pillFs)
+          .font_weight(on ? 600 : 400)
+          .text_color(isBypassed ? MUTE_GRAY : on ? WHITE : MUTED)
+          .whitespace_nowrap()
+          .cursor_pointer()
+          .on_mouse_down("left", (_ev, cx) => {
+            cx.stop_propagation();
+            h.setNodeField(node.id, c.field, !on, cx);
+          })
+          .child(safeText(item.label || c.label));
+        return expand ? el.flex_1().min_w(0) : el.flex_none();
+      }
+
+      if (w === "stepper") {
+        const cur = Number(c.value ?? 5);
+        const min = c.min ?? 1;
+        const max = c.max ?? 9999;
+        let el = h_flex()
+          .id(`mx-step-${node.id}-${c.field}-${key}`)
+          .items_center()
+          .justify_between()
+          .gap(Math.max(1.5, 5.5 * z))
+          .px(Math.max(2, 7 * z))
+          .py(Math.max(0.8, 2.8 * z))
+          .rounded(rSm)
+          .bg(INPUT_BG)
+          .border(bSm)
+          .border_color(isBypassed ? MUTE_BORDER : BORDER_HI)
+          .on_scroll_wheel((ev, cx) => {
+            cx.stop_propagation();
+            const dy = Number(ev?.delta?.y ?? 0);
+            if (dy === 0) return;
+            const next = Math.max(min, Math.min(max, cur + (dy > 0 ? 1 : -1)));
+            if (next !== cur) h.setNodeField(node.id, c.field, next, cx);
+          })
+          .child(
+            div()
+              .id(`mx-step-dec-${node.id}-${c.field}`)
+              .px(Math.max(1.5, 4.5 * z))
+              .text_size(ctrlFs)
+              .text_color(MUTED)
+              .cursor_pointer()
+              .on_mouse_down("left", (_ev, cx) => {
+                cx.stop_propagation();
+                h.setNodeField(node.id, c.field, Math.max(min, cur - 1), cx);
+              })
+              .child("−")
+          )
+          .child(
+            div()
+              .id(`mx-step-val-${node.id}-${c.field}`)
+              .px(Math.max(2, 5 * z))
+              .text_size(ctrlFs)
+              .font_weight(700)
+              .text_color(isBypassed ? MUTE_GRAY : WHITE)
+              .cursor_ns_resize()
+              .on_mouse_down("left", (ev, cx) => {
+                cx.stop_propagation();
+                h.startStepperScrubDrag(node, c.field, cur, min, max, ev, cx);
+              })
+              .child(String(cur))
+          )
+          .child(
+            div()
+              .id(`mx-step-inc-${node.id}-${c.field}`)
+              .px(Math.max(1.5, 4.5 * z))
+              .text_size(ctrlFs)
+              .text_color(MUTED)
+              .cursor_pointer()
+              .on_mouse_down("left", (_ev, cx) => {
+                cx.stop_propagation();
+                h.setNodeField(node.id, c.field, Math.min(max, cur + 1), cx);
+              })
+              .child("+")
+          );
+        return expand ? el.flex_1().min_w(0) : el.flex_none();
+      }
+
+      if (w === "select") {
+        const opts = Array.isArray(c.options) && c.options.length > 0 ? c.options : ["+"];
+        const cur = String(c.value ?? opts[0]);
+        let el = div()
+          .id(`mx-sel-${node.id}-${c.field}-${key}`)
+          .px(Math.max(3, 8 * z))
+          .py(padY)
+          .rounded(rSm)
+          .bg(alpha(famCol, 0.22))
+          .border(bSm)
+          .border_color(famCol)
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(ctrlFs)
+          .font_weight(700)
+          .text_color(isBypassed ? MUTE_GRAY : WHITE)
+          .cursor_pointer()
+          .on_mouse_down("left", (ev, cx) => {
+            if (ev?.modifiers?.alt || isBypassed) return;
+            cx.stop_propagation();
+            const idx = opts.indexOf(cur);
+            h.setNodeField(node.id, c.field, opts[(idx + 1) % opts.length], cx);
+          })
+          .child(safeText(cur));
+        return expand ? el.flex_1().min_w(0) : el.flex_none();
+      }
+
+      // Text / Glob / File / Code inline input (Enter commits — shows crisp `↵` hint while editing!)
+      const wired = Boolean(c.wired);
+      const isEd = Boolean(
+        h.textEdit &&
+        h.textEdit.kind === "field" &&
+        h.textEdit.inline &&
+        h.textEdit.nodeId === node.id &&
+        h.textEdit.field === c.field &&
+        h.textEdit.state
+      );
+      const rawVal = String(c.value ?? "").replace(/\s+/g, " ").trim();
+      const valText = wired ? "← wired" : rawVal || item.placeholder || `(click to type)`;
+
+      if (isEd) {
+        let edBox = h_flex()
+          .id(`mx-card-fld-${node.id}-${c.field}`)
+          .h(Math.max(18, Math.round(25 * z)))
+          .px(padX)
+          .gap(Math.max(2, 4 * z))
+          .items_center()
+          .rounded(rSm)
+          .bg("#050d09")
+          .border(Math.max(1, 1.5 * z))
+          .border_color(CYAN)
+          .overflow_hidden()
+          .cursor_text()
+          .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+          .child(
+            div()
+              .flex_1()
+              .min_w(0)
+              .h_full()
+              .flex()
+              .items_center()
+              .child(Input.new(h.textEdit.state).w_full().h_full().text_size(Math.max(9, ctrlFs)).text_color(WHITE))
+          )
+          .child(
+            div()
+              .flex_none()
+              .px(Math.max(2, 4 * z))
+              .rounded(3)
+              .bg(alpha(CYAN, 0.2))
+              .text_size(Math.max(7, 9.5 * z))
+              .font_weight(700)
+              .text_color(CYAN)
+              .child("↵")
+          );
+        return expand || !ctx.inRow ? edBox.flex_1().min_w(0) : edBox.w_full();
+      }
+
+      let el = div()
+        .id(`mx-card-fld-${node.id}-${c.field}`)
+        .px(padX)
+        .py(padY)
+        .rounded(rSm)
+        .bg(w === "code" ? "#050c08" : INPUT_BG)
+        .border(bSm)
+        .border_color(isBypassed ? MUTE_BORDER : wired ? alpha(AMBER, 0.72) : w === "code" ? alpha(famCol, 0.5) : BORDER_SUBTLE)
+        .overflow_hidden()
+        .whitespace_nowrap()
+        .text_size(w === "code" ? microFs : ctrlFs)
+        .text_color(isBypassed ? MUTE_GRAY : wired ? AMBER : rawVal ? (w === "code" ? CYAN : FG) : DIM)
+        .child(truncate(valText, 24));
+      el = expand ? el.flex_1().min_w(0) : el.w_full();
+      if (canInlineEdit && !wired) {
+        el = el.cursor_text().on_mouse_down("left", (ev, cx) => {
+          if (ev?.modifiers?.alt) return;
+          cx.stop_propagation();
+          h.beginInlineFieldEdit(node, c.field, cx);
+        });
+      }
+      return el;
+    }
+
+    return null;
   }
 
   renderMinimap(nodes, cam, canvasW, canvasH) {
@@ -1735,7 +1639,7 @@ export class CanvasView extends View {
         .border_color(CYAN)
     );
 
-    return div()
+    const mmEl = div()
       .id("mx-minimap")
       .absolute()
       .right(14)
@@ -1747,12 +1651,24 @@ export class CanvasView extends View {
       .border(1)
       .border_color(BORDER)
       .overflow_hidden()
-      .cursor_grab()
       .on_mouse_down("left", (ev, cx) => {
         cx.stop_propagation();
         h.startMinimapDrag(ev, MM_W, MM_H, cx);
       })
       .children(items);
+
+    return h.drag?.kind === "minimap" ? mmEl.cursor_grabbing() : mmEl.cursor_grab();
+  }
+}
+
+function appendDashedBezier(pb, p0, c1x, c1y, c2x, c2y, p1, dashes = 14) {
+  const segs = Math.max(6, dashes);
+  for (let s = 0; s < segs; s += 2) {
+    const t0 = s / segs;
+    const t1 = Math.min(1, (s + 1.15) / segs);
+    const a = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, t0);
+    const b = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, t1);
+    pb.move_to(a.x, a.y).line_to(b.x, b.y);
   }
 }
 

@@ -23,9 +23,10 @@ export class OverlayView extends View {
     const modal = h.deleteModal;
     const closeModal = h.closeModal;
     const quickAdd = h.quickAdd;
+    const wirePeek = !drag && !modal && !closeModal && !quickAdd && h.hoverTarget?.kind === "wire" ? h.hoverTarget : null;
 
     // Zero-size idle stub when nothing is active
-    if (!drag && !modal && !closeModal && !quickAdd) {
+    if (!drag && !modal && !closeModal && !quickAdd && !wirePeek) {
       return div().w(0).h(0);
     }
 
@@ -143,7 +144,44 @@ export class OverlayView extends View {
       const tri = PathBuilder.fill().add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, 8.5), true).build();
       if (tri) layers.push(window.paint_path(tri, col).absolute().left(0).top(0).w(w).h(hPx));
 
-      if (!snapped) {
+      if (drag.invalidTarget) {
+        const inv = drag.invalidTarget;
+        layers.push(
+          div()
+            .absolute()
+            .left(Math.round(inv.x - 14))
+            .top(Math.round(inv.y - 14))
+            .w(28)
+            .h(28)
+            .rounded_full()
+            .bg(alpha(RED, 0.28))
+            .border(2)
+            .border_color(RED)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(14)
+            .font_weight(700)
+            .text_color(WHITE)
+            .child("✕")
+        );
+        layers.push(
+          div()
+            .absolute()
+            .left(clamp(Math.round(inv.x + 16), 8, w - 260))
+            .top(clamp(Math.round(inv.y - 30), 8, hPx - 34))
+            .px(10)
+            .py(5)
+            .rounded(5)
+            .bg("#1d0c0d")
+            .border(1)
+            .border_color(RED)
+            .text_size(12)
+            .font_weight(600)
+            .text_color(RED)
+            .child(safeText(inv.reason || "Invalid connection"))
+        );
+      } else if (!snapped) {
         layers.push(
           div()
             .absolute()
@@ -160,6 +198,119 @@ export class OverlayView extends View {
             .child(isUnplug ? "Drop on port to re-route · Release here to unplug" : "Snap to glowing port · Release in space for Quick-Add")
         );
       }
+    }
+
+    // 3b. Live Resizing Pill when dragging Tap's bottom-right corner grip!
+    if (drag?.kind === "resize_node" && drag.node) {
+      const z = h.camera.zoom;
+      const gw = drag.previewGw ?? drag.origGw;
+      const gh = drag.previewGh ?? drag.origGh;
+      const pos = worldToScreen((drag.node.gx + gw) * GRID_UNIT, (drag.node.gy + gh) * GRID_UNIT, h.camera);
+      layers.push(
+        div()
+          .absolute()
+          .left(clamp(Math.round(pos.x - 108), 8, Math.max(8, w - 120)))
+          .top(clamp(Math.round(pos.y + 8), 8, Math.max(8, hPx - 32)))
+          .px(9)
+          .py(4)
+          .rounded(5)
+          .bg("#0b1712")
+          .border(1)
+          .border_color(CYAN)
+          .text_size(12)
+          .font_weight(700)
+          .text_color(CYAN)
+          .child(`${gw}×${gh} cells`)
+      );
+    }
+
+    // 3c. Wire-Hover Live Stream Peek Tooltip (replaces static idle line-count pills!)
+    if (wirePeek && wirePeek.wire) {
+      const wire = wirePeek.wire;
+      const col = wire.state === "needs_run" ? AMBER : wire.state === "gated" ? DIM : sigColor(wire.kind);
+      const fromName = wirePeek.fromNode?.name || `#${wire.from_node}`;
+      const toName = wirePeek.toNode?.name || `#${wire.to_node}`;
+      const peekLines = Array.isArray(wire.peek_lines) ? wire.peek_lines : [];
+      const tipW = 310;
+      const tipH = 66 + Math.min(8, Math.max(1, peekLines.length)) * 17;
+      const tx = clamp(Math.round((wirePeek.x || 200) + 16), 10, Math.max(10, w - tipW - 10));
+      const ty = clamp(Math.round((wirePeek.y || 140) - tipH - 12), 10, Math.max(10, hPx - tipH - 10));
+
+      const card = v_flex()
+        .id("mx-wire-peek")
+        .absolute()
+        .left(tx)
+        .top(ty)
+        .w(tipW)
+        .p(10)
+        .gap(5)
+        .rounded(9)
+        .bg("#08120df2")
+        .border(1.5)
+        .border_color(col)
+        .child(
+          h_flex()
+            .w_full()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(12)
+                .font_weight(700)
+                .text_color(WHITE)
+                .child(safeText(`${fromName} [${wire.from_port}] → ${toName} [${wire.to_port}]`))
+            )
+            .when(Boolean(wire.shape), el =>
+              el.child(
+                div()
+                  .flex_none()
+                  .px(6)
+                  .py(1.5)
+                  .rounded(4)
+                  .bg(alpha(col, 0.2))
+                  .border(1)
+                  .border_color(alpha(col, 0.65))
+                  .text_size(10.5)
+                  .font_weight(700)
+                  .text_color(col)
+                  .child(safeText(wire.shape))
+              )
+            )
+        )
+        .child(
+          div()
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(col)
+            .child(safeText(wire.peek_header || wire.state || "idle"))
+        );
+
+      if (peekLines.length > 0) {
+        const body = v_flex()
+          .w_full()
+          .p(7)
+          .gap(2)
+          .rounded(6)
+          .bg("#040906")
+          .border(1)
+          .border_color(alpha(col, 0.3));
+        for (let i = 0; i < Math.min(8, peekLines.length); i++) {
+          body.child(
+            div()
+              .w_full()
+              .truncate()
+              .text_size(11.5)
+              .text_color(wire.kind === "stderr" ? RED : wire.kind === "value" ? AMBER : FG)
+              .child(truncate(peekLines[i], 42))
+          );
+        }
+        card.child(body);
+      }
+      layers.push(card);
     }
 
     // 4. Dragged palette or Terminal Block ghost card (LIVE grid-snapped!)
@@ -571,7 +722,7 @@ export class OverlayView extends View {
                 div()
                   .text_size(13.5)
                   .text_color(MUTED)
-                  .child("This permanently removes the custom .toml definition from disk. Built-in factory nodes are unaffected.")
+                  .child("This permanently removes the custom .kdl definition from disk. Built-in factory nodes are unaffected.")
               )
               .child(
                 div()
@@ -583,7 +734,7 @@ export class OverlayView extends View {
                   .border_color(BORDER)
                   .text_size(12.5)
                   .text_color(DIM)
-                  .child(`~/.config/matrix/nodes/${safeText(modal.nodeType)}.toml`)
+                  .child(`~/.config/matrix/nodes/${safeText(modal.nodeType)}.kdl`)
               )
               .child(
                 h_flex()
@@ -767,23 +918,13 @@ export class OverlayView extends View {
       );
     }
 
-    let root = div()
+    // Window drag capture is owned by `matrix-root` so resizing Inspector or dragging outside
+    // stage never drops tracking; OverlayView renders purely visual overlays & modals!
+    return div()
       .id("mx-overlay-active")
       .relative()
       .size_full()
       .overflow_hidden()
       .children(layers);
-
-    if (drag) {
-      root = root
-        .on_window_mouse_move((ev, cx) => h.onStageWindowMove(ev, cx))
-        .on_window_mouse_up("left", (ev, cx) => h.onStageWindowUp(ev, cx))
-        .on_window_mouse_up("middle", (ev, cx) => h.onStageWindowUp(ev, cx))
-        .on_window_mouse_up("right", (ev, cx) => h.onStageWindowUp(ev, cx));
-      if (drag.kind === "pan" || drag.kind === "node" || drag.kind === "palette" || drag.kind === "term_block") root = root.cursor_grabbing();
-      else if (drag.kind === "resize_inspector") root = root.cursor_col_resize();
-    }
-
-    return root;
   }
 }

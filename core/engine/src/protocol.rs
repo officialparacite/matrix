@@ -120,6 +120,11 @@ pub enum MatrixCommand {
     MoveNodes {
         moves: Vec<(u32, i32, i32)>,
     },
+    ResizeNode {
+        node_id: u32,
+        gw: i32,
+        gh: i32,
+    },
     MoveNodeOntoPort {
         node_id: u32,
         target_node: u32,
@@ -257,7 +262,8 @@ pub enum MatrixCommand {
     },
     SaveNodeConfig {
         node_type: String,
-        toml: String,
+        #[serde(alias = "kdl", alias = "toml")]
+        source: String,
         #[serde(default)]
         project_only: bool,
     },
@@ -320,6 +326,45 @@ pub struct RecipeView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum LayoutItemView {
+    Row {
+        children: Vec<LayoutItemView>,
+    },
+    Column {
+        children: Vec<LayoutItemView>,
+    },
+    Control {
+        field: String,
+        widget: String,
+        label: String,
+        #[serde(default, skip_serializing_if = "String::is_empty")]
+        placeholder: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        width: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        flex: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        language: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        lines: Option<usize>,
+    },
+    Preview {
+        #[serde(default = "default_one_usize")]
+        lines: usize,
+    },
+    Tap,
+    Label {
+        text: String,
+    },
+    Divider,
+}
+
+fn default_one_usize() -> usize {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NodeView {
     pub id: u32,
     pub node_type: String,
@@ -335,6 +380,12 @@ pub struct NodeView {
     pub ports_in: Vec<PortView>,
     pub ports_out: Vec<PortView>,
     pub controls: Vec<ControlView>,
+    #[serde(default)]
+    pub layout: Vec<LayoutItemView>,
+    #[serde(default)]
+    pub resizable: bool,
+    #[serde(default)]
+    pub needs_trigger: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -379,6 +430,8 @@ pub struct NodeView {
     pub has_factory_default: bool,
     #[serde(default)]
     pub is_factory_override: bool,
+    #[serde(default)]
+    pub kdl_source: String,
     pub toml_source: String,
 }
 
@@ -398,6 +451,14 @@ pub struct WireView {
     pub active: bool,
     #[serde(default)]
     pub gated: bool,
+    #[serde(default)]
+    pub state: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub shape: Option<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub peek_header: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub peek_lines: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub adapter_label: Option<String>,
 }
@@ -426,12 +487,20 @@ pub struct PaletteNodeView {
     pub ports_out_info: Vec<PalettePortHint>,
     pub mini_widget: String, // text_toggle | stepper | big_num | file | frame | code
     pub sample: String,
+    #[serde(default)]
+    pub resizable: bool,
+    #[serde(default)]
+    pub default_gw: i32,
+    #[serde(default)]
+    pub default_gh: i32,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]
     pub has_factory_default: bool,
     #[serde(default)]
     pub is_factory_override: bool,
+    #[serde(default)]
+    pub kdl_source: String,
     pub toml_source: String,
 }
 
@@ -594,6 +663,8 @@ pub struct GraphView {
     pub solo_node_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subgrid: Option<SubGridView>,
+    #[serde(default)]
+    pub starter_kdl: String,
     pub can_undo: bool,
     pub can_redo: bool,
 }

@@ -1,0 +1,24 @@
+// Internal Law-1 fallback node: multi-line / complex raw bash script block
+node "script" name="script" family="shell" effect="unknown" summary="Raw bash block" visible=#false gw=18 gh=10 {
+  words "script" "bash" "raw" "shell" "code" "snippet"
+
+  ports {
+    in "in" kind="stream" help="stdin passed to this bash block"
+    out "out" kind="stream" help="stdout from this bash block"
+    out "status" kind="status" help="exit status of last command"
+  }
+
+  bash run="{code}"
+
+  layout badge="{script_badge}" {
+    row {
+      code-input "code" label="Bash" language="bash" lines=2 default="" placeholder="raw bash…" flex=1 help="raw bash text (never auto-runs unless marked pure)"
+    }
+    row {
+      toggle "pure_override" label="mark pure" default=#false help="allow live preview on pinned data"
+    }
+    preview lines=1
+  }
+
+  exit 0 means="ok" failed=#false
+}

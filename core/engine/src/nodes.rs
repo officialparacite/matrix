@@ -1,8 +1,11 @@
-//! Versioned (`version = 1`) TOML node registry for factory and user bash nodes.
+//! Declarative `.kdl` (plus legacy `.toml` fallback) node registry for Matrix.
 //!
-//! Supports inline `[bash].run` templates and confined external `[bash].script`
-//! files (`./file.sh` inside the node's own directory). Hard-bounded to 256 nodes.
-use crate::protocol::{NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint, PortKind, PortMode};
+//! Clean-slate starter workshop embeds 3 visible `.kdl` primitives (`cat`, `grep`, `Tap`)
+//! plus 3 internal Law-1 fallback `.kdl` nodes (`command`, `script`, `block`).
+//! Supports nested `layout { row { ... } }` UI Maker trees, inline `bash run=...`
+//! templates, and confined external `bash script="./file.sh"`. Hard-bounded to 256 nodes.
+use crate::kdl_nodes::{parse_kdl_node_spec, synthesize_default_layout};
+use crate::protocol::{LayoutItemView, NodeEffect, PaletteCategory, PaletteNodeView, PalettePortHint, PortKind, PortMode};
 use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug, split_extra_flags};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -11,48 +14,19 @@ use std::path::{Path, PathBuf};
 
 pub const MAX_REGISTRY_NODES: usize = 256;
 
-const FACTORY_TOMLS: &[(&str, &str)] = &[
-    // I/O
-    ("read-file", include_str!("../../../nodes/sources/read-file.toml")),
-    ("print", include_str!("../../../nodes/sources/print.toml")),
-    ("save-copy", include_str!("../../../nodes/files/save-copy.toml")),
-    ("fzf", include_str!("../../../nodes/io/fzf.toml")),
-    ("curl", include_str!("../../../nodes/io/curl.toml")),
-    ("probe", include_str!("../../../nodes/sources/probe.toml")),
-    // Text
-    ("keep-lines", include_str!("../../../nodes/filters/keep-lines.toml")),
-    ("replace-text", include_str!("../../../nodes/filters/replace-text.toml")),
-    ("awk", include_str!("../../../nodes/text/awk.toml")),
-    ("jq", include_str!("../../../nodes/text/jq.toml")),
-    ("cut-cols", include_str!("../../../nodes/filters/cut-cols.toml")),
-    ("sort-lines", include_str!("../../../nodes/filters/sort-lines.toml")),
-    ("take-lines", include_str!("../../../nodes/filters/take-lines.toml")),
-    ("tail-lines", include_str!("../../../nodes/filters/tail-lines.toml")),
-    ("count-lines", include_str!("../../../nodes/math/count-lines.toml")),
-    // Variables
-    ("set-var", include_str!("../../../nodes/variables/set-var.toml")),
-    ("math", include_str!("../../../nodes/math/math.toml")),
-    // Conditions
-    ("if-cond", include_str!("../../../nodes/logic/if-cond.toml")),
-    ("compare", include_str!("../../../nodes/logic/compare.toml")),
-    ("and-then", include_str!("../../../nodes/logic/and-then.toml")),
-    ("or-else", include_str!("../../../nodes/logic/or-else.toml")),
-    // Loops
-    ("for-each", include_str!("../../../nodes/flow/for-each.toml")),
-    ("while-lines", include_str!("../../../nodes/flow/while-lines.toml")),
-    // Files
-    ("find-files", include_str!("../../../nodes/files/find-files.toml")),
-    ("write-file", include_str!("../../../nodes/files/write-file.toml")),
-    ("make-dir", include_str!("../../../nodes/files/make-dir.toml")),
-    // Shell
-    ("script", include_str!("../../../nodes/structure/script.toml")),
-    ("command", include_str!("../../../nodes/structure/command.toml")),
-    ("func-def", include_str!("../../../nodes/structure/func-def.toml")),
-    ("block", include_str!("../../../nodes/structure/block.toml")),
+const FACTORY_KDLS: &[(&str, &str)] = &[
+    // Visible starter primitives (clean-slate workshop)
+    ("read-file", include_str!("../../../nodes/kdl/read-file.kdl")),
+    ("keep-lines", include_str!("../../../nodes/kdl/keep-lines.kdl")),
+    ("probe", include_str!("../../../nodes/kdl/probe.kdl")),
+    // Internal Law-1 lossless fallback & terminal block containers (`visible=#false`)
+    ("command", include_str!("../../../nodes/kdl/command.kdl")),
+    ("script", include_str!("../../../nodes/kdl/script.kdl")),
+    ("block", include_str!("../../../nodes/kdl/block.kdl")),
 ];
 
 pub fn is_factory_node_id(id: &str) -> bool {
-    FACTORY_TOMLS.iter().any(|&(fid, _)| fid == id)
+    FACTORY_KDLS.iter().any(|&(fid, _)| fid == id)
 }
 
 pub fn normalize_family(fam: &str) -> &'static str {
@@ -68,8 +42,6 @@ pub fn normalize_family(fam: &str) -> &'static str {
         _ => "yours",
     }
 }
-
-const SAMPLE_USER_TOP_ERRORS: &str = include_str!("../../../nodes/samples/top-errors.toml");
 
 pub fn port_display_label(id: &str) -> String {
     match id {
@@ -179,6 +151,14 @@ pub struct UiSpec {
     pub display: Option<String>,
     #[serde(default)]
     pub frame: bool,
+    #[serde(default)]
+    pub resizable: bool,
+    #[serde(default)]
+    pub gw: Option<i32>,
+    #[serde(default)]
+    pub gh: Option<i32>,
+    #[serde(default)]
+    pub layout: Vec<LayoutItemView>,
     #[serde(default, rename = "control")]
     pub controls: Vec<ControlSpec>,
     #[serde(default, rename = "recipe")]
@@ -202,6 +182,8 @@ pub struct NodeFileSpec {
     pub effect: NodeEffect,
     #[serde(default)]
     pub summary: String,
+    #[serde(default = "default_true_visible")]
+    pub visible: bool,
     #[serde(default)]
     pub words: Vec<String>,
     #[serde(default)]
@@ -220,10 +202,15 @@ fn default_ver() -> u32 {
     1
 }
 
+fn default_true_visible() -> bool {
+    true
+}
+
 #[derive(Debug, Clone)]
 pub struct RegisteredNode {
     pub spec: NodeFileSpec,
-    pub toml_source: String,
+    pub source: String,
+    pub is_kdl: bool,
     pub is_user: bool,
     pub has_factory_default: bool,
     pub is_factory_override: bool,
@@ -242,30 +229,22 @@ impl NodeRegistry {
             nodes: BTreeMap::new(),
             order: Vec::new(),
         };
-        for &(_id, raw) in FACTORY_TOMLS {
-            if let Ok(mut spec) = toml::from_str::<NodeFileSpec>(raw) {
+        for &(_id, raw) in FACTORY_KDLS {
+            if let Ok(mut spec) = parse_kdl_node_spec(raw) {
                 spec.family = normalize_family(&spec.family).to_string();
+                if spec.ui.layout.is_empty() {
+                    spec.ui.layout = synthesize_default_layout(&spec);
+                }
                 reg.insert(RegisteredNode {
                     spec,
-                    toml_source: raw.to_string(),
+                    source: raw.to_string(),
+                    is_kdl: true,
                     is_user: false,
                     has_factory_default: true,
                     is_factory_override: false,
                     base_dir: None,
                 });
             }
-        }
-        // Built-in sample custom user node in Yours (overridden if user edits it in ~/.config/matrix/nodes)
-        if let Ok(mut spec) = toml::from_str::<NodeFileSpec>(SAMPLE_USER_TOP_ERRORS) {
-            spec.family = normalize_family(&spec.family).to_string();
-            reg.insert(RegisteredNode {
-                spec,
-                toml_source: SAMPLE_USER_TOP_ERRORS.to_string(),
-                is_user: true,
-                has_factory_default: false,
-                is_factory_override: false,
-                base_dir: None,
-            });
         }
         if let Some(dir) = user_nodes_dir() {
             reg.load_dir(&dir);
@@ -294,13 +273,25 @@ impl NodeRegistry {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut files: Vec<PathBuf> = entries
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("toml"))
-            .collect();
-        files.sort();
-        for p in files.into_iter().take(MAX_REGISTRY_NODES) {
+        let mut toml_files: Vec<PathBuf> = Vec::new();
+        let mut kdl_files: Vec<PathBuf> = Vec::new();
+        for e in entries.flatten() {
+            let p = e.path();
+            match p.extension().and_then(|s| s.to_str()) {
+                Some("kdl") => kdl_files.push(p),
+                Some("toml") => toml_files.push(p),
+                _ => {}
+            }
+        }
+        toml_files.sort();
+        kdl_files.sort();
+        // Load legacy `.toml` first, then `.kdl` so `.kdl` always wins if both exist!
+        for (p, is_kdl) in toml_files
+            .into_iter()
+            .map(|p| (p, false))
+            .chain(kdl_files.into_iter().map(|p| (p, true)))
+            .take(MAX_REGISTRY_NODES)
+        {
             let Ok(raw) = std::fs::read_to_string(&p) else {
                 continue;
             };
@@ -309,10 +300,14 @@ impl NodeRegistry {
             }
             if let Ok(mut spec) = parse_and_validate_spec(&raw, Some(dir)) {
                 spec.family = normalize_family(&spec.family).to_string();
+                if spec.ui.layout.is_empty() {
+                    spec.ui.layout = synthesize_default_layout(&spec);
+                }
                 let is_fac = is_factory_node_id(&spec.id);
                 self.insert(RegisteredNode {
                     spec,
-                    toml_source: raw,
+                    source: raw,
+                    is_kdl,
                     is_user: !is_fac,
                     has_factory_default: is_fac,
                     is_factory_override: is_fac,
@@ -934,15 +929,15 @@ impl NodeRegistry {
     pub fn to_palette_views(&self) -> Vec<PaletteCategory> {
         CATEGORY_GRID
             .iter()
-            .map(|&(cid, label)| {
-                let nodes = self
+            .filter_map(|&(cid, label)| {
+                let nodes: Vec<PaletteNodeView> = self
                     .all()
-                    .filter(|r| r.spec.family == cid && r.spec.id != "block")
+                    .filter(|r| r.spec.visible && r.spec.family == cid && r.spec.id != "block")
                     .map(|r| {
                         let mini_widget = if r.spec.ui.frame {
                             "frame"
-                        } else if r.spec.ui.display.as_deref() == Some("scope") {
-                            "scope"
+                        } else if matches!(r.spec.ui.display.as_deref(), Some("tap") | Some("scope")) {
+                            "tap"
                         } else if r.spec.ui.display.as_deref() == Some("big_num") {
                             "big_num"
                         } else if r.spec.ui.controls.iter().any(|c| c.widget == "stepper") {
@@ -958,13 +953,11 @@ impl NodeRegistry {
                         let cmd_hint = if r.spec.id == "script" {
                             "bash".to_string()
                         } else if r.spec.id == "probe" {
-                            "live scope".to_string()
+                            "live tap".to_string()
                         } else if r.spec.id == "for-each" {
                             "for f in".to_string()
                         } else if r.spec.id == "func-def" {
                             "fn() { ... }".to_string()
-                        } else if r.spec.id == "top-errors" {
-                            "awk|uniq|head".to_string()
                         } else {
                             self.render_bash(&r.spec.id, &defaults, &HashMap::new())
                         };
@@ -1029,6 +1022,20 @@ impl NodeRegistry {
                             .collect();
                         let ins: Vec<PortKind> = ins_info.iter().map(|p| p.kind).collect();
                         let outs: Vec<PortKind> = outs_info.iter().map(|p| p.kind).collect();
+                        let default_gw = r.spec.ui.gw.unwrap_or(if r.spec.id == "probe" {
+                            22
+                        } else if r.spec.ui.frame {
+                            18
+                        } else {
+                            16
+                        });
+                        let default_gh = r.spec.ui.gh.unwrap_or(if r.spec.id == "probe" {
+                            13
+                        } else if r.spec.ui.frame {
+                            10
+                        } else {
+                            9
+                        });
                         PaletteNodeView {
                             node_type: r.spec.id.clone(),
                             name: r.spec.name.clone(),
@@ -1043,18 +1050,26 @@ impl NodeRegistry {
                             ports_out_info: outs_info,
                             mini_widget: mini_widget.to_string(),
                             sample,
+                            resizable: r.spec.ui.resizable,
+                            default_gw,
+                            default_gh,
                             is_user_node: r.is_user,
                             can_delete: r.base_dir.is_some() && !r.has_factory_default,
                             has_factory_default: r.has_factory_default,
                             is_factory_override: r.is_factory_override,
-                            toml_source: r.toml_source.clone(),
+                            kdl_source: r.source.clone(),
+                            toml_source: r.source.clone(),
                         }
                     })
                     .collect();
-                PaletteCategory {
-                    id: cid.to_string(),
-                    label: label.to_string(),
-                    nodes,
+                if cid == "yours" || !nodes.is_empty() {
+                    Some(PaletteCategory {
+                        id: cid.to_string(),
+                        label: label.to_string(),
+                        nodes,
+                    })
+                } else {
+                    None
                 }
             })
             .collect()
@@ -1267,9 +1282,28 @@ pub fn resolve_confined_script(base_dir: &Path, script_rel: &str) -> Result<Path
     Ok(canon_script)
 }
 
-/// Parse & validate a node `.toml` (schema version, id, control widgets, script confinement).
+/// Detect whether raw node config text is legacy TOML (starts with `[` or `version =` / `id =`).
+pub fn looks_like_toml(raw: &str) -> bool {
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.is_empty() || t.starts_with('#') {
+            continue;
+        }
+        if t.starts_with("//") || t.starts_with("node ") || t.starts_with("node\t") {
+            return false;
+        }
+        return t.starts_with('[') || t.starts_with("version") || t.starts_with("id ") || t.starts_with("id=");
+    }
+    false
+}
+
+/// Parse & validate a node `.kdl` (or legacy `.toml`) file (schema version, id, widgets, script confinement).
 pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<NodeFileSpec, String> {
-    let spec: NodeFileSpec = toml::from_str(raw).map_err(|e| format!("TOML syntax error: {e}"))?;
+    let mut spec: NodeFileSpec = if looks_like_toml(raw) {
+        toml::from_str(raw).map_err(|e| format!("TOML syntax error: {e}"))?
+    } else {
+        parse_kdl_node_spec(raw)?
+    };
     if spec.version != 1 {
         return Err(format!("unsupported node schema version {} (expected 1)", spec.version));
     }
@@ -1280,10 +1314,10 @@ pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<Nod
         return Err("node name must be non-empty plain text".to_string());
     }
     if spec.bash.run.is_none() && spec.bash.script.is_none() {
-        return Err("node [bash] must define either `run` or `script`".to_string());
+        return Err("node `bash` must define either `run` or `script`".to_string());
     }
     if spec.bash.run.is_some() && spec.bash.script.is_some() {
-        return Err("node [bash] cannot define both `run` and `script`".to_string());
+        return Err("node `bash` cannot define both `run` and `script`".to_string());
     }
     if let Some(script_rel) = &spec.bash.script {
         if let Some(dir) = base_dir {
@@ -1293,15 +1327,18 @@ pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<Nod
         }
     }
     for c in &spec.ui.controls {
-        if !matches!(c.widget.as_str(), "text" | "glob" | "switch" | "stepper" | "select" | "file") {
+        if !matches!(c.widget.as_str(), "text" | "glob" | "switch" | "stepper" | "select" | "file" | "code") {
             return Err(format!("unknown widget '{}' on control '{}'", c.widget, c.field));
         }
+    }
+    if spec.ui.layout.is_empty() {
+        spec.ui.layout = synthesize_default_layout(&spec);
     }
     Ok(spec)
 }
 
-/// Save a validated custom node `.toml` atomically to user or project node directory.
-pub fn write_user_node_toml(
+/// Save a validated custom node `.kdl` (or legacy `.toml`) atomically to user or project node directory.
+pub fn write_user_node_config(
     raw: &str,
     project_cwd: Option<&str>,
     project_only: bool,
@@ -1314,13 +1351,15 @@ pub fn write_user_node_toml(
     };
     std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create nodes dir: {e}"))?;
     let spec = parse_and_validate_spec(raw, Some(&dir))?;
+    let is_kdl = !looks_like_toml(raw);
 
     // Render default bash and verify bash syntax via shfmt!
     let mut temp_reg = NodeRegistry::load(project_cwd);
     let is_fac = is_factory_node_id(&spec.id);
     temp_reg.insert(RegisteredNode {
         spec: spec.clone(),
-        toml_source: raw.to_string(),
+        source: raw.to_string(),
+        is_kdl,
         is_user: !is_fac,
         has_factory_default: is_fac,
         is_factory_override: is_fac,
@@ -1331,14 +1370,29 @@ pub fn write_user_node_toml(
     crate::shfmt::check_bash_syntax(&sample_bash)
         .map_err(|e| format!("rendered bash failed shfmt syntax check: {e}"))?;
 
-    let target = dir.join(format!("{}.toml", spec.id));
-    let tmp = dir.join(format!(".{}.toml.tmp.{}", spec.id, std::process::id()));
+    let ext = if is_kdl { "kdl" } else { "toml" };
+    let other_ext = if is_kdl { "toml" } else { "kdl" };
+    let target = dir.join(format!("{}.{ext}", spec.id));
+    let stale = dir.join(format!("{}.{other_ext}", spec.id));
+    let tmp = dir.join(format!(".{}.{ext}.tmp.{}", spec.id, std::process::id()));
     std::fs::write(&tmp, raw).map_err(|e| format!("write failed: {e}"))?;
     std::fs::rename(&tmp, &target).map_err(|e| format!("rename failed: {e}"))?;
+    if stale.is_file() {
+        let _ = std::fs::remove_file(&stale);
+    }
     Ok((spec, target))
 }
 
-/// Remove any user/project `.toml` override for a built-in factory node, restoring pristine defaults.
+/// Backwards-compatible alias for `write_user_node_config`.
+pub fn write_user_node_toml(
+    raw: &str,
+    project_cwd: Option<&str>,
+    project_only: bool,
+) -> Result<(NodeFileSpec, PathBuf), String> {
+    write_user_node_config(raw, project_cwd, project_only)
+}
+
+/// Remove any user/project `.kdl` / `.toml` override for a built-in factory node, restoring pristine defaults.
 pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<(), String> {
     if node_type.is_empty()
         || node_type.len() > 64
@@ -1350,23 +1404,25 @@ pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<
     if !is_factory_node_id(node_type) {
         return Err(format!("'{node_type}' is not a built-in factory node"));
     }
-    let filename = format!("{node_type}.toml");
-    if let Some(cwd) = project_cwd {
-        let p = PathBuf::from(cwd).join(".matrix").join("nodes").join(&filename);
-        if p.is_file() {
-            let _ = std::fs::remove_file(&p);
+    for ext in ["kdl", "toml"] {
+        let filename = format!("{node_type}.{ext}");
+        if let Some(cwd) = project_cwd {
+            let p = PathBuf::from(cwd).join(".matrix").join("nodes").join(&filename);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
         }
-    }
-    if let Some(dir) = user_nodes_dir() {
-        let p = dir.join(&filename);
-        if p.is_file() {
-            let _ = std::fs::remove_file(&p);
+        if let Some(dir) = user_nodes_dir() {
+            let p = dir.join(&filename);
+            if p.is_file() {
+                let _ = std::fs::remove_file(&p);
+            }
         }
     }
     Ok(())
 }
 
-/// Safely delete a custom `.toml` node file from project `.matrix/nodes/` or `~/.config/matrix/nodes/`.
+/// Safely delete a custom `.kdl` / `.toml` node file from project `.matrix/nodes/` or `~/.config/matrix/nodes/`.
 /// Refuses embedded factory nodes and any non-slug / traversal IDs.
 pub fn delete_user_node(node_type: &str, project_cwd: Option<&str>) -> Result<(), String> {
     if node_type.is_empty()
@@ -1379,24 +1435,26 @@ pub fn delete_user_node(node_type: &str, project_cwd: Option<&str>) -> Result<()
     if is_factory_node_id(node_type) {
         return Err(format!("'{node_type}' is a built-in factory node — use Factory Reset to revert edits"));
     }
-    let filename = format!("{node_type}.toml");
     let mut removed = false;
-    if let Some(cwd) = project_cwd {
-        let p = PathBuf::from(cwd).join(".matrix").join("nodes").join(&filename);
-        if p.is_file() {
-            std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
-            removed = true;
+    for ext in ["kdl", "toml"] {
+        let filename = format!("{node_type}.{ext}");
+        if let Some(cwd) = project_cwd {
+            let p = PathBuf::from(cwd).join(".matrix").join("nodes").join(&filename);
+            if p.is_file() {
+                std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
+                removed = true;
+            }
         }
-    }
-    if let Some(dir) = user_nodes_dir() {
-        let p = dir.join(&filename);
-        if p.is_file() {
-            std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
-            removed = true;
+        if let Some(dir) = user_nodes_dir() {
+            let p = dir.join(&filename);
+            if p.is_file() {
+                std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
+                removed = true;
+            }
         }
     }
     if !removed {
-        return Err(format!("no custom node file '{filename}' found on disk"));
+        return Err(format!("no custom node file '{node_type}.kdl' found on disk"));
     }
     Ok(())
 }
@@ -1406,11 +1464,18 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_starter_pack_and_renders_keep_lines() {
+    fn loads_clean_slate_kdl_primitives_and_renders_keep_lines() {
         let reg = NodeRegistry::load(None);
-        for id in ["read-file", "keep-lines", "count-lines", "for-each", "save-copy", "script", "command", "top-errors"] {
-            assert!(reg.get(id).is_some(), "missing starter node {id}");
+        for id in ["read-file", "keep-lines", "probe", "command", "script", "block"] {
+            assert!(reg.get(id).is_some(), "missing built-in KDL node {id}");
         }
+        let pal = reg.to_palette_views();
+        let vis_factory: Vec<&str> = pal
+            .iter()
+            .flat_map(|c| c.nodes.iter().filter(|n| n.has_factory_default).map(|n| n.node_type.as_str()))
+            .collect();
+        assert_eq!(vis_factory, vec!["read-file", "probe", "keep-lines"]);
+
         let mut f = reg.default_fields("keep-lines");
         f.insert("text".into(), Value::String("-bad pattern".into()));
         f.insert("ignore_case".into(), Value::Bool(true));
@@ -1419,15 +1484,42 @@ mod tests {
     }
 
     #[test]
+    fn kdl_error_reports_exact_line_and_col() {
+        let bad = "node \"broken\" name=\"Broken\" {\n  layout {\n    row {\n      text-input \"a\" label=\"unterminated\n    }\n  }\n}\n";
+        let err = parse_and_validate_spec(bad, None).unwrap_err();
+        assert!(err.contains("line 4"), "expected line 4 diagnostic, got: {err}");
+    }
+
+    #[test]
+    fn kdl_v1_booleans_and_raw_strings_work() {
+        let raw = r##"
+node "awk-demo" name="awk" family="yours" effect="pure" summary="Print col 1" {
+  ports {
+    in "in" kind="stream"
+    out "out" kind="stream"
+  }
+  bash run=#"awk '{ print $1 }'"#
+  layout {
+    row {
+      toggle "flag" label="demo" default=true width="half"
+    }
+    preview lines=2
+  }
+}
+"##;
+        let spec = parse_and_validate_spec(raw, None).expect("kdl v1 bool + raw string");
+        assert_eq!(spec.id, "awk-demo");
+        assert_eq!(spec.bash.run.as_deref(), Some("awk '{ print $1 }'"));
+        assert_eq!(spec.ui.controls.len(), 1);
+        assert_eq!(spec.ui.layout.len(), 2);
+    }
+
+    #[test]
     fn rejects_script_traversal() {
         let raw = r#"
-version = 1
-id = "evil"
-name = "Evil"
-family = "yours"
-effect = "pure"
-[bash]
-script = "../../etc/passwd"
+node "evil" name="Evil" family="yours" effect="pure" {
+  bash script="../../etc/passwd"
+}
 "#;
         assert!(parse_and_validate_spec(raw, None).is_err());
     }

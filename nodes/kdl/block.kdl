@@ -1,0 +1,24 @@
+// Internal terminal block Sub-Grid container (dragged from comet-term Blocks shelf)
+node "block" name="Block" family="shell" effect="unknown" summary="Terminal Block Sub-Grid" visible=#false frame=#true gw=18 gh=10 {
+  words "block" "terminal" "subgrid" "container" "pinned" "shell"
+
+  ports {
+    in "in" kind="stream" help="stdin passed into this terminal block"
+    out "out" kind="stream" help="stdout from this terminal block"
+    out "status" kind="status" help="exit status of this terminal block"
+  }
+
+  bash run="{code}"
+
+  layout frame=#true badge="sub-grid" {
+    row {
+      code-input "code" label="Command" language="bash" lines=2 default="" placeholder="terminal command…" flex=1 help="original terminal command / pipe chain"
+    }
+    row {
+      toggle "pure_override" label="allow live preview" default=#false help="allow live re-execution when switched from PINNED to LIVE"
+    }
+    preview lines=1
+  }
+
+  exit 0 means="ok" failed=#false
+}

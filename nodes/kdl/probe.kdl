@@ -1,0 +1,18 @@
+// Matrix primitive node: Tap (zero-overhead live stream / value / status inspector)
+node "probe" name="Tap" family="io" effect="pure" summary="Live stream tap" resizable=#true gw=22 gh=13 {
+  words "tap" "scope" "probe" "inspect" "output" "debug" "watch" "preview" "view" "monitor" "io" "signal" "status"
+
+  ports {
+    in "in" kind="any" help="any signal (stream, value, exit, stderr) to tap live"
+    out "out" kind="any" help="identical signal forwarded with zero bash overhead"
+    out "status" kind="status" help="upstream exit status"
+  }
+
+  bash run="cat"
+
+  layout display="tap" badge="live tap" {
+    tap
+  }
+
+  exit 0 means="signal ok" failed=#false
+}

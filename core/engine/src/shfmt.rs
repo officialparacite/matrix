@@ -262,8 +262,20 @@ pub fn script_can_split(code: &str, reg: &NodeRegistry) -> bool {
         return false;
     };
     match cmd.get("Type").and_then(|t| t.as_str()).unwrap_or("") {
-        "BinaryCmd" | "ForClause" | "WhileClause" | "IfClause" | "Subshell" => true,
-        "CallExpr" => is_simple_var_assign(trimmed, first).is_some() || match_call_expr(trimmed, first, reg).is_some(),
+        "BinaryCmd" => {
+            let op = cmd.get("Op").and_then(|o| o.as_str()).unwrap_or("");
+            op == "|"
+                || (op == "&&" && reg.get("and-then").is_some())
+                || (op == "||" && reg.get("or-else").is_some())
+        }
+        "ForClause" => reg.get("for-each").is_some(),
+        "WhileClause" => reg.get("while-lines").is_some(),
+        "IfClause" => reg.get("if-cond").is_some(),
+        "Subshell" => true,
+        "CallExpr" => {
+            (reg.get("set-var").is_some() && is_simple_var_assign(trimmed, first).is_some())
+                || match_call_expr(trimmed, first, reg).is_some()
+        }
         _ => false,
     }
 }
@@ -466,6 +478,8 @@ impl<'a> AstToGraph<'a> {
                 node_type: n.node_type,
                 gx: n.gx - 2 + dx,
                 gy: n.gy - 2 + dy,
+                gw: n.gw,
+                gh: n.gh,
                 fields: n.fields,
                 span: None,
                 bypassed: n.bypassed,
@@ -516,23 +530,25 @@ impl<'a> AstToGraph<'a> {
             }
         }
 
-        // First-class Variables primitive (`NAME=value` / `export NAME=value`)
-        if let Some((vname, vval, exported)) = is_simple_var_assign(self.src, st) {
-            let mut fields = self.reg.default_fields("set-var");
-            fields.insert("name".into(), Value::String(vname));
-            fields.insert("value".into(), Value::String(vval));
-            fields.insert("exported".into(), Value::Bool(exported));
-            let nid = self.graph.alloc_node_id();
-            self.graph.nodes.push(GraphNode {
-                id: nid,
-                node_type: "set-var".to_string(),
-                gx,
-                gy,
-                fields,
-                span: span_of(st),
-                ..Default::default()
-            });
-            return Some((nid, nid, gx + 20));
+        // First-class Variables primitive (`NAME=value` / `export NAME=value`) when `set-var` is registered
+        if self.reg.get("set-var").is_some() {
+            if let Some((vname, vval, exported)) = is_simple_var_assign(self.src, st) {
+                let mut fields = self.reg.default_fields("set-var");
+                fields.insert("name".into(), Value::String(vname));
+                fields.insert("value".into(), Value::String(vval));
+                fields.insert("exported".into(), Value::Bool(exported));
+                let nid = self.graph.alloc_node_id();
+                self.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: "set-var".to_string(),
+                    gx,
+                    gy,
+                    fields,
+                    span: span_of(st),
+                    ..Default::default()
+                });
+                return Some((nid, nid, gx + 20));
+            }
         }
 
         let cmd = st.get("Cmd")?;
@@ -551,7 +567,9 @@ impl<'a> AstToGraph<'a> {
                     flatten_pipe(st, &mut stages);
                     return self.parse_pipe_stages(&stages, gx, gy);
                 }
-                if op == "&&" || op == "||" {
+                if (op == "&&" && self.reg.get("and-then").is_some())
+                    || (op == "||" && self.reg.get("or-else").is_some())
+                {
                     let x = cmd.get("X")?;
                     let y = cmd.get("Y")?;
                     let before_x = self.graph.nodes.len();
@@ -616,26 +634,34 @@ impl<'a> AstToGraph<'a> {
                 self.make_script_node(st, gx, gy)
             }
             "ForClause" => {
-                if let Some(res) = self.try_parse_for_each(st, cmd, gx, gy) {
-                    return Some(res);
+                if self.reg.get("for-each").is_some() {
+                    if let Some(res) = self.try_parse_for_each(st, cmd, gx, gy) {
+                        return Some(res);
+                    }
                 }
                 self.make_script_node(st, gx, gy)
             }
             "WhileClause" => {
-                if let Some(res) = self.try_parse_while_lines(st, cmd, gx, gy) {
-                    return Some(res);
+                if self.reg.get("while-lines").is_some() {
+                    if let Some(res) = self.try_parse_while_lines(st, cmd, gx, gy) {
+                        return Some(res);
+                    }
                 }
                 self.make_script_node(st, gx, gy)
             }
             "IfClause" => {
-                if let Some(res) = self.try_parse_if_cond(st, cmd, gx, gy) {
-                    return Some(res);
+                if self.reg.get("if-cond").is_some() {
+                    if let Some(res) = self.try_parse_if_cond(st, cmd, gx, gy) {
+                        return Some(res);
+                    }
                 }
                 self.make_script_node(st, gx, gy)
             }
             "FuncDecl" => {
-                if let Some(res) = self.try_parse_func_decl(st, cmd, gx, gy) {
-                    return Some(res);
+                if self.reg.get("func-def").is_some() {
+                    if let Some(res) = self.try_parse_func_decl(st, cmd, gx, gy) {
+                        return Some(res);
+                    }
                 }
                 self.make_script_node(st, gx, gy)
             }
@@ -1162,12 +1188,12 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
     }
     let cmd_name = word_literal(&args[0])?;
 
-    // Structured matchers for primitives with key/value flags (`head`, `tail`, `sed`, `awk`, `jq`, `cut`, `fzf`, `curl`, `find`)
+    // Structured matchers for primitives with key/value flags (only active when registered in `reg`!)
     if (cmd_name == "head" || cmd_name == "tail") && args.len() == 3 {
-        if word_literal(&args[1]).as_deref() == Some("-n") {
+        let ntype = if cmd_name == "head" { "take-lines" } else { "tail-lines" };
+        if reg.get(ntype).is_some() && word_literal(&args[1]).as_deref() == Some("-n") {
             if let Some(n_str) = word_literal(&args[2]) {
                 if let Ok(n) = n_str.parse::<i64>() {
-                    let ntype = if cmd_name == "head" { "take-lines" } else { "tail-lines" };
                     let mut fields = reg.default_fields(ntype);
                     fields.insert("count".into(), Value::Number(n.into()));
                     return Some(MatchedCall {
@@ -1179,7 +1205,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             }
         }
     }
-    if cmd_name == "awk" && (args.len() == 2 || args.len() == 4) {
+    if cmd_name == "awk" && reg.get("awk").is_some() && (args.len() == 2 || args.len() == 4) {
         if args.len() == 2 {
             if let Some(prog) = word_literal(&args[1]) {
                 let mut fields = reg.default_fields("awk");
@@ -1204,7 +1230,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             }
         }
     }
-    if cmd_name == "jq" && args.len() >= 2 && args.len() <= 4 {
+    if cmd_name == "jq" && reg.get("jq").is_some() && args.len() >= 2 && args.len() <= 4 {
         let mut raw = false;
         let mut compact = false;
         let mut filter = None;
@@ -1242,7 +1268,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             }
         }
     }
-    if cmd_name == "cut" && args.len() == 5
+    if cmd_name == "cut" && reg.get("cut-cols").is_some() && args.len() == 5
         && word_literal(&args[1]).as_deref() == Some("-d")
         && word_literal(&args[3]).as_deref() == Some("-f")
     {
@@ -1257,7 +1283,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             });
         }
     }
-    if cmd_name == "fzf" {
+    if cmd_name == "fzf" && reg.get("fzf").is_some() {
         let mut multi = false;
         let mut prompt = String::new();
         let mut preview_cmd = String::new();
@@ -1304,7 +1330,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             });
         }
     }
-    if cmd_name == "curl" && args.len() >= 2 && args.len() <= 5 {
+    if cmd_name == "curl" && reg.get("curl").is_some() && args.len() >= 2 && args.len() <= 5 {
         let mut silent = false;
         let mut method = "GET".to_string();
         let mut url = None;
@@ -1350,7 +1376,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             }
         }
     }
-    if cmd_name == "sed" && args.len() == 2 {
+    if cmd_name == "sed" && reg.get("replace-text").is_some() && args.len() == 2 {
         if let Some(expr) = word_literal(&args[1]) {
             if let Some((find, repl, all)) = parse_sed_subst(&expr) {
                 let mut fields = reg.default_fields("replace-text");
@@ -1365,7 +1391,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             }
         }
     }
-    if cmd_name == "find" && (args.len() == 4 || args.len() == 6) {
+    if cmd_name == "find" && reg.get("find-files").is_some() && (args.len() == 4 || args.len() == 6) {
         if let Some(dir) = word_literal(&args[1]) {
             if args.len() == 4 && word_literal(&args[2]).as_deref() == Some("-name") {
                 if let Some(pat) = word_literal(&args[3]) {

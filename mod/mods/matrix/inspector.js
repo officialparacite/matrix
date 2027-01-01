@@ -40,7 +40,7 @@ export class InspectorView extends View {
       .border_b(1)
       .border_color(BORDER)
       .child(this.tabPill("inspector", "Inspector", tab === "inspector"))
-      .child(this.tabPill("config", "Node Config (.toml)", tab === "config"));
+      .child(this.tabPill("config", "Node Config (.kdl)", tab === "config"));
 
     let items;
     if (tab === "config") {
@@ -1425,22 +1425,25 @@ export class InspectorView extends View {
       })
       .child(
         h_flex()
+          .w_full()
+          .pr(maxS > 0 ? 12 : 0)
           .justify_between()
           .items_center()
-          .gap(6)
-          .child(div().text_size(12).font_weight(700).text_color(titleCol).child(safeText(title)))
+          .gap(4)
+          .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_weight(700).text_color(titleCol).child(safeText(title)))
           .when(maxS > 0, el =>
             el.child(
               h_flex()
+                .flex_none()
                 .items_center()
-                .gap(4)
+                .gap(3)
                 .child(
                   div()
                     .id(`mx-sc-up-${scrollKey}`)
-                    .px(5)
+                    .px(4)
                     .rounded(3)
                     .bg(RAISED)
-                    .text_size(11)
+                    .text_size(10.5)
                     .text_color(curS > 0 ? CYAN : DIM)
                     .cursor_pointer()
                     .on_mouse_down("left", (_e, cx) => {
@@ -1451,17 +1454,17 @@ export class InspectorView extends View {
                 )
                 .child(
                   div()
-                    .text_size(11)
+                    .text_size(10.5)
                     .text_color(MUTED)
                     .child(`${curS + 1}–${end}/${total}`)
                 )
                 .child(
                   div()
                     .id(`mx-sc-dn-${scrollKey}`)
-                    .px(5)
+                    .px(4)
                     .rounded(3)
                     .bg(RAISED)
-                    .text_size(11)
+                    .text_size(10.5)
                     .text_color(curS < maxS ? CYAN : DIM)
                     .cursor_pointer()
                     .on_mouse_down("left", (_e, cx) => {
@@ -1492,29 +1495,44 @@ export class InspectorView extends View {
     }
 
     if (maxS > 0) {
-      const trackH = Math.max(40, visibleRows * 16);
-      const thumbH = Math.max(20, Math.round((visibleRows / total) * trackH));
+      const sbKey = `insp:${scrollKey}`;
+      const isSbHot = h.hoveredScrollbar === sbKey || (h.drag?.kind === "scroll_insp_out" && h.drag.scrollKey === scrollKey);
+      const isSbDragging = h.drag?.kind === "scroll_insp_out" && h.drag.scrollKey === scrollKey;
+      const trackH = Math.max(44, visibleRows * 16.5);
+      const thumbH = Math.max(22, Math.round((visibleRows / total) * trackH));
       const thumbY = Math.round((curS / maxS) * (trackH - thumbH));
-      box.child(
-        div()
-          .absolute()
-          .right(3)
-          .top(28)
-          .w(3.5)
-          .h(trackH)
-          .rounded_full()
-          .bg(alpha(WHITE, 0.08))
-          .child(
-            div()
-              .absolute()
-              .left(0)
-              .top(thumbY)
-              .w(3.5)
-              .h(thumbH)
-              .rounded_full()
-              .bg(alpha(CYAN, 0.62))
-          )
-      );
+      const trackEl = div()
+        .id(`mx-insp-sb-${scrollKey}`)
+        .absolute()
+        .right(2)
+        .top(27)
+        .w(isSbHot ? 10 : 8)
+        .h(trackH)
+        .px(1.5)
+        .rounded_full()
+        .bg(isSbHot ? alpha(CYAN, 0.16) : alpha(WHITE, 0.06))
+        .on_hover((entering, cx) => {
+          const next = entering ? sbKey : (h.hoveredScrollbar === sbKey ? null : h.hoveredScrollbar);
+          if (next !== h.hoveredScrollbar) {
+            h.hoveredScrollbar = next;
+            cx.notify();
+          }
+        })
+        .on_mouse_down("left", (ev, cx) => {
+          cx.stop_propagation();
+          h.startInspectorOutputScrollDrag(scrollKey, curS, maxS, trackH, thumbH, ev, cx);
+        })
+        .child(
+          div()
+            .absolute()
+            .left(isSbHot ? 1.5 : 2)
+            .top(thumbY)
+            .w(isSbHot ? 7 : 4.5)
+            .h(thumbH)
+            .rounded_full()
+            .bg(isSbDragging ? WHITE : isSbHot ? CYAN : alpha(CYAN, 0.58))
+        );
+      box.child(isSbDragging ? trackEl.cursor_grabbing() : trackEl.cursor_grab());
     }
     return box;
   }
@@ -1743,7 +1761,7 @@ export class InspectorView extends View {
                   .on_mouse_down("left", (_e, cx) => {
                     h.dropScopeQuick(cx);
                   })
-                  .child("+ Scope")
+                  .child("+ Tap")
               )
           )
       );
@@ -1914,8 +1932,8 @@ export class InspectorView extends View {
               useRun
                 ? `Completed with empty stdout (exit ${exitCode}, ${durMs}ms).`
                 : monScope
-                  ? safeText(monScope.status_text || "No stdout yet — click ▶ Run Here [^R].")
-                  : "Click ▶ Run Here [^R] to run inside Matrix, or drop a Scope node."
+                  ? safeText(monScope.status_text || "No stdout yet — click ▶ Run [^R].")
+                  : "Click ▶ Run [^R] to run inside Matrix, or drop a Tap node."
             )
         );
       }
@@ -2004,8 +2022,19 @@ export class InspectorView extends View {
   renderConfigTab(selectedNode) {
     const h = this.host;
     const g = h.graph;
+    const isNewDraft = Boolean(h.newKdlDraft || h.textEdit?.nodeType === "__new__");
     let target = selectedNode;
-    if (!target) {
+    if (isNewDraft) {
+      target = {
+        node_type: "__new__",
+        name: "New Custom Node",
+        is_user_node: true,
+        can_delete: false,
+        has_factory_default: false,
+        is_factory_override: false,
+        kdl_source: h.textEdit?.value || g?.starter_kdl || "",
+      };
+    } else if (!target) {
       const cats = g?.palette || [];
       for (let i = 0; i < cats.length; i++) {
         const hit = (cats[i].nodes || [])[0];
@@ -2017,31 +2046,33 @@ export class InspectorView extends View {
             can_delete: hit.can_delete,
             has_factory_default: hit.has_factory_default,
             is_factory_override: hit.is_factory_override,
-            toml_source: hit.toml_source,
+            kdl_source: hit.kdl_source || hit.toml_source,
           };
           break;
         }
       }
     }
     if (!target) {
-      return [div().w_full().flex_none().text_size(12).text_color(DIM).child("Select any node on the canvas to view or edit its .toml config.")];
+      return [div().w_full().flex_none().text_size(12).text_color(DIM).child("Select any node on the canvas to view or edit its .kdl UI & bash config.")];
     }
 
     const editing = Boolean(h.textEdit && h.textEdit.kind === "toml" && h.textEdit.nodeType === target.node_type && h.textEdit.state);
-    const raw = target.toml_source || "";
+    const raw = target.kdl_source || target.toml_source || "";
     const lines = raw.split("\n");
     const VISIBLE_LINES = 18;
     const maxScroll = Math.max(0, lines.length - VISIBLE_LINES);
     const curScroll = Math.max(0, Math.min(maxScroll, h.tomlScrollLine || 0));
 
-    const badgeText = target.can_delete
-      ? "custom (.toml)"
-      : target.is_factory_override
-        ? "factory (edited)"
-        : target.has_factory_default
-          ? "factory"
-          : "sample";
-    const badgeCol = target.can_delete
+    const badgeText = isNewDraft
+      ? "new (.kdl)"
+      : target.can_delete
+        ? "custom (.kdl)"
+        : target.is_factory_override
+          ? "factory (edited)"
+          : target.has_factory_default
+            ? "factory (.kdl)"
+            : "custom (.kdl)";
+    const badgeCol = isNewDraft || target.can_delete
       ? PINK
       : target.is_factory_override
         ? AMBER
@@ -2054,7 +2085,7 @@ export class InspectorView extends View {
       codeBox = div()
         .id("mx-toml-editor")
         .w_full()
-        .h(360)
+        .h(340)
         .p(4)
         .rounded(7)
         .bg(INPUT_BG)
@@ -2067,7 +2098,7 @@ export class InspectorView extends View {
       codeBox = v_flex()
         .id("mx-toml-editor")
         .w_full()
-        .h(360)
+        .h(340)
         .p(9)
         .gap(1)
         .rounded(7)
@@ -2080,7 +2111,7 @@ export class InspectorView extends View {
           h.beginTextEdit({
             kind: "toml",
             nodeType: target.node_type,
-            value: target.toml_source || "",
+            value: raw,
             multiLine: true,
           }, cx);
         })
@@ -2101,7 +2132,7 @@ export class InspectorView extends View {
         codeBox.child(
           h_flex()
             .w_full()
-            .h(19)
+            .h(18)
             .gap(8)
             .items_center()
             .child(
@@ -2125,9 +2156,13 @@ export class InspectorView extends View {
       }
     }
 
-    const pathHint = target.can_delete || target.is_factory_override
-      ? `~/.config/matrix/nodes/${target.node_type}.toml`
-      : `built-in factory node · edits save to ~/.config/matrix/nodes/${target.node_type}.toml`;
+    const pathHint = isNewDraft
+      ? "Saves to ~/.config/matrix/nodes/<id>.kdl and adds to Yours"
+      : target.can_delete || target.is_factory_override
+        ? `~/.config/matrix/nodes/${target.node_type}.kdl`
+        : `built-in .kdl · edits save override to ~/.config/matrix/nodes/${target.node_type}.kdl`;
+
+    const probs = (g?.problems || []).filter(p => p.severity === "error");
 
     const items = [
       h_flex()
@@ -2144,19 +2179,45 @@ export class InspectorView extends View {
             .text_size(14.5)
             .font_weight(700)
             .text_color(WHITE)
-            .child(safeText(`${target.name} (${target.node_type}.toml)`))
+            .child(safeText(isNewDraft ? "KDL UI Maker — New Node" : `${target.name} (${target.node_type}.kdl)`))
         )
         .child(
-          div()
+          h_flex()
             .flex_none()
-            .px(7)
-            .py(2.5)
-            .rounded(4)
-            .bg(alpha(badgeCol, 0.18))
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(badgeCol)
-            .child(badgeText)
+            .items_center()
+            .gap(5)
+            .when(!isNewDraft, el =>
+              el.child(
+                div()
+                  .id("mx-kdl-new-btn")
+                  .px(7)
+                  .py(2.5)
+                  .rounded(4)
+                  .bg(alpha(PINK, 0.16))
+                  .border(1)
+                  .border_color(alpha(PINK, 0.65))
+                  .text_size(11)
+                  .font_weight(700)
+                  .text_color(PINK)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.openNewKdlMaker(cx);
+                  })
+                  .child("+ New")
+              )
+            )
+            .child(
+              div()
+                .flex_none()
+                .px(7)
+                .py(2.5)
+                .rounded(4)
+                .bg(alpha(badgeCol, 0.18))
+                .text_size(11)
+                .font_weight(600)
+                .text_color(badgeCol)
+                .child(badgeText)
+            )
         ),
       h_flex()
         .w_full()
@@ -2190,14 +2251,30 @@ export class InspectorView extends View {
       codeBox.flex_none(),
     ];
 
+    if (probs.length > 0) {
+      items.push(
+        v_flex()
+          .w_full()
+          .flex_none()
+          .p(9)
+          .rounded(7)
+          .bg(alpha(RED, 0.16))
+          .border(1)
+          .border_color(RED)
+          .gap(3)
+          .child(div().text_size(11.5).font_weight(700).text_color(RED).child("KDL / BASH DIAGNOSTIC"))
+          .child(div().text_size(12).text_color(WHITE).child(safeText(probs[0].message)))
+      );
+    }
+
     if (!editing) {
       items.push(
         div()
           .w_full()
           .flex_none()
-          .text_size(12)
+          .text_size(11.5)
           .text_color(DIM)
-          .child("Click inside the .toml box to edit directly (arrows, Enter, Tab, ^V paste, wheel scroll, ^S save).")
+          .child("Click inside the .kdl box to edit UI layout & bash directly (^S save · Esc cancel).")
       );
     }
 
@@ -2221,11 +2298,31 @@ export class InspectorView extends View {
             .text_color(WHITE)
             .cursor_pointer()
             .on_mouse_down("left", (_e, cx) => {
-              h.commitTomlSave(target.node_type, target.toml_source || "", cx);
+              h.commitTomlSave(target.node_type, raw, cx);
             })
-            .child("Validate & Save (.toml)")
+            .child("Validate & Save (.kdl)")
         )
-        .when(Boolean(target.is_factory_override), el =>
+        .when(isNewDraft, el =>
+          el.child(
+            div()
+              .id("mx-kdl-cancel-new")
+              .px(11)
+              .py(8)
+              .rounded(6)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER)
+              .text_size(13)
+              .text_color(MUTED)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                h.newKdlDraft = false;
+                h.cancelActiveTextEdit(cx);
+              })
+              .child("Cancel")
+          )
+        )
+        .when(!isNewDraft && Boolean(target.is_factory_override), el =>
           el.child(
             div()
               .id("mx-toml-reset-btn")
@@ -2245,7 +2342,7 @@ export class InspectorView extends View {
               .child("↺ Factory Reset")
           )
         )
-        .when(Boolean(target.can_delete), el =>
+        .when(!isNewDraft && Boolean(target.can_delete), el =>
           el.child(
             div()
               .id("mx-toml-del-btn")
@@ -2267,7 +2364,7 @@ export class InspectorView extends View {
         )
     );
 
-    if (target.has_factory_default) {
+    if (!isNewDraft && target.has_factory_default) {
       items.push(
         div()
           .id("mx-toml-dup-btn")
@@ -2286,9 +2383,26 @@ export class InspectorView extends View {
           .on_mouse_down("left", (_e, cx) => {
             h.dispatchCmd({ op: "duplicate_factory_node", node_type: target.node_type }, cx);
           })
-          .child("Fork as separate custom node in Yours…")
+          .child("Fork as separate custom .kdl node in Yours…")
       );
     }
+
+    items.push(
+      v_flex()
+        .w_full()
+        .flex_none()
+        .p(10)
+        .rounded(8)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(BORDER_SUBTLE)
+        .gap(4)
+        .child(div().text_size(11).font_weight(700).text_color(CYAN).child("KDL LAYOUT WIDGETS"))
+        .child(div().text_size(11).text_color(MUTED).child("Containers: row { ... } · column { ... }"))
+        .child(div().text_size(11).text_color(MUTED).child("Inputs: text-input · glob-input · file-input · code-input"))
+        .child(div().text_size(11).text_color(MUTED).child("Controls: toggle (width=\"half\") · stepper · select"))
+        .child(div().text_size(11).text_color(MUTED).child("Display: preview lines=1 · tap · label \"...\" · divider"))
+    );
 
     return items;
   }

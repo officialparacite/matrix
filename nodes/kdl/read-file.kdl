@@ -1,0 +1,25 @@
+// Matrix primitive node: cat (read files)
+node "read-file" name="cat" family="io" effect="reads" summary="Read files" {
+  words "cat" "read" "file" "open" "log" "input" "io"
+
+  ports {
+    out "out" kind="stream" help="lines from the files"
+    out "status" kind="status" help="0 if every file was read"
+  }
+
+  bash run="cat {paths}"
+
+  read command="cat" {
+    positional "paths"
+  }
+
+  layout badge="{glob_count}" {
+    row {
+      glob-input "paths" label="Files" default="*.log" placeholder="*.log or path" port=#true flex=1 help="file path or wildcard pattern"
+    }
+    preview lines=1
+  }
+
+  exit 0 means="read ok" failed=#false
+  exit 1 means="file missing or unreadable" failed=#true
+}
