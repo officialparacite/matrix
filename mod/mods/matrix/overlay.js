@@ -11,6 +11,7 @@ import {
   sigColor, familyColor, alpha, clamp, wireControlPoints, portScreenPos, nodeScreenRect,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,
 } from "./theme.js";
+import { renderUnifiedNodeCard, paletteNodeToCardModel } from "./nodecard.js";
 
 export class OverlayView extends View {
   init(p) {
@@ -1013,98 +1014,49 @@ export class OverlayView extends View {
       }
     }
 
-    // 4. Dragged palette or Terminal Block ghost card (LIVE grid-snapped!)
-    if ((drag?.kind === "palette" || drag?.kind === "term_block") && drag.moved && drag.sy >= 0) {
+    // 4. Dragged Mods Browser or Terminal Block ghost card:
+    //    Uses the EXACT same `renderUnifiedNodeCard` as live canvas drags (100% WYSIWYG)!
+    if ((drag?.kind === "palette" || drag?.kind === "term_block") && drag.moved && drag.sy >= 0 && !h.dragHoverCat) {
       const z = h.camera.zoom;
       const isBlk = drag.kind === "term_block";
       const node = isBlk
-        ? { name: `Block #${drag.termBlock.id}`, family: "blocks", summary: drag.termBlock.cmd, node_type: "block" }
-        : drag.paletteNode;
-      const famCol = familyColor(node.family);
-      const gwU = isBlk ? 18 : node.default_gw || (node.node_type === "tap" ? 22 : node.node_type === "script" ? 18 : 16);
-      const ghU = isBlk ? 10 : node.default_gh || (node.node_type === "tap" ? 12 : node.node_type === "script" ? 10 : 8);
-      const gwPx = Math.round(gwU * GRID_UNIT * z);
-      const ghPx = Math.round(ghU * GRID_UNIT * z);
+        ? {
+            id: "ghost-blk",
+            node_type: "block",
+            name: `Block #${drag.termBlock.id}`,
+            summary: drag.termBlock.cmd || "",
+            family: "blocks",
+            effect: "unknown",
+            bash: drag.termBlock.cmd || "",
+            ports_in: [{ id: "in", side: "in", kind: "stream", label: "stdin", connected: false }],
+            ports_out: [
+              { id: "out", side: "out", kind: "stream", label: "stdout", connected: false },
+              { id: "status", side: "out", kind: "status", label: "exit", connected: false },
+            ],
+            controls: [],
+            layout: [{ kind: "preview", lines: 2 }],
+            missing_bins: [],
+            resizable: false,
+          }
+        : paletteNodeToCardModel(drag.paletteNode);
+      const gwU = isBlk ? 18 : drag.paletteNode.default_gw || (node.node_type === "tap" ? 22 : node.node_type === "script" ? 18 : 16);
+      const ghU = isBlk ? 10 : drag.paletteNode.default_gh || (node.node_type === "tap" ? 12 : node.node_type === "script" ? 10 : 8);
+      const gwPx = Math.max(24, Math.round(gwU * GRID_UNIT * z));
+      const ghPx = Math.max(14, Math.round(ghU * GRID_UNIT * z));
       const pos = drag.snapGx != null
         ? worldToScreen(drag.snapGx * GRID_UNIT, drag.snapGy * GRID_UNIT, h.camera)
         : { x: drag.sx - gwPx / 2, y: drag.sy - ghPx / 2 };
 
       layers.push(
-        v_flex()
-          .absolute()
-          .left(Math.round(pos.x))
-          .top(Math.round(pos.y))
-          .w(Math.max(24, gwPx))
-          .h(Math.max(14, ghPx))
-          .rounded(Math.max(2.5, 11 * z))
-          .bg(alpha(CARD_BG, 0.92))
-          .border(Math.max(1.5, 2.8 * z))
-          .border_color(drag.dockTarget || drag.highlight || drag.wireTarget ? WHITE : node.effect === "changes" ? ORANGE : famCol)
-          .overflow_hidden()
-          .child(
-            h_flex()
-              .w_full()
-              .h(Math.max(10, CARD_HEADER_H * z))
-              .px(Math.max(2.5, 10 * z))
-              .items_center()
-              .border_b(Math.max(0.5, 1 * z))
-              .border_color(alpha(famCol, 0.35))
-              .child(div().text_size(Math.max(2.8, 15 * z)).font_weight(700).text_color(WHITE).child(safeText(node.name)))
-          )
-          .child(
-            div()
-              .flex_1()
-              .w_full()
-              .flex()
-              .items_center()
-              .justify_center()
-              .px(Math.max(3, 10 * z))
-              .text_size(Math.max(2.4, 12 * z))
-              .text_color(MUTED)
-              .child(safeText(node.summary || node.cmd_hint || ""))
-          )
+        renderUnifiedNodeCard({
+          host: h,
+          node,
+          mode: "canvas",
+          rect: { x: pos.x, y: pos.y, w: gwPx, h: ghPx },
+          cam: h.camera,
+          dragRole: "drag",
+        })
       );
-
-      if (drag.highlight) {
-        const hl = drag.highlight;
-        const cardAnchor = hl.side === "out"
-          ? { x: pos.x + CARD_PORT_INSET * z, y: pos.y + ghPx / 2 }
-          : { x: pos.x + gwPx - CARD_PORT_INSET * z, y: pos.y + ghPx / 2 };
-        const p0 = hl.side === "out" ? { x: hl.x, y: hl.y } : cardAnchor;
-        const p1 = hl.side === "out" ? cardAnchor : { x: hl.x, y: hl.y };
-        const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, z);
-        const col = sigColor(hl.port.kind);
-        const preview = PathBuilder.stroke(2.8)
-          .move_to(p0.x, p0.y)
-          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
-          .build();
-        if (preview) layers.push(window.paint_path(preview, alpha(col, 0.88)).absolute().left(0).top(0).w(w).h(hPx));
-      }
-    }
-
-    // 5. Existing node drag: real node(s), flexing wires & displaced neighbors ALREADY render live on CanvasView!
-    // Draw ONLY the optional port-connect preview tether when dragging a single node over another port.
-    if (drag?.kind === "node" && drag.moved && drag.node && drag.highlight) {
-      const z = h.camera.zoom;
-      const n = drag.node;
-      const gwPx = Math.round(Math.max(14, n.gw || 16) * GRID_UNIT * z);
-      const ghPx = Math.round(Math.max(8, n.gh || 9) * GRID_UNIT * z);
-      const gx = drag.snapGx ?? n.gx;
-      const gy = drag.snapGy ?? n.gy;
-      const pos = worldToScreen(gx * GRID_UNIT, gy * GRID_UNIT, h.camera);
-      const hl = drag.highlight;
-      const cardAnchor = hl.side === "out"
-        ? { x: pos.x + CARD_PORT_INSET * z, y: pos.y + ghPx / 2 }
-        : { x: pos.x + gwPx - CARD_PORT_INSET * z, y: pos.y + ghPx / 2 };
-      const p0 = hl.side === "out" ? { x: hl.x, y: hl.y } : cardAnchor;
-      const p1 = hl.side === "out" ? cardAnchor : { x: hl.x, y: hl.y };
-      const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, z);
-      const col = sigColor(hl.port.kind);
-      const preview = PathBuilder.stroke(2.8)
-        .move_to(p0.x, p0.y)
-        .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
-        .build();
-      if (preview) layers.push(window.paint_path(preview, alpha(col, 0.88)).absolute().left(0).top(0).w(w).h(hPx));
     }
 
     // 5b. Bitwig Module-on-Module Flush Docking Preview Bridge Pill & Tooltip!
