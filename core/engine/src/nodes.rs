@@ -73,6 +73,12 @@ const FACTORY_BUNDLES: &[(&str, &str, &str, &str)] = &[
         include_str!("../../../nodes/kdl/block/run.sh"),
         include_str!("../../../nodes/kdl/block/README.md"),
     ),
+    (
+        "container",
+        include_str!("../../../nodes/kdl/container/node.kdl"),
+        include_str!("../../../nodes/kdl/container/run.sh"),
+        include_str!("../../../nodes/kdl/container/README.md"),
+    ),
 ];
 
 pub fn is_factory_node_id(id: &str) -> bool {
@@ -1460,7 +1466,7 @@ impl NodeRegistry {
     pub fn to_palette_views(&self) -> Vec<PaletteCategory> {
         let build_nodes = |cid: &str| -> Vec<PaletteNodeView> {
             self.all()
-                .filter(|r| r.spec.visible && r.spec.family == cid && r.spec.id != "block")
+                .filter(|r| r.spec.visible && r.spec.family == cid && !matches!(r.spec.id.as_str(), "block" | "container"))
                 .map(|r| {
                         let mini_widget = if r.spec.ui.frame {
                             "frame"

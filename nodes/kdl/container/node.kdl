@@ -1,0 +1,15 @@
+// Internal locked terminal container anchor (`SessionMode::Container`)
+node "container" name="Container" family="io" effect="reads" summary="Modern Term container output" visible=#false gw=20 gh=10 {
+  words "container" "block" "terminal" "output" "spool" "stage"
+
+  ports {
+    out "out" kind="stream" help="container stdout stream (from spool)"
+    out "status" kind="status" help="container exit code"
+  }
+
+  layout badge="container" {
+    label "Locked terminal container output"
+  }
+
+  exit 0 means="ready" failed=#false
+}

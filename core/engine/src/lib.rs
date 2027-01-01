@@ -780,6 +780,10 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
                 edited_stage: false,
                 start_collapsed: false,
                 resume: false,
+                block_id: None,
+                stage: 0,
+                exit_code: None,
+                total_lines: None,
             },
         )
         .unwrap();
@@ -907,6 +911,10 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
                 edited_stage: false,
                 start_collapsed: false,
                 resume: false,
+                block_id: None,
+                stage: 0,
+                exit_code: None,
+                total_lines: None,
             },
         )
         .unwrap();
@@ -940,6 +948,10 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
                 edited_stage: false,
                 start_collapsed: false,
                 resume: true,
+                block_id: None,
+                stage: 0,
+                exit_code: None,
+                total_lines: None,
             },
         )
         .unwrap();
@@ -993,6 +1005,10 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
                 edited_stage: false,
                 start_collapsed: false,
                 resume: false,
+                block_id: None,
+                stage: 0,
+                exit_code: None,
+                total_lines: None,
             },
         )
         .unwrap();
@@ -1233,5 +1249,99 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
 
         crate::session::delete_session(&sid);
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn container_mode_locked_source_downstream_pipe_and_spool_run() {
+        let sid = "test-container-mode-hl";
+        crate::session::delete_session(sid);
+        let spool = "/tmp/mx_container_mode_test.log";
+        std::fs::write(spool, "alpha\nERROR db down\ninfo ok\nERROR timeout\n").unwrap();
+
+        let v0 = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::OpenSession {
+                session_id: sid.into(),
+                mode: SessionMode::Container,
+                cwd: "/tmp".into(),
+                cmd: Some("cat app.log".into()),
+                file: None,
+                spool_path: Some(spool.into()),
+                edited_stage: false,
+                start_collapsed: false,
+                resume: false,
+                block_id: Some(42),
+                stage: 0,
+                exit_code: Some(0),
+                total_lines: Some(4),
+            },
+        )
+        .unwrap();
+        assert_eq!(v0.mode, SessionMode::Container);
+        let cnode = v0.nodes.iter().find(|n| n.node_type == "container").expect("container node exists");
+        assert!(cnode.locked, "container anchor must be locked");
+        assert_eq!(cnode.name, "Container #42");
+        assert_eq!(v0.bash.trim(), "", "empty Container -> OUT chain emits empty downstream stage");
+        assert_eq!(v0.wires.len(), 1, "Container starts pre-wired to OUT");
+        let init_wire = v0.wires[0].id;
+
+        // Container node cannot be deleted, even if selected!
+        let v_del = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::DeleteSelection {
+                node_ids: vec![cnode.id],
+                wire_ids: vec![],
+            },
+        )
+        .unwrap();
+        assert!(v_del.nodes.iter().any(|n| n.id == cnode.id), "locked container node must survive DeleteSelection");
+
+        // Splice `grep` onto `Container #42 -> OUT` wire!
+        let v_sp = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::InsertNodeOnWire {
+                node_type: "keep-lines".into(),
+                wire_id: init_wire,
+                gx: Some(22),
+                gy: Some(4),
+            },
+        )
+        .unwrap();
+        let grep_id = v_sp.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let v_f = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::SetField {
+                node_id: grep_id,
+                field: "text".into(),
+                value: serde_json::json!("ERROR"),
+            },
+        )
+        .unwrap();
+        assert_eq!(v_f.bash, "grep -i ERROR", "Container mode emits ONLY downstream pipe command!");
+        let out_id = v_f.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
+        let out_sc = v_f.scopes.get(&out_id).expect("OUT scope exists");
+        assert_eq!(out_sc.out_lines, 2, "live preview filters container spool cleanly");
+
+        // RunInMatrix feeds container spool directly into downstream bash!
+        let v_run = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::RunInMatrix { force: false },
+        )
+        .unwrap();
+        let lr = v_run.last_run.expect("last_run populated");
+        assert_eq!(lr.exit_code, 0);
+        assert_eq!(lr.total_stdout_lines, 2);
+
+        // Disconnecting wire from Container works freely (wire is NOT locked!)
+        let c_wire = v_run.wires.iter().find(|w| w.from_node == cnode.id).unwrap().id;
+        let v_disc = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::DisconnectWire { wire_id: c_wire },
+        )
+        .unwrap();
+        assert!(v_disc.wires.iter().all(|w| w.id != c_wire), "Container output wire stays freely re-routable");
+
+        crate::session::delete_session(sid);
+        let _ = std::fs::remove_file(spool);
     }
 }

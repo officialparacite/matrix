@@ -2299,9 +2299,11 @@ export class OverlayView extends View {
       );
     }
 
-    // 10. Centered Close Confirmation Dialog (Apply to terminal vs Discard changes)
+    // 10. Centered Close Confirmation Dialog (Push stage / Apply to prompt vs Discard changes)
     if (closeModal) {
+      const isCont = closeModal.mode === "container";
       const isBlk = closeModal.mode === "block";
+      const hasBash = Boolean(closeModal.bash);
       layers.push(
         div()
           .id("mx-close-modal-backdrop")
@@ -2333,19 +2335,29 @@ export class OverlayView extends View {
                   .text_size(16.5)
                   .font_weight(700)
                   .text_color(WHITE)
-                  .child(isBlk ? "Take changes back to terminal?" : "Save scratch script before closing?")
+                  .child(
+                    isCont
+                      ? `Push Matrix stage to Container #${closeModal.blockId ?? ""}?`
+                      : isBlk
+                        ? "Take changes back to terminal?"
+                        : "Take command back to prompt?"
+                  )
               )
               .child(
                 div()
                   .text_size(13)
                   .text_color(MUTED)
                   .child(
-                    isBlk
-                      ? "Apply drops this Bash into your terminal prompt. Discard closes Matrix without touching your prompt."
-                      : "Save writes an executable .sh scratch script. Discard closes without saving."
+                    isCont
+                      ? hasBash
+                        ? "Applies this downstream pipeline as a new H/L stage on the container without re-running the original command."
+                        : "No downstream nodes are wired to OUT — closing will not push a stage."
+                      : isBlk
+                        ? "Apply drops this Bash into your terminal prompt. Discard closes Matrix without touching your prompt."
+                        : "Apply sends this Bash to your terminal prompt and writes a scratch .sh script."
                   )
               )
-              .when(Boolean(closeModal.bash), el =>
+              .when(hasBash, el =>
                 el.child(
                   div()
                     .px(11)
@@ -2424,7 +2436,7 @@ export class OverlayView extends View {
                             cx.stop_propagation();
                             h.finishAndClose(false, cx);
                           })
-                          .child(isBlk ? "Apply to prompt [↵]" : "Save .sh [↵]")
+                          .child(isCont ? (hasBash ? "Push stage [↵]" : "Close [↵]") : "Apply to prompt [↵]")
                       )
                   )
               )

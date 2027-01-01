@@ -768,6 +768,7 @@ pub fn run_full_graph_in_matrix(
     rev: u64,
     data_rev: u64,
     has_out_sink: bool,
+    stdin_spool: Option<&str>,
 ) -> RunResult {
     let trimmed = bash.trim();
     if trimmed.is_empty() {
@@ -790,7 +791,11 @@ pub fn run_full_graph_in_matrix(
             diff_lines: Vec::new(),
         };
     }
-    match run_bash_bounded(trimmed, cwd, &[], RUN_IN_MATRIX_TIMEOUT_MS) {
+    let stdin_bytes: Vec<u8> = stdin_spool
+        .and_then(read_bounded_spool)
+        .map(|(b, _)| b)
+        .unwrap_or_default();
+    match run_bash_bounded(trimmed, cwd, &stdin_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
         Ok((out, err, code, ms)) => {
             let total_stdout_lines = count_lines(&out);
             let total_bytes = out.len();
@@ -987,9 +992,9 @@ pub fn evaluate_live_preview(
             }
 
             // Gate isolation: anything outside the gated ancestor subgraph is paused,
-            // EXCEPT `IN` (`start`) which always stays active (inherited cwd/env for all nodes!).
+            // EXCEPT `IN` (`start`) and locked `container` which always stay active!
             if let Some(ref allowed) = solo_allowed {
-                if !allowed.contains(&n.id) && n.node_type != "start" {
+                if !allowed.contains(&n.id) && !matches!(n.node_type.as_str(), "start" | "container") {
                     scopes.insert(
                         n.id,
                         NodeScope {
@@ -1090,6 +1095,45 @@ pub fn evaluate_live_preview(
                 );
                 data_out.insert(n.id, Vec::new());
                 exit_codes.insert(n.id, 0);
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
+            }
+
+            // Special Case 0a2: locked `container` (Modern Term container anchor) — reads spooled output with 0 exec!
+            if n.node_type == "container" {
+                let sp = n
+                    .fields
+                    .get("spool_path")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                    .or(spool_path);
+                let (bytes, lines) = sp.and_then(read_bounded_spool).unwrap_or_else(|| (Vec::new(), 0));
+                let rc = n
+                    .fields
+                    .get("exit_code")
+                    .and_then(|v| v.as_i64())
+                    .unwrap_or(0) as i32;
+                let out_bytes = bytes.len();
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines: 0,
+                        out_lines: lines,
+                        out_bytes,
+                        in_head: Vec::new(),
+                        out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
+                        stderr_head: Vec::new(),
+                        exit_code: Some(rc),
+                        duration_ms: Some(0),
+                        status_text: format!("pinned ({lines} lines)"),
+                        pinned: true,
+                        lifecycle: if rc == 0 { "done_ok".into() } else { "done_err".into() },
+                        scope_mode: "stream".into(),
+                    },
+                );
+                data_out.insert(n.id, bytes);
+                exit_codes.insert(n.id, rc);
                 evaluated.insert(n.id);
                 progressed = true;
                 continue;

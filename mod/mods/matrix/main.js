@@ -324,9 +324,13 @@ export default class MatrixView extends View {
     if (reqAt === this.lastOpenAt && this.graph) return;
     this.lastOpenAt = reqAt;
     this.openReq = req;
-    const sid = req.mode === "block"
-      ? `blk-${req.terminal || "t"}-${req.blockId || "0"}`
-      : `scratch-${req.tab || "main"}`;
+    const sid = req.sessionId
+      ? String(req.sessionId)
+      : req.mode === "container"
+        ? `cnt-${req.terminal || "t"}-${req.blockId || "0"}-s${req.stage || 0}`
+        : req.mode === "block"
+          ? `blk-${req.terminal || "t"}-${req.blockId || "0"}`
+          : `scratch-${req.tab || "main"}`;
     this.sessionId = sid;
     this.sel = { nodeIds: [], wireIds: [] };
     this.drag = null;
@@ -355,14 +359,18 @@ export default class MatrixView extends View {
     const openCmd = {
       op: "open_session",
       session_id: sid,
-      mode: req.mode === "block" ? "block" : req.mode === "file" ? "file" : "scratch",
+      mode: req.mode === "container" ? "container" : req.mode === "block" ? "block" : req.mode === "file" ? "file" : "scratch",
       cwd: req.cwd || home() || ".",
       cmd: req.cmd || null,
       file: req.file || null,
       spool_path: req.spoolPath || null,
       edited_stage: Boolean(req.editedStage),
       start_collapsed: Boolean(req.startCollapsed),
-      resume: true,
+      resume: req.resume !== undefined ? Boolean(req.resume) : true,
+      block_id: req.blockId != null ? Number(req.blockId) : null,
+      stage: Number(req.stage || 0),
+      exit_code: req.exitCode != null ? Number(req.exitCode) : null,
+      total_lines: req.totalLines != null ? Number(req.totalLines) : null,
     };
     this.dispatchCmd(openCmd, cx, view => {
       this.openedRev = Number(view?.rev || 0);
@@ -929,6 +937,7 @@ export default class MatrixView extends View {
     }
     this.closeModal = {
       mode: this.openReq?.mode || this.graph?.mode || "scratch",
+      blockId: this.openReq?.blockId ?? null,
       bash: (this.graph?.bash || "").trim(),
     };
     this.focusSelf(cx);
@@ -984,9 +993,31 @@ export default class MatrixView extends View {
       return;
     }
 
+    if (req?.mode === "container") {
+      try {
+        setShared(MATRIX_DONE_KEY, {
+          mode: "container",
+          tab: req.tab || "",
+          terminal: req.terminal || "",
+          blockId: req.blockId ?? null,
+          bash,
+          sessionId: this.sessionId,
+          editStage: req.editStage ?? null,
+          baseStage: req.baseStage ?? 0,
+          baseSpoolPath: req.spoolPath || "",
+          baseCmd: req.cmd || "",
+          at: Date.now(),
+        });
+      } catch (_) {}
+      try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
+      try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+      return;
+    }
+
     if (req?.mode === "block") {
       try {
         setShared(MATRIX_DONE_KEY, {
+          mode: "block",
           tab: req.tab || "",
           terminal: req.terminal || "",
           bash,
@@ -1003,6 +1034,18 @@ export default class MatrixView extends View {
     cx.spawn(async c => {
       if (bash) {
         await this.dispatchCmdAwait({ op: "write_scratch", name: null }, c);
+      }
+      if (req?.terminal && bash) {
+        try {
+          setShared(MATRIX_DONE_KEY, {
+            mode: "scratch",
+            tab: req.tab || "",
+            terminal: req.terminal || "",
+            bash,
+            runNow: Boolean(runNow),
+            at: Date.now(),
+          });
+        } catch (_) {}
       }
       try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
       try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
@@ -5251,7 +5294,11 @@ export default class MatrixView extends View {
               .text_size(11)
               .font_weight(600)
               .text_color(CYAN)
-              .child(mode === "block" ? `#${this.openReq?.blockId ?? ""}` : "Scratch")
+              .child(
+                mode === "container" || mode === "block"
+                  ? `#${this.openReq?.blockId ?? ""}`
+                  : "Prompt"
+              )
           )
           .child(vSep())
           .child(

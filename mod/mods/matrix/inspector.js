@@ -477,7 +477,7 @@ export class InspectorView extends View {
           h_flex()
             .w_full()
             .gap(6)
-            .when(node.node_type !== "start" && node.node_type !== "out", el =>
+            .when(node.node_type !== "start" && node.node_type !== "out" && node.node_type !== "container", el =>
               el.child(
                 div()
                   .id(`mx-insp-workbench-${node.id}`)
@@ -1039,89 +1039,106 @@ export class InspectorView extends View {
       items.push(flagsBox);
     }
 
-    const actions = h_flex().gap(7).w_full().flex_none();
-    const isGatedHere = Boolean(node.soloed);
-    if (node.node_type !== "start") {
-      actions.child(
+    if (node.locked || node.node_type === "container") {
+      items.push(
         div()
-          .id("mx-insp-solo-btn")
-          .flex_1()
-          .px(9)
+          .w_full()
+          .flex_none()
+          .px(10)
           .py(8)
-          .rounded(6)
-          .bg(isGatedHere ? alpha(CYAN, 0.26) : CARD_BG)
+          .rounded(7)
+          .bg(alpha(CYAN, 0.08))
           .border(1)
-          .border_color(isGatedHere ? CYAN : BORDER)
-          .text_size(12.5)
-          .font_weight(600)
-          .text_color(isGatedHere ? CYAN : FG)
-          .cursor_pointer()
-          .on_mouse_down("left", (_e, cx) => {
-            h.toggleNodeSolo(node.id, cx);
-          })
-          .child(isGatedHere ? "⇥ Gated here" : "⇥ Gate")
+          .border_color(alpha(CYAN, 0.35))
+          .text_size(12)
+          .text_color(MUTED)
+          .child("Locked container source · output wire can be freely spliced, re-routed, or branched.")
       );
-    }
-    if (node.node_type !== "probe" && node.node_type !== "start") {
+    } else {
+      const actions = h_flex().gap(7).w_full().flex_none();
+      const isGatedHere = Boolean(node.soloed);
+      if (node.node_type !== "start") {
+        actions.child(
+          div()
+            .id("mx-insp-solo-btn")
+            .flex_1()
+            .px(9)
+            .py(8)
+            .rounded(6)
+            .bg(isGatedHere ? alpha(CYAN, 0.26) : CARD_BG)
+            .border(1)
+            .border_color(isGatedHere ? CYAN : BORDER)
+            .text_size(12.5)
+            .font_weight(600)
+            .text_color(isGatedHere ? CYAN : FG)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.toggleNodeSolo(node.id, cx);
+            })
+            .child(isGatedHere ? "⇥ Gated here" : "⇥ Gate")
+        );
+      }
+      if (node.node_type !== "probe" && node.node_type !== "start") {
+        actions.child(
+          div()
+            .id("mx-insp-byp-btn")
+            .flex_1()
+            .px(9)
+            .py(8)
+            .rounded(6)
+            .bg(byp ? alpha(AMBER, 0.26) : CARD_BG)
+            .border(1)
+            .border_color(byp ? AMBER : BORDER)
+            .text_size(12.5)
+            .font_weight(600)
+            .text_color(byp ? AMBER : FG)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.setNodesBypass([node.id], !byp, cx);
+            })
+            .child(byp ? "⏻ Unmute" : "⏻ Mute")
+        );
+      }
+      if (node.can_split) {
+        actions.child(
+          div()
+            .id("mx-insp-split-btn")
+            .px(9)
+            .py(8)
+            .rounded(6)
+            .bg(alpha(AMBER, 0.22))
+            .border(1)
+            .border_color(AMBER)
+            .text_size(12.5)
+            .font_weight(600)
+            .text_color(WHITE)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
+            })
+            .child("Split ↘")
+        );
+      }
       actions.child(
         div()
-          .id("mx-insp-byp-btn")
-          .flex_1()
+          .id("mx-insp-del-btn")
           .px(9)
           .py(8)
           .rounded(6)
-          .bg(byp ? alpha(AMBER, 0.26) : CARD_BG)
+          .bg(alpha(RED, 0.18))
           .border(1)
-          .border_color(byp ? AMBER : BORDER)
+          .border_color(alpha(RED, 0.7))
           .text_size(12.5)
-          .font_weight(600)
-          .text_color(byp ? AMBER : FG)
-          .cursor_pointer()
-          .on_mouse_down("left", (_e, cx) => {
-            h.setNodesBypass([node.id], !byp, cx);
-          })
-          .child(byp ? "⏻ Unmute" : "⏻ Mute")
-      );
-    }
-    if (node.can_split) {
-      actions.child(
-        div()
-          .id("mx-insp-split-btn")
-          .px(9)
-          .py(8)
-          .rounded(6)
-          .bg(alpha(AMBER, 0.22))
-          .border(1)
-          .border_color(AMBER)
-          .text_size(12.5)
-          .font_weight(600)
+          .font_weight(500)
           .text_color(WHITE)
           .cursor_pointer()
           .on_mouse_down("left", (_e, cx) => {
-            h.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
+            h.deleteSelection(cx);
           })
-          .child("Split ↘")
+          .child("Del")
       );
+      items.push(actions);
     }
-    actions.child(
-      div()
-        .id("mx-insp-del-btn")
-        .px(9)
-        .py(8)
-        .rounded(6)
-        .bg(alpha(RED, 0.18))
-        .border(1)
-        .border_color(alpha(RED, 0.7))
-        .text_size(12.5)
-        .font_weight(500)
-        .text_color(WHITE)
-        .cursor_pointer()
-        .on_mouse_down("left", (_e, cx) => {
-          h.deleteSelection(cx);
-        })
-        .child("Del")
-    );
-    items.push(actions);
 
     // Bundle lifecycle actions (Factory Reset / Fork to Yours / Delete custom bundle)
     if (node.is_factory_override || node.has_factory_default || node.can_delete) {

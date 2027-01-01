@@ -101,9 +101,9 @@ impl GraphState {
         if keep.is_empty() {
             return String::new();
         }
-        // Always include `IN` (`start`) so inherited cwd/env stay intact while gating downstream.
+        // Always include `IN` (`start`) and locked `container` so inherited cwd/env & container source stay intact.
         for n in &self.nodes {
-            if n.node_type == "start" {
+            if matches!(n.node_type.as_str(), "start" | "container") {
                 keep.insert(n.id);
             }
         }
@@ -201,7 +201,7 @@ impl GraphState {
         for n in &self.nodes {
             let is_sink = if n.node_type == "out" {
                 true
-            } else if n.bypassed || matches!(n.node_type.as_str(), "start" | "probe") {
+            } else if n.bypassed || matches!(n.node_type.as_str(), "start" | "container" | "probe") {
                 false
             } else {
                 let eff = reg
@@ -409,7 +409,7 @@ impl<'a> BashEmitter<'a> {
             }
             let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
             if cap_deg >= 2
-                && !matches!(n.node_type.as_str(), "set-var" | "start" | "out")
+                && !matches!(n.node_type.as_str(), "set-var" | "start" | "container" | "out")
                 && !self.var_names.contains_key(&n.id)
             {
                 let root = self.chain_root(n.id);
@@ -516,7 +516,7 @@ impl<'a> BashEmitter<'a> {
         for n in &ordered_nodes {
             if self.consumed.contains(&n.id)
                 || owned_inline.contains(&n.id)
-                || matches!(n.node_type.as_str(), "start" | "out")
+                || matches!(n.node_type.as_str(), "start" | "container" | "out")
             {
                 continue;
             }
@@ -527,7 +527,7 @@ impl<'a> BashEmitter<'a> {
                         && !self
                             .graph
                             .node(w.from_node)
-                            .map(|fn_node| fn_node.node_type == "start")
+                            .map(|fn_node| matches!(fn_node.node_type.as_str(), "start" | "container"))
                             .unwrap_or(false)
                         && matches!(w.role, WireRole::Pipe | WireRole::TriggerOk | WireRole::TriggerFail | WireRole::List)
                 });
@@ -540,7 +540,7 @@ impl<'a> BashEmitter<'a> {
         }
         // Fallback: emit any remaining non-bookend routed nodes deterministically
         for n in &ordered_nodes {
-            if !self.consumed.contains(&n.id) && !matches!(n.node_type.as_str(), "start" | "out") {
+            if !self.consumed.contains(&n.id) && !matches!(n.node_type.as_str(), "start" | "container" | "out") {
                 let s = self.emit_chain_from(n.id, None);
                 if !s.is_empty() {
                     stmts.push(s);
@@ -678,7 +678,7 @@ impl<'a> BashEmitter<'a> {
             let skip_stage = self
                 .graph
                 .node(cur)
-                .map(|n| matches!(n.node_type.as_str(), "probe" | "start" | "out") || n.bypassed)
+                .map(|n| matches!(n.node_type.as_str(), "probe" | "start" | "container" | "out") || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
                 let mut cmd = self.render_single_node(cur);
@@ -739,7 +739,7 @@ impl<'a> BashEmitter<'a> {
             let skip_stage = self
                 .graph
                 .node(cur)
-                .map(|n| matches!(n.node_type.as_str(), "probe" | "start" | "out") || n.bypassed)
+                .map(|n| matches!(n.node_type.as_str(), "probe" | "start" | "container" | "out") || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
                 let is_write_file = self

@@ -10,6 +10,7 @@ use std::collections::HashMap;
 #[serde(rename_all = "snake_case")]
 pub enum SessionMode {
     Block,
+    Container,
     Scratch,
     File,
 }
@@ -90,6 +91,15 @@ pub enum MatrixCommand {
         /// instead of overwriting the user's graph layout from raw bash.
         #[serde(default)]
         resume: bool,
+        /// Optional Modern Term block metadata for `SessionMode::Container`.
+        #[serde(default)]
+        block_id: Option<u64>,
+        #[serde(default)]
+        stage: usize,
+        #[serde(default)]
+        exit_code: Option<i32>,
+        #[serde(default)]
+        total_lines: Option<usize>,
     },
     GetView,
     DropNodeOnCanvas {
@@ -466,6 +476,8 @@ pub struct NodeView {
     pub bypassed: bool,
     #[serde(default)]
     pub soloed: bool,
+    #[serde(default)]
+    pub locked: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pre_cords: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

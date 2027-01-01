@@ -93,6 +93,10 @@ fn run_open(args: &[String]) -> Result<String, String> {
             edited_stage: false,
             start_collapsed: collapsed,
             resume: false,
+            block_id: None,
+            stage: 0,
+            exit_code: None,
+            total_lines: None,
         },
     )?;
     matrix_engine::session::delete_session(&sid);

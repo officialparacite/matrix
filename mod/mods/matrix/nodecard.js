@@ -134,7 +134,9 @@ export function renderUnifiedNodeCard({
   const scope = isCanvas ? (h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)]) : null;
   const isTapNode = node.node_type === "probe" || (Array.isArray(node.layout) && node.layout.some(it => it.kind === "tap"));
   const isStartNode = node.node_type === "start";
+  const isContainerNode = node.node_type === "container";
   const isOutNode = node.node_type === "out";
+  const isDetachedOut = isCanvas && isOutNode && !portsIn.some(p => p.connected);
   const isBypassed = isCanvas && Boolean(node.bypassed);
   const isUnrouted = isCanvas && !isBypassed && Boolean(node.unrouted);
   const isSoloed = isCanvas && Boolean(node.soloed);
@@ -148,15 +150,19 @@ export function renderUnifiedNodeCard({
     ? CYAN
     : isBypassed
       ? MUTE_ACCENT
-      : isStartNode
-        ? GREEN
-        : isOutNode
-          ? CYAN
-          : isGated
-            ? "#3c4b44"
-            : isUnrouted
-              ? alpha(rawFamCol, 0.52)
-              : rawFamCol;
+      : isContainerNode
+        ? CYAN
+        : isStartNode
+          ? GREEN
+          : isDetachedOut
+            ? AMBER
+            : isOutNode
+              ? CYAN
+              : isGated
+                ? "#3c4b44"
+                : isUnrouted
+                  ? alpha(rawFamCol, 0.52)
+                  : rawFamCol;
 
   const { borderW, padOuter, dotSize, headerH, footerH } = cardPortMetrics(cam);
   const cardRadius = Math.max(4, Math.round(11 * z));
@@ -200,12 +206,19 @@ export function renderUnifiedNodeCard({
       const isPinned = node.source_mode === "pinned" && node.has_spool;
       const col = isPinned ? AMBER : CYAN;
       headerRight.child(pillBadge(isPinned ? "PINNED" : "LIVE", col, alpha(col, 0.6), alpha(col, 0.18), tagFs, z, true));
+    } else if (isContainerNode) {
+      const rc = scope?.exit_code ?? 0;
+      const rcCol = rc === 0 ? GREEN : RED;
+      headerRight.child(pillBadge(`exit ${rc}`, rcCol, alpha(rcCol, 0.65), alpha(rcCol, 0.16), tagFs, z, true));
+      headerRight.child(pillBadge("locked", CYAN, alpha(CYAN, 0.55), alpha(CYAN, 0.16), tagFs, z, false));
     } else if (node.pin_label) {
       headerRight.child(pillBadge("pinned", CYAN, alpha(CYAN, 0.55), alpha(CYAN, 0.18), tagFs, z, false));
     } else if (isUnrouted) {
       headerRight.child(pillBadge("unrouted", MUTED, BORDER, alpha(DIM, 0.22), tagFs, z, false));
     } else if (isStartNode) {
       headerRight.child(pillBadge("▶ IN", GREEN, alpha(GREEN, 0.7), alpha(GREEN, 0.22), tagFs, z, true));
+    } else if (isDetachedOut) {
+      headerRight.child(pillBadge("detached", AMBER, alpha(AMBER, 0.65), alpha(AMBER, 0.16), tagFs, z, false));
     } else if (isOutNode) {
       headerRight.child(pillBadge("⇥ OUT", CYAN, alpha(CYAN, 0.75), alpha(CYAN, 0.24), tagFs, z, true));
     } else if (!node.can_dive && !node.can_split) {
@@ -264,7 +277,7 @@ export function renderUnifiedNodeCard({
           .child("Split")
       );
     }
-    if (!isStartNode && !isOutNode && z >= 0.42) {
+    if (!isStartNode && !isOutNode && !isContainerNode && z >= 0.42) {
       const edOpen = Boolean(h.floatingEditors?.some(fe => fe.nodeId === node.id));
       headerRight.child(
         div()
@@ -398,7 +411,7 @@ export function renderUnifiedNodeCard({
             .text_color(isBypassed ? MUTE_GRAY : WHITE)
             .child(safeText(node.name))
         )
-        .when(Boolean(node.summary) && z >= 0.52, el =>
+        .when(Boolean(node.summary) && !isContainerNode && z >= 0.52, el =>
           el.child(
             div()
               .flex_1()
@@ -527,9 +540,13 @@ export function renderUnifiedNodeCard({
 
   const centerBody = isTapNode
     ? renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas)
-    : isStartNode
-      ? renderInFaceplate(h, cam, scope, isCanvas)
-      : renderKdlFaceplate(h, node, cam, famCol, scope, isBypassed, isCanvas);
+    : isContainerNode
+      ? renderContainerFaceplate(node, cam, scope)
+      : isStartNode
+        ? renderInFaceplate(h, cam, scope, isCanvas)
+        : isDetachedOut
+          ? renderDetachedOutFaceplate(h, cam)
+          : renderKdlFaceplate(h, node, cam, famCol, scope, isBypassed, isCanvas);
 
   const bodyRow = h_flex()
     .w_full()
@@ -635,10 +652,14 @@ export function renderUnifiedNodeCard({
           ? "#0b100e"
           : isUnrouted
             ? "#0d1410"
-            : isStartNode
-              ? "#0b1913"
-              : isOutNode
-                ? "#09171a"
+            : isContainerNode
+              ? "#091310"
+              : isStartNode
+                ? "#0b1913"
+                : isDetachedOut
+                  ? "#151209"
+                  : isOutNode
+                    ? "#09171a"
                 : isTapNode
                   ? "#09130e"
                   : node.is_frame
@@ -661,10 +682,14 @@ export function renderUnifiedNodeCard({
                 ? "#2f3d36"
                 : isUnrouted
                   ? "#283a31"
-                  : isStartNode
-                    ? alpha(GREEN, 0.9)
-                    : isOutNode
-                      ? alpha(CYAN, 0.94)
+                  : isContainerNode
+                    ? alpha(CYAN, 0.92)
+                    : isStartNode
+                      ? alpha(GREEN, 0.9)
+                      : isDetachedOut
+                        ? alpha(AMBER, 0.78)
+                        : isOutNode
+                          ? alpha(CYAN, 0.94)
                       : node.effect === "changes"
                         ? alpha(ORANGE, 0.94)
                         : isTapNode
@@ -1104,6 +1129,107 @@ function renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas) {
     .py(Math.max(2, 6 * z))
     .px(Math.max(1.5, 4 * z))
     .child(screen);
+}
+
+function renderContainerFaceplate(node, cam, scope) {
+  const z = cam.zoom;
+  const cmdLine = node.summary || "terminal output";
+  const lines = Array.isArray(scope?.out_head) ? scope.out_head.slice(0, 3) : [];
+  const box = v_flex()
+    .flex_1()
+    .min_w(0)
+    .h_full()
+    .px(Math.max(2, 6 * z))
+    .py(Math.max(2, 5 * z))
+    .gap(Math.max(2, 4 * z))
+    .justify_center()
+    .overflow_hidden()
+    .child(
+      h_flex()
+        .w_full()
+        .px(Math.max(3, 7 * z))
+        .py(Math.max(1.5, 3 * z))
+        .gap(Math.max(2, 4 * z))
+        .rounded(Math.max(2, 5 * z))
+        .bg("#07110d")
+        .border(Math.max(0.5, 1 * z))
+        .border_color(alpha(CYAN, 0.42))
+        .items_center()
+        .overflow_hidden()
+        .child(div().flex_none().text_size(Math.max(6, 11.5 * z)).font_weight(700).text_color(GREEN).child("$"))
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(Math.max(6, 11.5 * z))
+            .font_weight(600)
+            .text_color(WHITE)
+            .child(safeText(cmdLine))
+        )
+    );
+
+  const preview = v_flex()
+    .w_full()
+    .flex_1()
+    .min_h(0)
+    .px(Math.max(3, 7 * z))
+    .py(Math.max(1.5, 3 * z))
+    .rounded(Math.max(2, 5 * z))
+    .bg("#050a08")
+    .border(Math.max(0.5, 1 * z))
+    .border_color(BORDER_SUBTLE)
+    .gap(Math.max(0.5, 1.5 * z))
+    .overflow_hidden();
+
+  if (lines.length > 0) {
+    for (let i = 0; i < lines.length; i++) {
+      preview.child(
+        div()
+          .w_full()
+          .truncate()
+          .text_size(Math.max(5.5, 10 * z))
+          .text_color(i === 0 ? FG : MUTED)
+          .child(safeText(lines[i]))
+      );
+    }
+  } else {
+    preview.child(
+      div()
+        .text_size(Math.max(5.5, 10 * z))
+        .text_color(DIM)
+        .child("(empty container output)")
+    );
+  }
+  box.child(preview);
+  return box;
+}
+
+function renderDetachedOutFaceplate(h, cam) {
+  const z = cam.zoom;
+  const isCont = h?.graph?.mode === "container";
+  return v_flex()
+    .flex_1()
+    .min_w(0)
+    .h_full()
+    .px(Math.max(3, 8 * z))
+    .py(Math.max(2, 6 * z))
+    .items_center()
+    .justify_center()
+    .gap(Math.max(1.5, 3 * z))
+    .child(
+      div()
+        .w_full()
+        .px(Math.max(3, 7 * z))
+        .py(Math.max(2, 5 * z))
+        .rounded(Math.max(2, 5 * z))
+        .bg(alpha(AMBER, 0.08))
+        .border(Math.max(0.5, 1 * z))
+        .border_color(alpha(AMBER, 0.5))
+        .text_size(Math.max(5.5, 10.5 * z))
+        .text_color(AMBER)
+        .child(isCont ? "Wire a stream to OUT to push stage" : "Wire a stream to OUT to emit output")
+    );
 }
 
 /**
