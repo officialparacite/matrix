@@ -6,9 +6,9 @@
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  CARD_BG, INPUT_BG, BORDER, WHITE, CYAN, AMBER, GREEN, ORANGE, FG, MUTED, DIM, RED,
+  CARD_BG, INPUT_BG, BORDER, BORDER_SUBTLE, WHITE, CYAN, AMBER, GREEN, ORANGE, FG, MUTED, DIM, RED,
   GRID_UNIT, CARD_HEADER_H, CARD_PORT_INSET,
-  sigColor, familyColor, alpha, clamp, wireControlPoints,
+  sigColor, familyColor, alpha, clamp, wireControlPoints, portScreenPos, nodeScreenRect,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,
 } from "./theme.js";
 
@@ -23,10 +23,18 @@ export class OverlayView extends View {
     const modal = h.deleteModal;
     const closeModal = h.closeModal;
     const quickAdd = h.quickAdd;
-    const wirePeek = !drag && !modal && !closeModal && !quickAdd && h.hoverTarget?.kind === "wire" ? h.hoverTarget : null;
+    const pinnedCount = h.pinnedWires?.size || 0;
+    const extDrop = h.externalFileDrag && h.externalFileDrag.target?.kind !== "inspector" ? h.externalFileDrag : null;
+    const inlineSugs = h.textEdit?.inline && h.textEdit.suggestPaths && Array.isArray(h.pathSuggestions) && h.pathSuggestions.length > 0
+      ? h.pathSuggestions
+      : null;
+    const hoveredWireId = h.hoverTarget?.kind === "wire" ? h.hoverTarget.wire?.id : null;
+    const wirePeek = !drag && !modal && !closeModal && !quickAdd && hoveredWireId != null && !h.pinnedWires?.has(hoveredWireId)
+      ? h.hoverTarget
+      : null;
 
     // Zero-size idle stub when nothing is active
-    if (!drag && !modal && !closeModal && !quickAdd && !wirePeek) {
+    if (!drag && !modal && !closeModal && !quickAdd && !wirePeek && pinnedCount === 0 && !extDrop && !inlineSugs) {
       return div().w(0).h(0);
     }
 
@@ -231,10 +239,12 @@ export class OverlayView extends View {
       const fromName = wirePeek.fromNode?.name || `#${wire.from_node}`;
       const toName = wirePeek.toNode?.name || `#${wire.to_node}`;
       const peekLines = Array.isArray(wire.peek_lines) ? wire.peek_lines : [];
-      const tipW = 310;
-      const tipH = 66 + Math.min(8, Math.max(1, peekLines.length)) * 17;
-      const tx = clamp(Math.round((wirePeek.x || 200) + 16), 10, Math.max(10, w - tipW - 10));
-      const ty = clamp(Math.round((wirePeek.y || 140) - tipH - 12), 10, Math.max(10, hPx - tipH - 10));
+      const tipW = 320;
+      const tipH = 82 + Math.min(8, Math.max(1, peekLines.length)) * 17;
+      const tx = clamp(Math.round((wirePeek.x || 200) - tipW / 2), 10, Math.max(10, w - tipW - 10));
+      const aboveY = Math.round((wirePeek.y || 140) - tipH - 22);
+      const belowY = Math.round((wirePeek.y || 140) + 22);
+      const ty = aboveY >= 10 ? aboveY : clamp(belowY, 10, Math.max(10, hPx - tipH - 10));
 
       const card = v_flex()
         .id("mx-wire-peek")
@@ -302,15 +312,364 @@ export class OverlayView extends View {
           body.child(
             div()
               .w_full()
+              .min_w(0)
               .truncate()
               .text_size(11.5)
               .text_color(wire.kind === "stderr" ? RED : wire.kind === "value" ? AMBER : FG)
-              .child(truncate(peekLines[i], 42))
+              .child(safeText(peekLines[i]))
           );
         }
         card.child(body);
       }
+      card.child(
+        div()
+          .text_size(10.5)
+          .text_color(DIM)
+          .child("Click wire to pin scrollable monitor")
+      );
       layers.push(card);
+    }
+
+    // 3d. Pinned Scrollable Wire Monitors (click a wire -> stays open with full wheel + draggable scrollbar!)
+    if (pinnedCount > 0 && !modal && !closeModal && h.graph?.wires) {
+      const nodes = h.graph.nodes || [];
+      const wires = h.graph.wires || [];
+      const scopes = h.graph.scopes || {};
+      let pinIdx = 0;
+      for (const [wid, st] of h.pinnedWires.entries()) {
+        const wire = wires.find(x => x.id === wid);
+        if (!wire) continue;
+        const fn = nodes.find(n => n.id === wire.from_node);
+        const tn = nodes.find(n => n.id === wire.to_node);
+        const p0 = fn ? portScreenPos(fn, wire.from_port, "out", h.camera) : { x: 200, y: 180 };
+        const p1 = tn ? portScreenPos(tn, wire.to_port, "in", h.camera) : { x: 380, y: 180 };
+        const col = wire.state === "needs_run" ? AMBER : wire.state === "gated" ? DIM : sigColor(wire.kind);
+        const srcSc = scopes[wire.from_node] || scopes[String(wire.from_node)];
+        let fullLines = [];
+        if (wire.kind === "stderr") fullLines = srcSc?.stderr_head || wire.peek_lines || [];
+        else if (wire.kind === "status" || wire.kind === "trigger") fullLines = wire.peek_lines || [];
+        else fullLines = (srcSc?.out_head?.length ? srcSc.out_head : wire.peek_lines) || [];
+
+        const monW = 360;
+        const wrapOn = Boolean(st.wrap);
+        const copiedFresh = Boolean(st.copiedAt && Date.now() - st.copiedAt < 1200);
+        const VISIBLE = wrapOn ? 7 : 10;
+        const maxS = Math.max(0, fullLines.length - VISIBLE);
+        const curS = clamp(st.scroll || 0, 0, maxS);
+        if (curS !== st.scroll) st.scroll = curS;
+        const bodyH = Math.max(54, Math.min(VISIBLE, Math.max(1, fullLines.length)) * (wrapOn ? 24 : 17.5) + 14);
+        const monH = 68 + bodyH;
+        const mx = clamp(Math.round((p0.x + p1.x) / 2 - monW / 2 + pinIdx * 24), 10, Math.max(10, w - monW - 10));
+        const my = clamp(Math.round((p0.y + p1.y) / 2 + 18 + pinIdx * 22), 10, Math.max(10, hPx - monH - 10));
+        pinIdx++;
+
+        const endIdx = Math.min(fullLines.length, curS + VISIBLE);
+        const body = v_flex()
+          .id(`mx-pwire-body-${wid}`)
+          .relative()
+          .w_full()
+          .h(bodyH)
+          .p(7)
+          .gap(2)
+          .rounded(6)
+          .bg("#040906")
+          .border(1)
+          .border_color(alpha(col, 0.35))
+          .overflow_hidden()
+          .on_scroll_wheel((ev, cx) => {
+            if (maxS <= 0) return;
+            cx.stop_propagation();
+            const dy = Number(ev?.delta?.y ?? 0);
+            if (dy !== 0) h.scrollPinnedWire(wid, dy, maxS, cx);
+          });
+
+        if (fullLines.length > 0) {
+          for (let i = curS; i < endIdx; i++) {
+            let rowEl = div()
+              .w_full()
+              .min_w(0)
+              .pr(maxS > 0 ? 14 : 0)
+              .text_size(12)
+              .text_color(wire.kind === "stderr" ? RED : wire.kind === "value" ? AMBER : FG)
+              .child(safeText(fullLines[i] || " "));
+            if (!wrapOn) rowEl = rowEl.truncate();
+            body.child(rowEl);
+          }
+        } else {
+          body.child(div().text_size(11.5).text_color(DIM).child(safeText(wire.peek_header || "empty stream")));
+        }
+
+        if (maxS > 0) {
+          const sbKey = `pwire:${wid}`;
+          const isDragSb = h.drag?.kind === "scroll_pinned_wire" && h.drag.wireId === wid;
+          const isHotSb = isDragSb || h.hoveredScrollbar === sbKey;
+          const trackH = Math.max(36, bodyH - 12);
+          const thumbH = Math.max(18, Math.round((VISIBLE / fullLines.length) * trackH));
+          const thumbY = Math.round((curS / maxS) * (trackH - thumbH));
+          const sb = div()
+            .id(`mx-pwire-sb-${wid}`)
+            .absolute()
+            .right(3)
+            .top(6)
+            .w(isHotSb ? 10 : 8)
+            .h(trackH)
+            .rounded_full()
+            .bg(isHotSb ? alpha(CYAN, 0.22) : alpha(WHITE, 0.08))
+            .on_hover((entering, cx) => {
+              const next = entering ? sbKey : (h.hoveredScrollbar === sbKey ? null : h.hoveredScrollbar);
+              if (next !== h.hoveredScrollbar) {
+                h.hoveredScrollbar = next;
+                cx.notify();
+              }
+            })
+            .on_mouse_down("left", (ev, cx) => {
+              cx.stop_propagation();
+              h.startPinnedWireScrollDrag(wid, curS, maxS, trackH, thumbH, ev, cx);
+            })
+            .child(
+              div()
+                .absolute()
+                .left(isHotSb ? 1.5 : 2)
+                .top(thumbY)
+                .w(isHotSb ? 7 : 4.5)
+                .h(thumbH)
+                .rounded_full()
+                .bg(isDragSb ? WHITE : isHotSb ? CYAN : alpha(CYAN, 0.65))
+            );
+          body.child(isDragSb ? sb.cursor_grabbing() : sb.cursor_grab());
+        }
+
+        layers.push(
+          v_flex()
+            .id(`mx-pwire-mon-${wid}`)
+            .absolute()
+            .left(mx)
+            .top(my)
+            .w(monW)
+            .p(10)
+            .gap(6)
+            .rounded(9)
+            .bg("#08130ef7")
+            .border(1.5)
+            .border_color(col)
+            .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+            .child(
+              h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .gap(5)
+                .child(
+                  h_flex()
+                    .flex_1()
+                    .min_w(0)
+                    .items_center()
+                    .gap(5)
+                    .child(div().flex_none().text_size(11).text_color(col).child("📌"))
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w(0)
+                        .truncate()
+                        .text_size(12)
+                        .font_weight(700)
+                        .text_color(WHITE)
+                        .child(safeText(`${fn?.name || "#" + wire.from_node} → ${tn?.name || "#" + wire.to_node}`))
+                    )
+                )
+                .child(
+                  h_flex()
+                    .flex_none()
+                    .items_center()
+                    .gap(4)
+                    .when(Boolean(wire.shape), el =>
+                      el.child(
+                        div()
+                          .px(5)
+                          .py(1)
+                          .rounded(3)
+                          .bg(alpha(col, 0.2))
+                          .text_size(10)
+                          .font_weight(700)
+                          .text_color(col)
+                          .child(safeText(wire.shape))
+                      )
+                    )
+                    .child(
+                      div()
+                        .id(`mx-pwire-wrap-${wid}`)
+                        .px(5)
+                        .py(1.5)
+                        .rounded(4)
+                        .bg(wrapOn ? alpha(CYAN, 0.24) : INPUT_BG)
+                        .border(1)
+                        .border_color(wrapOn ? CYAN : BORDER_SUBTLE)
+                        .text_size(10.5)
+                        .font_weight(wrapOn ? 700 : 500)
+                        .text_color(wrapOn ? WHITE : MUTED)
+                        .cursor_pointer()
+                        .on_mouse_down("left", (_e, cx) => {
+                          cx.stop_propagation();
+                          h.togglePinnedWireWrap(wid, cx);
+                        })
+                        .child("↩")
+                    )
+                    .child(
+                      div()
+                        .id(`mx-pwire-cp-${wid}`)
+                        .px(5)
+                        .py(1.5)
+                        .rounded(4)
+                        .bg(copiedFresh ? alpha(GREEN, 0.24) : INPUT_BG)
+                        .border(1)
+                        .border_color(copiedFresh ? GREEN : BORDER_SUBTLE)
+                        .text_size(10.5)
+                        .text_color(copiedFresh ? GREEN : MUTED)
+                        .cursor_pointer()
+                        .on_mouse_down("left", (_e, cx) => {
+                          cx.stop_propagation();
+                          h.copyLinesToClipboard(fullLines, stamp => { st.copiedAt = stamp; }, cx);
+                        })
+                        .child(copiedFresh ? "✓" : "⧉")
+                    )
+                    .child(
+                      div()
+                        .id(`mx-pwire-close-${wid}`)
+                        .px(6)
+                        .py(1.5)
+                        .rounded(4)
+                        .bg(alpha(RED, 0.16))
+                        .border(1)
+                        .border_color(alpha(RED, 0.55))
+                        .text_size(11)
+                        .font_weight(700)
+                        .text_color(WHITE)
+                        .cursor_pointer()
+                        .on_mouse_down("left", (_e, cx) => {
+                          cx.stop_propagation();
+                          h.unpinWire(wid, cx);
+                        })
+                        .child("×")
+                    )
+                )
+            )
+            .child(
+              h_flex()
+                .w_full()
+                .justify_between()
+                .items_center()
+                .child(div().text_size(11).font_weight(600).text_color(col).child(safeText(wire.peek_header || wire.state || "stream")))
+                .when(fullLines.length > 0, el =>
+                  el.child(div().text_size(10.5).text_color(MUTED).child(`${curS + 1}–${endIdx} / ${fullLines.length}`))
+                )
+            )
+            .child(body)
+        );
+      }
+    }
+
+    // 3e. Inline Path Suggestions Popup below `cat` / `file-input` / `glob-input` node when editing on canvas!
+    if (inlineSugs && h.textEdit?.nodeId != null) {
+      const edNode = (h.graph?.nodes || []).find(n => n.id === h.textEdit.nodeId);
+      if (edNode) {
+        const r = nodeScreenRect(edNode, h.camera);
+        const popW = Math.max(220, Math.min(340, Math.round(r.w)));
+        const popH = Math.min(200, 26 + Math.min(6, inlineSugs.length) * 28);
+        const px = clamp(Math.round(r.x), 8, Math.max(8, w - popW - 8));
+        const py = clamp(Math.round(r.y + r.h + 6), 8, Math.max(8, hPx - popH - 8));
+        const box = v_flex()
+          .id("mx-inline-path-sugs")
+          .absolute()
+          .left(px)
+          .top(py)
+          .w(popW)
+          .p(6)
+          .gap(2)
+          .rounded(8)
+          .bg("#0a1610f7")
+          .border(1.5)
+          .border_color(CYAN)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .child(div().px(6).text_size(10.5).font_weight(700).text_color(CYAN).child("PATH SUGGESTIONS · click to fill"));
+        for (let i = 0; i < Math.min(6, inlineSugs.length); i++) {
+          const sg = inlineSugs[i];
+          box.child(
+            h_flex()
+              .id(`mx-csug-${i}`)
+              .w_full()
+              .px(7)
+              .py(4)
+              .gap(6)
+              .rounded(4)
+              .items_center()
+              .bg(i === 0 ? alpha(CYAN, 0.16) : "#00000000")
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                cx.stop_propagation();
+                h.pickPathSuggestion(sg, cx);
+              })
+              .child(div().flex_none().text_size(11.5).text_color(sg.is_dir ? AMBER : CYAN).child(sg.is_dir ? "📁" : "📄"))
+              .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(WHITE).child(safeText(sg.path)))
+          );
+        }
+        layers.push(box);
+      }
+    }
+
+    // 3f. Herdr Files External Drag-and-Drop highlight ring on `cat` node or empty canvas!
+    if (extDrop) {
+      const t = extDrop.target;
+      const firstPath = String(extDrop.paths?.[0] || "");
+      const baseName = firstPath.split("/").filter(Boolean).pop() || firstPath;
+      if (t.kind === "node" && t.node) {
+        const r = nodeScreenRect(t.node, h.camera);
+        layers.push(
+          div()
+            .absolute()
+            .left(Math.round(r.x - 3))
+            .top(Math.round(r.y - 3))
+            .w(Math.round(r.w + 6))
+            .h(Math.round(r.h + 6))
+            .rounded(12)
+            .bg(alpha(CYAN, 0.14))
+            .border(2.5)
+            .border_color(CYAN)
+        );
+        layers.push(
+          div()
+            .absolute()
+            .left(clamp(Math.round(r.x), 10, Math.max(10, w - 280)))
+            .top(Math.max(8, Math.round(r.y - 34)))
+            .px(10)
+            .py(4.5)
+            .rounded(6)
+            .bg("#0a1712f2")
+            .border(1.5)
+            .border_color(CYAN)
+            .text_size(12)
+            .font_weight(700)
+            .text_color(WHITE)
+            .child(safeText(`📄 Drop onto ${t.node.name} [${t.field}] ← ${baseName}`))
+        );
+      } else if (t.kind === "canvas") {
+        const pos = worldToScreen(t.gx * GRID_UNIT, t.gy * GRID_UNIT, h.camera);
+        layers.push(
+          div()
+            .absolute()
+            .left(clamp(Math.round(pos.x), 10, Math.max(10, w - 280)))
+            .top(clamp(Math.round(pos.y), 10, Math.max(10, hPx - 40)))
+            .px(12)
+            .py(6)
+            .rounded(7)
+            .bg("#0a1712f2")
+            .border(1.5)
+            .border_color(CYAN)
+            .text_size(12.5)
+            .font_weight(700)
+            .text_color(CYAN)
+            .child(safeText(`📄 Release to create cat "${baseName}"`))
+        );
+      }
     }
 
     // 4. Dragged palette or Terminal Block ghost card (LIVE grid-snapped!)

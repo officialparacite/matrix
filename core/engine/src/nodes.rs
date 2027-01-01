@@ -15,10 +15,12 @@ use std::path::{Path, PathBuf};
 pub const MAX_REGISTRY_NODES: usize = 256;
 
 const FACTORY_KDLS: &[(&str, &str)] = &[
-    // Visible starter primitives (clean-slate workshop)
+    // Visible starter primitives (clean-slate workshop + Start/Out I/O bookends)
+    ("start", include_str!("../../../nodes/kdl/start.kdl")),
     ("read-file", include_str!("../../../nodes/kdl/read-file.kdl")),
     ("keep-lines", include_str!("../../../nodes/kdl/keep-lines.kdl")),
     ("probe", include_str!("../../../nodes/kdl/probe.kdl")),
+    ("out", include_str!("../../../nodes/kdl/out.kdl")),
     // Internal Law-1 lossless fallback & terminal block containers (`visible=#false`)
     ("command", include_str!("../../../nodes/kdl/command.kdl")),
     ("script", include_str!("../../../nodes/kdl/script.kdl")),
@@ -365,7 +367,9 @@ impl NodeRegistry {
     pub fn supports_extra_flags(&self, node_type: &str) -> bool {
         if matches!(
             node_type,
-            "script"
+            "start"
+                | "out"
+                | "script"
                 | "command"
                 | "block"
                 | "probe"
@@ -1474,7 +1478,7 @@ mod tests {
             .iter()
             .flat_map(|c| c.nodes.iter().filter(|n| n.has_factory_default).map(|n| n.node_type.as_str()))
             .collect();
-        assert_eq!(vis_factory, vec!["read-file", "probe", "keep-lines"]);
+        assert_eq!(vis_factory, vec!["start", "read-file", "probe", "out", "keep-lines"]);
 
         let mut f = reg.default_fields("keep-lines");
         f.insert("text".into(), Value::String("-bad pattern".into()));

@@ -53,6 +53,8 @@ pub struct SessionData {
     pub edited_stage: bool,
     pub pinned_node_id: Option<u32>,
     pub rev: u64,
+    #[serde(default)]
+    pub data_rev: u64,
     pub graph: GraphState,
     #[serde(default)]
     pub undo: Vec<GraphState>,

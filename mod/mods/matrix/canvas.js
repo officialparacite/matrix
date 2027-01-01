@@ -13,7 +13,7 @@ import {
   GRID_FINE, GRID_MINOR, GRID_MAJOR, FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED,
   GRID_UNIT, CARD_HEADER_H, CARD_FOOTER_H, EFFECT_META,
   sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
-  staticPortsForNode, portScreenPos, wireControlPoints, isFlushDocked,
+  cardPortMetrics, staticPortsForNode, portScreenPos, wireControlPoints, isFlushDocked,
   kindsCompatible, isForbiddenPair, bezierPointAndTangent, arrowTriangle,
   computeSpotlightState, minimapGeometry, formatBytes, safeText, truncate,
 } from "./theme.js";
@@ -459,9 +459,11 @@ export class CanvasView extends View {
     for (let i = 0; i < pulseBeads.length; i++) out.push(pulseBeads[i]);
     for (let i = 0; i < adapterPills.length; i++) out.push(adapterPills[i]);
 
-    // Paint crisp illuminated port-jack halos over endpoints of hovered wire / port!
+    // Paint crisp, strictly centered, even-integer port-jack halos over endpoints of hovered wire / port!
     if (spotlight.portKeys && spotlight.portKeys.size > 0) {
-      const ringSz = Math.max(8, Math.round(18 * z));
+      const { dotSize } = cardPortMetrics(cam);
+      const ringSz = Math.max(dotSize + 6, Math.round((22 * z) / 2) * 2);
+      const ringBorder = Math.max(1, Math.round(2 * z));
       for (const pk of spotlight.portKeys) {
         const parts = pk.split(":");
         const nid = Number(parts[0]);
@@ -476,13 +478,13 @@ export class CanvasView extends View {
         out.push(
           div()
             .absolute()
-            .left(Math.round(pos.x - ringSz / 2))
-            .top(Math.round(pos.y - ringSz / 2))
+            .left(Math.round(pos.x) - ringSz / 2)
+            .top(Math.round(pos.y) - ringSz / 2)
             .w(ringSz)
             .h(ringSz)
             .rounded_full()
-            .bg(alpha(col, 0.25))
-            .border(Math.max(1.2, 2.0 * z))
+            .bg(alpha(col, 0.24))
+            .border(ringBorder)
             .border_color(WHITE)
         );
       }
@@ -523,22 +525,32 @@ export class CanvasView extends View {
     const portsOut = staticPortsForNode(node, "out");
     const scope = h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)];
     const isTapNode = node.node_type === "probe" || (Array.isArray(node.layout) && node.layout.some(it => it.kind === "tap"));
+    const isStartNode = node.node_type === "start";
+    const isOutNode = node.node_type === "out";
     const isBypassed = Boolean(node.bypassed);
+    const isUnrouted = !isBypassed && Boolean(node.unrouted);
     const isSoloed = Boolean(node.soloed);
     const needsTrigger = Boolean(node.needs_trigger);
     const lifecycle = scope?.lifecycle || (isBypassed ? "muted" : "idle");
     const isGated = !isBypassed && !isSoloed && lifecycle === "gated";
-    const famCol = isSoloed ? CYAN : isBypassed ? MUTE_ACCENT : isGated ? "#3c4b44" : rawFamCol;
+    const famCol = isSoloed
+      ? CYAN
+      : isBypassed
+        ? MUTE_ACCENT
+        : isStartNode
+          ? GREEN
+          : isOutNode
+            ? CYAN
+            : isGated
+              ? "#3c4b44"
+              : isUnrouted
+                ? alpha(rawFamCol, 0.52)
+                : rawFamCol;
 
+    const { borderW, padOuter, dotSize, headerH, footerH } = cardPortMetrics(cam);
     const cardRadius = Math.max(2.5, 11 * z);
-    const cardBorder = Math.max(
-      1.5,
-      (isLifted || isResizing ? 3.5 : isSoloed ? 3.3 : selected ? 3.1 : isPushed ? 2.8 : node.effect === "changes" ? 2.8 : 2.4) * z
-    );
-    const headerH = CARD_HEADER_H * z;
-    const footerH = CARD_FOOTER_H * z;
-    const dotSize = Math.max(3, 13 * z);
-    const dotBorder = Math.max(0.75, 2.2 * z);
+    const cardBorder = borderW;
+    const dotBorder = Math.max(1, Math.round(2 * z));
     const titleFs = Math.max(2.8, 15 * z);
     const summaryFs = Math.max(2.4, 12 * z);
     const tagFs = Math.max(2.2, 11 * z);
@@ -721,7 +733,52 @@ export class CanvasView extends View {
                 .child("Split")
             )
           )
-          .when(!isBypassed && !isSoloed && !isGated && !needsTrigger && node.node_type !== "block" && !node.pin_label && !node.can_split && !node.can_dive, e2 =>
+          .when(!isBypassed && !isSoloed && !isGated && isUnrouted, e2 =>
+            e2.child(
+              div()
+                .px(Math.max(2, 6 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(DIM, 0.22))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(BORDER)
+                .text_size(tagFs)
+                .font_weight(600)
+                .text_color(MUTED)
+                .child("unrouted")
+            )
+          )
+          .when(!isBypassed && !isSoloed && !isGated && !isUnrouted && isStartNode, e2 =>
+            e2.child(
+              div()
+                .px(Math.max(2, 6.5 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(GREEN, 0.22))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(alpha(GREEN, 0.7))
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(GREEN)
+                .child("▶ START")
+            )
+          )
+          .when(!isBypassed && !isSoloed && !isGated && !isUnrouted && isOutNode, e2 =>
+            e2.child(
+              div()
+                .px(Math.max(2, 6.5 * z))
+                .py(Math.max(0.5, 1.5 * z))
+                .rounded(Math.max(1.5, 4 * z))
+                .bg(alpha(CYAN, 0.24))
+                .border(Math.max(0.5, 1 * z))
+                .border_color(alpha(CYAN, 0.75))
+                .text_size(tagFs)
+                .font_weight(700)
+                .text_color(CYAN)
+                .child("⇥ OUT")
+            )
+          )
+          .when(!isBypassed && !isSoloed && !isGated && !isUnrouted && !isStartNode && !isOutNode && !needsTrigger && node.node_type !== "block" && !node.pin_label && !node.can_split && !node.can_dive, e2 =>
             e2.child(
               div()
                 .px(Math.max(2, 6 * z))
@@ -736,11 +793,11 @@ export class CanvasView extends View {
           )
       );
 
-    // Left / Right port columns with `cursor_crosshair()`
+    // Left / Right port columns (exact `padOuter` matching `portScreenPos`!)
     const leftPortCol = v_flex()
       .flex_none()
       .h_full()
-      .pl(Math.max(2, 7.5 * z))
+      .pl(padOuter)
       .pr(Math.max(1.5, 4.5 * z))
       .justify_around();
 
@@ -783,7 +840,7 @@ export class CanvasView extends View {
     const rightPortCol = v_flex()
       .flex_none()
       .h_full()
-      .pr(Math.max(2, 7.5 * z))
+      .pr(padOuter)
       .pl(Math.max(1.5, 4.5 * z))
       .items_end()
       .justify_around();
@@ -925,11 +982,17 @@ export class CanvasView extends View {
           ? MUTE_BG
           : isGated
             ? "#0b100e"
-            : isTapNode
-              ? "#09130e"
-              : node.is_frame
-                ? alpha("#151123", 0.96)
-                : CARD_BG;
+            : isUnrouted
+              ? "#0d1410"
+              : isStartNode
+                ? "#0b1913"
+                : isOutNode
+                  ? "#09171a"
+                  : isTapNode
+                    ? "#09130e"
+                    : node.is_frame
+                      ? alpha("#151123", 0.96)
+                      : CARD_BG;
 
     const cardBorderCol = isLifted || isResizing
       ? WHITE
@@ -943,13 +1006,19 @@ export class CanvasView extends View {
               ? MUTE_BORDER
               : isGated
                 ? "#2f3d36"
-                : node.effect === "changes"
-                  ? alpha(ORANGE, 0.94)
-                  : isTapNode
-                    ? alpha(CYAN, 0.9)
-                    : node.is_frame
-                      ? alpha(VIOLET, 0.88)
-                      : alpha(famCol, 0.86);
+                : isUnrouted
+                  ? "#283a31"
+                  : isStartNode
+                    ? alpha(GREEN, 0.9)
+                    : isOutNode
+                      ? alpha(CYAN, 0.94)
+                      : node.effect === "changes"
+                        ? alpha(ORANGE, 0.94)
+                        : isTapNode
+                          ? alpha(CYAN, 0.9)
+                          : node.is_frame
+                            ? alpha(VIOLET, 0.88)
+                            : alpha(famCol, 0.86);
 
     const isResizeCornerHot = isResizing || (h.hoverTarget?.kind === "resize" && h.hoverTarget.node?.id === node.id);
     const gripSz = Math.max(12, Math.round(18 * z));
@@ -1053,14 +1122,18 @@ export class CanvasView extends View {
       for (let i = 0; i < outLines.length; i++) combined.push({ err: false, text: outLines[i] });
     }
 
+    const opts = h.getTapOpts(node.id);
+    const wrapOn = Boolean(opts.wrap);
+    const numsOn = Boolean(opts.lineNums);
+    const copiedFresh = Boolean(opts.copiedAt && Date.now() - opts.copiedAt < 1200);
+
     // Dynamic line count scales smoothly as you resize Tap taller!
     const innerH = Math.max(36, bodyH - 12 * z);
-    const headerRowH = Math.max(12, 22 * z);
-    const rowStep = Math.max(9, 15.8 * z);
-    const VISIBLE = Math.max(4, Math.min(36, Math.floor((innerH - headerRowH - padY * 2) / rowStep)));
+    const headerRowH = Math.max(14, 24 * z);
+    const rowStep = Math.max(9.5, (wrapOn ? 22 : 16.5) * z);
+    const VISIBLE = Math.max(3, Math.min(40, Math.floor((innerH - headerRowH - padY * 2) / rowStep)));
     const maxS = Math.max(0, combined.length - VISIBLE);
     const curS = Math.max(0, Math.min(maxS, h.scopeScroll?.[node.id] || 0));
-    const maxChars = Math.max(24, Math.round((node.gw || 22) * 1.9));
 
     const screen = v_flex()
       .id(`mx-scope-scr-${node.id}`)
@@ -1088,28 +1161,68 @@ export class CanvasView extends View {
       : smode === "value"
         ? `${outLines.length} val`
         : maxS > 0
-          ? `${curS + 1}–${Math.min(combined.length, curS + VISIBLE)}/${combined.length} ↕`
+          ? `${curS + 1}–${Math.min(combined.length, curS + VISIBLE)}/${combined.length}`
           : scope && scope.out_lines > 0
             ? `${scope.out_lines} ln · ${bytesTxt}`
             : "0 ln";
 
+    const ctrlPill = (id, label, active, onClick) =>
+      div()
+        .id(id)
+        .flex_none()
+        .px(Math.max(2.5, 5 * z))
+        .py(Math.max(0.5, 1 * z))
+        .rounded(Math.max(2, 3.5 * z))
+        .bg(active ? alpha(CYAN, 0.24) : alpha(WHITE, 0.06))
+        .border(Math.max(0.5, 0.8 * z))
+        .border_color(active ? CYAN : BORDER_SUBTLE)
+        .text_size(Math.max(2.2, 9.5 * z))
+        .font_weight(active ? 700 : 500)
+        .text_color(active ? WHITE : MUTED)
+        .cursor_pointer()
+        .on_mouse_down("left", (_ev, cx) => {
+          cx.stop_propagation();
+          onClick(cx);
+        })
+        .child(label);
+
     screen.child(
       h_flex()
         .w_full()
+        .flex_none()
         .justify_between()
         .items_center()
-        .pb(Math.max(0.5, 2.5 * z))
+        .gap(Math.max(2, 4 * z))
+        .pb(Math.max(1, 2.5 * z))
         .border_b(Math.max(0.5, 0.8 * z))
         .border_color(BORDER_SUBTLE)
         .child(
-          div()
-            .text_size(metaFs)
-            .font_weight(700)
-            .text_color(smode === "stream" ? (code === 0 ? GREEN : code != null ? RED : DIM) : modeCol)
-            .child(modeTag)
+          h_flex()
+            .flex_none()
+            .items_center()
+            .gap(Math.max(2, 4 * z))
+            .child(
+              div()
+                .text_size(metaFs)
+                .font_weight(700)
+                .text_color(smode === "stream" ? (code === 0 ? GREEN : code != null ? RED : DIM) : modeCol)
+                .child(modeTag)
+            )
+            .when(z >= 0.45, el =>
+              el
+                .child(ctrlPill(`mx-tap-wrap-${node.id}`, "↩", wrapOn, cx => h.toggleTapWrap(node.id, cx)))
+                .child(ctrlPill(`mx-tap-ln-${node.id}`, "#", numsOn, cx => h.toggleTapLineNums(node.id, cx)))
+                .child(ctrlPill(`mx-tap-cp-${node.id}`, copiedFresh ? "✓" : "⧉", copiedFresh, cx => {
+                  h.copyLinesToClipboard(combined.map(r => r.text), stamp => {
+                    h.tapOpts[node.id] = { ...h.getTapOpts(node.id), copiedAt: stamp };
+                  }, cx);
+                }))
+            )
         )
         .child(
           div()
+            .flex_none()
+            .pr(maxS > 0 ? Math.max(8, 12 * z) : 0)
             .text_size(metaFs)
             .text_color(modeCol)
             .child(rangeTxt)
@@ -1135,7 +1248,7 @@ export class CanvasView extends View {
               .font_weight(700)
               .text_color(ok ? GREEN : RED)
               .truncate()
-              .child(truncate(combined[0].text, maxChars))
+              .child(safeText(combined[0].text))
           )
           .when(combined.length > 1, el =>
             el.child(
@@ -1143,24 +1256,58 @@ export class CanvasView extends View {
                 .truncate()
                 .text_size(lineFs)
                 .text_color(MUTED)
-                .child(truncate(combined[1].text, maxChars))
+                .child(safeText(combined[1].text))
             )
           )
       );
     } else if (combined.length > 0) {
+      const rowsBox = v_flex()
+        .flex_1()
+        .w_full()
+        .min_h(0)
+        .overflow_hidden()
+        .gap(Math.max(0.5, 2 * z));
       const endIdx = Math.min(combined.length, curS + VISIBLE);
       for (let i = curS; i < endIdx; i++) {
         const row = combined[i];
-        screen.child(
-          div()
-            .w_full()
-            .pr(maxS > 0 ? Math.max(8, 12 * z) : 0)
-            .truncate()
-            .text_size(lineFs)
-            .text_color(row.err ? RED : smode === "value" ? AMBER : FG)
-            .child(truncate(row.text, maxChars))
-        );
+        const txtCol = row.err ? RED : smode === "value" ? AMBER : FG;
+        let txtEl = div()
+          .flex_1()
+          .min_w(0)
+          .text_size(lineFs)
+          .text_color(txtCol)
+          .child(safeText(row.text || " "));
+        if (!wrapOn) txtEl = txtEl.truncate();
+
+        if (numsOn) {
+          rowsBox.child(
+            h_flex()
+              .w_full()
+              .min_w(0)
+              .pr(maxS > 0 ? Math.max(10, 14 * z) : 0)
+              .gap(Math.max(3, 6 * z))
+              .items_start()
+              .child(
+                div()
+                  .flex_none()
+                  .w(Math.max(12, Math.round(22 * z)))
+                  .text_size(Math.max(2.2, 10 * z))
+                  .text_color(DIM)
+                  .child(String(i + 1))
+              )
+              .child(txtEl)
+          );
+        } else {
+          rowsBox.child(
+            div()
+              .w_full()
+              .min_w(0)
+              .pr(maxS > 0 ? Math.max(10, 14 * z) : 0)
+              .child(txtEl)
+          );
+        }
       }
+      screen.child(rowsBox);
     } else {
       screen.child(
         div()

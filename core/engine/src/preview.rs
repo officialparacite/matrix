@@ -579,9 +579,96 @@ fn count_lines(bytes: &[u8]) -> usize {
     }
 }
 
+/// Strip ANSI CSI/OSC/ESC sequences, carriage returns, and stray C0 controls while
+/// expanding tabs to 4 spaces so terminal spools (`ls`, `eza`, `rg`) render cleanly in
+/// `Tap`, Inspector, and Wire Monitors (raw bytes remain untouched for downstream pipes!).
+pub fn strip_ansi_clean(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        match b[i] {
+            0x1b => {
+                i += 1;
+                if i >= len {
+                    break;
+                }
+                match b[i] {
+                    b'[' => {
+                        // CSI sequence: ESC [ params intermediates final (0x40..=0x7E)
+                        i += 1;
+                        while i < len && !(0x40..=0x7e).contains(&b[i]) {
+                            i += 1;
+                        }
+                        if i < len {
+                            i += 1;
+                        }
+                    }
+                    b']' | b'P' | b'^' | b'_' => {
+                        // OSC / DCS / PM / APC: terminated by BEL (0x07) or ST (ESC \)
+                        i += 1;
+                        while i < len {
+                            if b[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if b[i] == 0x1b && i + 1 < len && b[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'(' | b')' | b'*' | b'+' => {
+                        i = (i + 2).min(len);
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            b'\r' => {
+                i += 1;
+            }
+            b'\t' => {
+                out.push_str("    ");
+                i += 1;
+            }
+            b'\n' => {
+                out.push('\n');
+                i += 1;
+            }
+            c if c < 0x20 || c == 0x7f => {
+                i += 1;
+            }
+            _ => {
+                // Copy full UTF-8 char safely
+                let ch = raw[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
 fn head_lines(bytes: &[u8], limit: usize) -> Vec<String> {
-    let txt = String::from_utf8_lossy(bytes);
-    txt.lines().take(limit).map(|s| s.to_string()).collect()
+    const MAX_LINE_CHARS: usize = 1024;
+    let txt = strip_ansi_clean(bytes);
+    txt.lines()
+        .take(limit)
+        .map(|s| {
+            if s.chars().count() > MAX_LINE_CHARS {
+                let mut t: String = s.chars().take(MAX_LINE_CHARS - 1).collect();
+                t.push('…');
+                t
+            } else {
+                s.to_string()
+            }
+        })
+        .collect()
 }
 
 /// Run a single bash snippet with `input` on stdin under a bounded process-group timeout,
@@ -959,6 +1046,121 @@ pub fn evaluate_live_preview(
                         continue;
                     }
                 }
+            }
+
+            // Special Case 0a: `start` (Script Entry) — ready bookend with zero subprocess overhead!
+            if n.node_type == "start" {
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines: 0,
+                        out_lines: 0,
+                        out_bytes: 0,
+                        in_head: Vec::new(),
+                        out_head: Vec::new(),
+                        stderr_head: Vec::new(),
+                        exit_code: Some(0),
+                        duration_ms: Some(0),
+                        status_text: "entry · $@ · stdin".into(),
+                        pinned: false,
+                        lifecycle: "done_ok".into(),
+                        scope_mode: "idle".into(),
+                    },
+                );
+                data_out.insert(n.id, Vec::new());
+                exit_codes.insert(n.id, 0);
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
+            }
+
+            // Special Case 0b: `out` (Terminal Out sink) — mirrors wired stdout/stderr/exit live!
+            if n.node_type == "out" {
+                let in_wires: Vec<&crate::graph::GraphWire> = graph
+                    .wires
+                    .iter()
+                    .filter(|w| w.to_node == n.id)
+                    .collect();
+                if in_wires.is_empty() {
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            in_lines: 0,
+                            out_lines: 0,
+                            out_bytes: 0,
+                            in_head: Vec::new(),
+                            out_head: Vec::new(),
+                            stderr_head: Vec::new(),
+                            exit_code: None,
+                            duration_ms: None,
+                            status_text: "wire stream → container stdout".into(),
+                            pinned: false,
+                            lifecycle: "idle".into(),
+                            scope_mode: "stream".into(),
+                        },
+                    );
+                    evaluated.insert(n.id);
+                    progressed = true;
+                    continue;
+                }
+                if !in_wires.iter().all(|w| evaluated.contains(&w.from_node)) {
+                    continue;
+                }
+                let mut combined_out = Vec::new();
+                let mut combined_err = Vec::new();
+                let mut final_code: Option<i32> = None;
+                let mut total_ms: u64 = 0;
+                for iw in &in_wires {
+                    let up_sc = scopes.get(&iw.from_node);
+                    let up_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
+                    if let Some(c) = exit_codes.get(&iw.from_node).copied() {
+                        final_code = Some(c);
+                    }
+                    if let Some(ms) = up_sc.and_then(|s| s.duration_ms) {
+                        total_ms = total_ms.saturating_add(ms);
+                    }
+                    if iw.to_port == "stderr" {
+                        combined_err.extend(head_lines(&up_bytes, MAX_STDERR_HEAD_LINES));
+                    } else if iw.to_port != "exit" {
+                        combined_out.extend_from_slice(&up_bytes);
+                        if let Some(sc) = up_sc {
+                            combined_err.extend(sc.stderr_head.iter().cloned());
+                        }
+                    }
+                }
+                combined_err.truncate(MAX_STDERR_HEAD_LINES);
+                let out_lines = count_lines(&combined_out);
+                let out_bytes = combined_out.len();
+                let out_head = head_lines(&combined_out, MAX_SCOPE_HEAD_LINES);
+                let has_err = !combined_err.is_empty() || final_code.unwrap_or(0) != 0;
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines: out_lines,
+                        out_lines,
+                        out_bytes,
+                        in_head: out_head.clone(),
+                        out_head,
+                        stderr_head: combined_err,
+                        exit_code: final_code.or(Some(0)),
+                        duration_ms: Some(total_ms),
+                        status_text: if out_lines > 0 {
+                            format!("stdout · {out_lines} ln · {}", format_bytes(out_bytes))
+                        } else if has_err {
+                            format!("stderr / exit {}", final_code.unwrap_or(1))
+                        } else {
+                            "stdout ready (0 ln)".into()
+                        },
+                        pinned: false,
+                        lifecycle: if has_err { "done_err" } else { "done_ok" }.into(),
+                        scope_mode: "stream".into(),
+                    },
+                );
+                data_out.insert(n.id, combined_out);
+                exit_codes.insert(n.id, final_code.unwrap_or(0));
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
             }
 
             // Special Case 0: Bypassed / Muted module (`m`) — bridges stdin -> stdout cleanly without running!

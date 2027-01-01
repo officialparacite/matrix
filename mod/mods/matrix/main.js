@@ -13,14 +13,14 @@ import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET, SKY,
   ICON_MATRIX, GRID_UNIT, WIRE_SNAP_RADIUS, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
-  MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, KB_TOOK_KEY,
+  MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, FILES_DRAG_KEY, HINT_KEY, KB_TOOK_KEY,
   KEY_CONTEXT, KEY_CONTEXT_EDIT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, alpha, clamp, gridSpecForZoom, snapGridUnits,
   screenToWorld, nodeScreenRect, findPortHighlightTarget, findInvalidPortTarget,
   findWireInsertTarget, findModuleDropTarget, hitTestWire, hitTestStage,
   marqueeHitTest, knifeTrailHitWires, previewCollisionShifts, previewRightwardShifts,
   kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
-  safeText, truncate,
+  sanitizeDroppedPaths, formatPathForCwd, safeText, truncate,
 } from "./theme.js";
 import { PaletteView } from "./palette.js";
 import { CanvasView } from "./canvas.js";
@@ -48,7 +48,10 @@ export default class MatrixView extends View {
     this.lastOpenAt = 0;
     this.camera = { panX: 48, panY: 42, zoom: 1.0 };
     this.canvasSize = { w: 960, h: 520 };
-    this.stageWinOrigin = { x: 0, y: 0 };
+    this.rootWinOrigin = { x: 0, y: 0 };
+    this.rootOriginValid = false;
+    this.stageWinOrigin = { x: 382, y: 248 };
+    this.stageOriginValid = false;
     this.inspectorWidth = 376;
     this.splitterHover = false;
     this.sel = { nodeIds: [], wireIds: [] };
@@ -56,12 +59,20 @@ export default class MatrixView extends View {
     this.hoverTarget = null;
     this.hoverKey = "";
     this.hoveredScrollbar = null;
+    this.pinnedWires = new Map();
+    this.externalFileDrag = null;
+    this.pathSuggestions = [];
+    this.pathSuggestGen = 0;
+    this.pathSuggestIdx = 0;
+    this.tapOpts = {};
+    this.inspOutWrap = false;
+    this.inspOutCopiedAt = 0;
     this.altDown = false;
     this.panReady = false;
     this.pulseStartMs = 0;
     this.pulsePhase = 0;
     this.pulseRunning = false;
-    this.lastPulseRev = 0;
+    this.lastPulseDataRev = 0;
     this.newKdlDraft = false;
     this.showGrid = true;
     this.tomlScrollLine = 0;
@@ -111,6 +122,7 @@ export default class MatrixView extends View {
 
   close() {
     this.alive = false;
+    this.clearGlobalHints();
     try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
     try { this.handle?.release?.(); } catch (_) {}
     try { this.textEdit?.state?.release?.(); } catch (_) {}
@@ -119,6 +131,11 @@ export default class MatrixView extends View {
     this.drag = null;
     this.hoverTarget = null;
     this.hoveredScrollbar = null;
+    try { this.pinnedWires?.clear?.(); } catch (_) {}
+    this.pinnedWires = null;
+    this.externalFileDrag = null;
+    this.pathSuggestions = [];
+    this.tapOpts = {};
     this.pulseRunning = false;
     this.pulsePhase = 0;
     this.newKdlDraft = false;
@@ -137,6 +154,28 @@ export default class MatrixView extends View {
     this.canvas = null;
     this.overlay = null;
     this.inspector = null;
+  }
+
+  setGlobalHint(id, text, key, on) {
+    try {
+      const now = shared(HINT_KEY) ?? [];
+      const rest = Array.isArray(now) ? now.filter(x => x.id !== id) : [];
+      const next = on
+        ? [...rest, { id, text: String(text || ""), key: String(key || ""), depth: 1, overlay: null, from: "matrix" }]
+        : rest;
+      if (JSON.stringify(next) !== JSON.stringify(now)) {
+        setShared(HINT_KEY, next);
+      }
+    } catch (_) {}
+  }
+
+  clearGlobalHints() {
+    try {
+      const now = shared(HINT_KEY) ?? [];
+      if (Array.isArray(now) && now.some(x => x.from === "matrix")) {
+        setShared(HINT_KEY, now.filter(x => x.from !== "matrix"));
+      }
+    } catch (_) {}
   }
 
   startCommandLoop(cx) {
@@ -291,6 +330,11 @@ export default class MatrixView extends View {
     this.stdinScroll = 0;
     this.liveOutTab = "output";
     this.scopeScroll = {};
+    this.tapOpts = {};
+    try { this.pinnedWires?.clear?.(); } catch (_) {}
+    this.externalFileDrag = null;
+    this.pathSuggestions = [];
+    this.lastPulseDataRev = 0;
     this.statusMsg = null;
     this.cmdQueue = [];
 
@@ -407,7 +451,8 @@ export default class MatrixView extends View {
   }
 
   applyGraphView(view, cx = null) {
-    const prevRev = this.graph?.rev || 0;
+    const prevDataRev = this.graph?.data_rev ?? this.graph?.rev ?? 0;
+    const nextDataRev = view?.data_rev ?? view?.rev ?? 0;
     this.graph = view;
     this.guardConfirm = false;
     const liveNodes = new Set((view.nodes || []).map(n => n.id));
@@ -425,14 +470,25 @@ export default class MatrixView extends View {
         this.hoverKey = "";
       }
     }
+    if (this.pinnedWires) {
+      for (const wid of Array.from(this.pinnedWires.keys())) {
+        if (!liveWires.has(wid)) this.pinnedWires.delete(wid);
+      }
+    }
     if (this.scopeScroll) {
       for (const k of Object.keys(this.scopeScroll)) {
         if (!liveNodes.has(Number(k))) delete this.scopeScroll[k];
       }
     }
-    if (cx && (view.rev || 0) !== prevRev && (view.rev || 0) !== this.lastPulseRev) {
-      if ((view.wires || []).some(w => w.state === "active")) {
-        this.lastPulseRev = view.rev || 0;
+    if (this.tapOpts) {
+      for (const k of Object.keys(this.tapOpts)) {
+        if (!liveNodes.has(Number(k))) delete this.tapOpts[k];
+      }
+    }
+    // Only fire signal pulse beads when data/topology/execution changed (NEVER on pure MoveNode/ResizeNode!)
+    if (cx && nextDataRev !== prevDataRev && nextDataRev !== this.lastPulseDataRev) {
+      this.lastPulseDataRev = nextDataRev;
+      if (prevDataRev > 0 && (view.wires || []).some(w => w.state === "active")) {
         this.triggerWirePulse(cx);
       }
     }
@@ -520,8 +576,16 @@ export default class MatrixView extends View {
         this.inspectorTab = "inspector";
         this.scrollInspectorTo(0);
         this.liveOutScroll = 0;
-        this.notifyAll(cx);
-        return;
+      }
+      if (typeof msg.centerNodeId === "number") {
+        const cn = (this.graph?.nodes || []).find(n => n.id === msg.centerNodeId);
+        if (cn) {
+          const z = this.camera.zoom || 1;
+          const cxW = (cn.gx + (cn.gw || 16) / 2) * GRID_UNIT;
+          const cyW = (cn.gy + (cn.gh || 9) / 2) * GRID_UNIT;
+          this.camera.panX = Math.round((this.canvasSize.w || 960) / 2 - cxW * z);
+          this.camera.panY = Math.round((this.canvasSize.h || 520) / 2 - cyW * z);
+        }
       }
       const editKey = msg.editKdl ?? msg.editToml;
       if (editKey && typeof editKey === "string") {
@@ -571,6 +635,39 @@ export default class MatrixView extends View {
         this.hoverTarget = null;
         this.hoverKey = "";
         this.altDown = false;
+      }
+      if (msg.pinWire !== undefined) {
+        if (msg.pinWire === null) {
+          this.pinnedWires?.clear?.();
+        } else {
+          this.pinWire(Number(msg.pinWire), cx, true);
+        }
+      }
+      if (msg.tapOpts && typeof msg.tapOpts === "object") {
+        const nid = Number(msg.tapOpts.nodeId);
+        if (nid) {
+          const cur = this.getTapOpts(nid);
+          this.tapOpts[nid] = {
+            ...cur,
+            ...(typeof msg.tapOpts.wrap === "boolean" ? { wrap: msg.tapOpts.wrap } : {}),
+            ...(typeof msg.tapOpts.lineNums === "boolean" ? { lineNums: msg.tapOpts.lineNums } : {}),
+          };
+        }
+      }
+      if (typeof msg.inspOutWrap === "boolean") {
+        this.inspOutWrap = msg.inspOutWrap;
+      }
+      if (msg.dropExternalFile && typeof msg.dropExternalFile === "object") {
+        await this.applyExternalFileDrop(
+          msg.dropExternalFile.paths || [],
+          msg.dropExternalFile.targetNodeId != null
+            ? { kind: "node", node: (this.graph?.nodes || []).find(n => n.id === msg.dropExternalFile.targetNodeId) }
+            : { kind: "inspector" },
+          cx
+        );
+      }
+      if (typeof msg.hoverRun === "boolean") {
+        this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", msg.hoverRun);
       }
       if (msg.inlineEdit && typeof msg.inlineEdit === "object") {
         const node = (this.graph?.nodes || []).find(n => n.id === msg.inlineEdit.nodeId);
@@ -636,6 +733,7 @@ export default class MatrixView extends View {
 
   discardAndClose(cx) {
     this.closeModal = null;
+    this.clearGlobalHints();
     this.cancelActiveTextEdit(cx, true);
     try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
     try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
@@ -643,6 +741,7 @@ export default class MatrixView extends View {
 
   finishAndClose(runNow, cx) {
     this.closeModal = null;
+    this.clearGlobalHints();
     const req = this.openReq || shared(MATRIX_OPEN_KEY);
     const bash = (this.graph?.bash || "").trim();
 
@@ -814,33 +913,379 @@ export default class MatrixView extends View {
     }
   }
 
+  runButtonHintText() {
+    if (this.runHereConfirm) {
+      return "Modifies files on disk · Click or press ^R again to confirm running in Matrix";
+    }
+    const lr = this.graph?.last_run;
+    if (lr) {
+      const ok = lr.exit_code === 0;
+      const stale = (lr.rev || 0) < (this.graph?.rev || 0) ? " (edited since run)" : "";
+      const errCnt = (lr.stderr_lines || []).length;
+      const detail = ok
+        ? `exit 0 · ${lr.total_stdout_lines} lines (${lr.duration_ms}ms)`
+        : `exit ${lr.exit_code}${errCnt ? ` · ${errCnt} stderr ln` : ""} (${lr.duration_ms}ms)`;
+      return `Run in Matrix · last run ${ok ? "OK" : "FAILED"}: ${detail}${stale}`;
+    }
+    return "Run the full graph inside Matrix without closing";
+  }
+
   runInMatrix(cx) {
     const hasMutating = this.graph?.solo_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
     if (hasMutating && !this.runHereConfirm) {
       this.runHereConfirm = true;
       this.statusMsg = {
         err: false,
-        text: `Writes disk (${this.graph.guard_rail.mutating_nodes.join(", ")}). Click 'Confirm Run' or press ^R again.`,
+        text: `Writes disk (${this.graph.guard_rail.mutating_nodes.join(", ")}). Click 'Confirm' or press ^R again.`,
       };
       this.notifyAll(cx);
       return;
     }
     const force = this.runHereConfirm;
     this.runHereConfirm = false;
-    this.dispatchCmd({ op: "run_in_matrix", force }, cx, view => {
+    this.statusMsg = null;
+    this.dispatchCmd({ op: "run_in_matrix", force }, cx, () => {
       this.sel = { nodeIds: [], wireIds: [] };
       this.inspectorOpen = true;
       this.inspectorTab = "inspector";
       this.scrollInspectorTo(0);
       this.liveOutScroll = 0;
-      const lr = view?.last_run;
-      if (lr) {
-        this.statusMsg = {
-          err: lr.exit_code !== 0,
-          text: `Ran in Matrix · exit ${lr.exit_code} · ${lr.total_stdout_lines} lines (${lr.duration_ms}ms)`,
-        };
-      }
+      // Refresh run status hint immediately if pointer is hovering Run button
+      this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", Boolean(this.runBtnHovered));
     });
+  }
+
+  getTapOpts(nodeId) {
+    return this.tapOpts?.[nodeId] || { wrap: false, lineNums: false, copiedAt: 0 };
+  }
+
+  toggleTapWrap(nodeId, cx) {
+    const cur = this.getTapOpts(nodeId);
+    this.tapOpts[nodeId] = { ...cur, wrap: !cur.wrap };
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+  }
+
+  toggleTapLineNums(nodeId, cx) {
+    const cur = this.getTapOpts(nodeId);
+    this.tapOpts[nodeId] = { ...cur, lineNums: !cur.lineNums };
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+  }
+
+  copyLinesToClipboard(lines, onFlash, cx) {
+    const text = (Array.isArray(lines) ? lines : []).join("\n");
+    try { cx?.write_to_clipboard?.(text); } catch (_) {}
+    const stamp = Date.now();
+    if (onFlash) onFlash(stamp);
+    cx.spawn(async c => {
+      await c.sleep(1100);
+      if (!this.alive) return;
+      if (onFlash) onFlash(0);
+      try { if (this.canvas) c.notify(this.canvas); } catch (_) {}
+      try { if (this.inspector) c.notify(this.inspector); } catch (_) {}
+      this.notifyOverlayOnly(c);
+    });
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    this.notifyOverlayOnly(cx);
+  }
+
+  // ---- Pinned Wire Monitors (click a wire -> persistent scrollable stream monitor!) ----
+
+  pinWire(wireId, cx, forcePin = false) {
+    if (!this.pinnedWires) this.pinnedWires = new Map();
+    if (!forcePin && this.pinnedWires.has(wireId)) {
+      this.pinnedWires.delete(wireId);
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+    if (!this.pinnedWires.has(wireId) && this.pinnedWires.size >= 4) {
+      const oldest = this.pinnedWires.keys().next().value;
+      if (oldest !== undefined) this.pinnedWires.delete(oldest);
+    }
+    if (!this.pinnedWires.has(wireId)) {
+      this.pinnedWires.set(wireId, { scroll: 0, wrap: false, copiedAt: 0 });
+    }
+    this.notifyOverlayOnly(cx);
+  }
+
+  unpinWire(wireId, cx) {
+    if (this.pinnedWires?.delete?.(wireId)) {
+      this.notifyOverlayOnly(cx);
+    }
+  }
+
+  scrollPinnedWire(wireId, dy, maxS, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    const next = clamp((st.scroll || 0) + (dy < 0 ? 2 : -2), 0, maxS);
+    if (next !== st.scroll) {
+      st.scroll = next;
+      this.notifyOverlayOnly(cx);
+    }
+  }
+
+  togglePinnedWireWrap(wireId, cx) {
+    const st = this.pinnedWires?.get(wireId);
+    if (!st) return;
+    st.wrap = !st.wrap;
+    st.scroll = 0;
+    this.notifyOverlayOnly(cx);
+  }
+
+  startPinnedWireScrollDrag(wireId, curS, maxS, trackH, thumbH, ev, cx) {
+    if (maxS <= 0) return;
+    const wp = this.winPt(ev);
+    const z = uiZoom();
+    let startS = curS;
+    if (ev?.local_position && Number.isFinite(ev.local_position.y)) {
+      const ly = ev.local_position.y / z;
+      const avail = Math.max(12, trackH - thumbH);
+      const curThumbY = (curS / maxS) * avail;
+      if (ly < curThumbY || ly > curThumbY + thumbH) {
+        startS = clamp(Math.round(((ly - thumbH / 2) / avail) * maxS), 0, maxS);
+        const st = this.pinnedWires?.get(wireId);
+        if (st) st.scroll = startS;
+      }
+    }
+    this.drag = {
+      kind: "scroll_pinned_wire",
+      wireId,
+      startWinY: wp.y,
+      origS: startS,
+      maxS,
+      availPx: Math.max(12, trackH - thumbH),
+    };
+    this.hoveredScrollbar = `pwire:${wireId}`;
+    this.notifyOverlayOnly(cx);
+    cx.notify();
+  }
+
+  // ---- Path Suggestions for `cat` / `file-input` / `glob-input` ----
+
+  queryPathSuggestions(query, cx) {
+    if (!this.alive) return;
+    const gen = ++this.pathSuggestGen;
+    const cwd = this.graph?.cwd || home() || ".";
+    const q = String(query || "");
+    cx.spawn(async c => {
+      await c.sleep(45);
+      if (!this.alive || gen !== this.pathSuggestGen || !this.textEdit?.suggestPaths) return;
+      try {
+        const res = await exec(matrixBin(), ["paths", "--cwd", cwd, "--query", q, "--limit", "10"], { timeout: 1200 });
+        if (!this.alive || gen !== this.pathSuggestGen || !this.textEdit?.suggestPaths) return;
+        const parsed = res?.code === 0 ? safeJson(res.stdout?.trim()) : null;
+        this.pathSuggestions = Array.isArray(parsed) ? parsed.slice(0, 10) : [];
+        this.pathSuggestIdx = 0;
+        try { if (this.inspector) c.notify(this.inspector); } catch (_) {}
+        this.notifyOverlayOnly(c);
+      } catch (_) {}
+    });
+  }
+
+  pickPathSuggestion(item, cx) {
+    const ed = this.textEdit;
+    if (!ed || !item?.path) return;
+    const nextVal = String(item.path);
+    ed.value = nextVal;
+    if (item.is_dir) {
+      // Directory picked: drill into folder smoothly and refresh suggestions!
+      ed.focused = true;
+      try { ed.state?.set_value?.(nextVal); } catch (_) {}
+      try { ed.state?.focus?.(); } catch (_) {}
+      this.queryPathSuggestions(nextVal, cx);
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+      this.notifyOverlayOnly(cx);
+      return;
+    }
+    this.pathSuggestions = [];
+    const nodeId = ed.nodeId;
+    const field = ed.field;
+    this.textEdit = null;
+    this.pathSuggestions = [];
+    this.retireTextEdit(ed, cx);
+    this.dispatchCmd({ op: "set_field", node_id: nodeId, field, value: nextVal }, cx);
+    this.focusSelf(cx);
+    this.notifyAll(cx);
+  }
+
+  // ---- Herdr Files Drag-and-Drop into `cat` node, Inspector, or Canvas ----
+
+  findPathFieldForNode(node) {
+    if (!node || !Array.isArray(node.controls)) return null;
+    const hit = node.controls.find(c => !c.wired && (c.widget === "file" || c.widget === "glob"))
+      || node.controls.find(c => !c.wired && c.widget === "text");
+    return hit ? hit.field : null;
+  }
+
+  activeFilesDrag() {
+    const d = shared(FILES_DRAG_KEY);
+    if (d && Array.isArray(d.paths) && d.paths.length > 0 && Date.now() - (Number(d.at) || 0) <= 120000) {
+      return d;
+    }
+    return null;
+  }
+
+  resolveExternalFileTarget(wp) {
+    const rootX = this.rootOriginValid ? this.rootWinOrigin.x : 0;
+    const rootY = this.rootOriginValid ? this.rootWinOrigin.y : 0;
+    const relX = wp.x - rootX;
+    const relY = wp.y - rootY;
+    const topChrome = 48 + (this.bashBarOpen ? 46 : 0) + (this.paletteOpen ? 200 : 0) + (this.graph?.subgrid ? 38 : 0);
+
+    // 1. Over Left Inspector? Drop onto selected node's path/text field!
+    if (this.inspectorOpen && relX >= 0 && relX <= this.inspectorWidth && relY >= topChrome) {
+      const selNode = (this.graph?.nodes || []).find(n => this.sel.nodeIds.includes(n.id))
+        || (this.graph?.nodes || []).find(n => this.findPathFieldForNode(n) != null);
+      if (selNode) {
+        const field = this.findPathFieldForNode(selNode);
+        if (field) return { kind: "inspector", node: selNode, field };
+      }
+    }
+
+    // 2. Over Canvas Stage? Check hovered node first, else empty canvas -> new `cat` node!
+    const sp = this.winToStage(wp);
+    if (sp.x >= 0 && sp.y >= 0 && sp.x <= (this.canvasSize.w || 960) && sp.y <= (this.canvasSize.h || 520)) {
+      const nodes = this.graph?.nodes || [];
+      for (let i = nodes.length - 1; i >= 0; i--) {
+        const n = nodes[i];
+        const r = nodeScreenRect(n, this.camera);
+        if (sp.x >= r.x && sp.x <= r.x + r.w && sp.y >= r.y && sp.y <= r.y + r.h) {
+          const field = this.findPathFieldForNode(n);
+          if (field) return { kind: "node", node: n, field, x: sp.x, y: sp.y };
+          break;
+        }
+      }
+      const wpt = screenToWorld(sp.x, sp.y, this.camera);
+      const gx = snapGridUnits((wpt.x - 8 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+      const gy = snapGridUnits((wpt.y - 4.5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+      return { kind: "canvas", gx, gy, x: sp.x, y: sp.y };
+    }
+    return null;
+  }
+
+  onExternalFilesMove(ev, cx) {
+    const d = this.activeFilesDrag();
+    if (!d) {
+      if (this.externalFileDrag) {
+        this.externalFileDrag = null;
+        try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+    if (ev?.pressed_button !== "left") {
+      try { setShared(FILES_DRAG_KEY, null); } catch (_) {}
+      if (this.externalFileDrag) {
+        this.externalFileDrag = null;
+        try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+    const px = Number(ev?.position?.x ?? 0);
+    const py = Number(ev?.position?.y ?? 0);
+    const dx = px - (Number(d.fromX) || 0);
+    const dy = py - (Number(d.fromY) || 0);
+    if (dx * dx + dy * dy < 16) return;
+    const wp = this.winPt(ev);
+    const target = this.resolveExternalFileTarget(wp);
+    const prevKey = this.externalFileDrag?.key || "";
+    const nextKey = target ? `${target.kind}:${target.node?.id ?? ""}:${target.gx ?? ""}:${target.gy ?? ""}` : "";
+    if (!target) {
+      if (this.externalFileDrag) {
+        this.externalFileDrag = null;
+        try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+    this.externalFileDrag = { paths: d.paths, target, key: nextKey, x: target.x ?? 0, y: target.y ?? 0 };
+    if (nextKey !== prevKey) {
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    }
+    this.notifyOverlayOnly(cx);
+  }
+
+  onExternalFilesUp(ev, cx) {
+    const d = this.activeFilesDrag();
+    const curExt = this.externalFileDrag;
+    this.externalFileDrag = null;
+    if (!d) {
+      if (curExt) {
+        try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+    const px = Number(ev?.position?.x ?? 0);
+    const py = Number(ev?.position?.y ?? 0);
+    const dx = px - (Number(d.fromX) || 0);
+    const dy = py - (Number(d.fromY) || 0);
+    if (dx * dx + dy * dy < 16) return;
+    const target = this.resolveExternalFileTarget(this.winPt(ev)) || curExt?.target || null;
+    if (!target) {
+      if (curExt) {
+        try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+    try { setShared(FILES_DRAG_KEY, null); } catch (_) {}
+    cx.spawn(async c => {
+      await this.applyExternalFileDrop(d.paths, target, c);
+    });
+  }
+
+  async applyExternalFileDrop(rawPaths, target, cx) {
+    const { accepted, refused } = sanitizeDroppedPaths(rawPaths);
+    if (accepted.length === 0) {
+      if (refused > 0) {
+        this.statusMsg = { err: true, text: "Refused dropped path with control characters" };
+        this.notifyAll(cx);
+      }
+      return;
+    }
+    const cwd = this.graph?.cwd || home() || ".";
+    const formatted = accepted.map(p => formatPathForCwd(p, cwd));
+    const joined = formatted[0];
+
+    if (target?.kind === "node" && target.node) {
+      const field = target.field || this.findPathFieldForNode(target.node);
+      if (field) {
+        if (this.textEdit?.kind === "field" && this.textEdit.nodeId === target.node.id && this.textEdit.field === field) {
+          this.cancelActiveTextEdit(cx, true);
+        }
+        this.sel = { nodeIds: [target.node.id], wireIds: [] };
+        await this.dispatchCmdAwait({ op: "set_field", node_id: target.node.id, field, value: joined }, cx);
+        return;
+      }
+    }
+
+    if (target?.kind === "inspector") {
+      const node = target.node
+        || (this.graph?.nodes || []).find(n => this.sel.nodeIds.includes(n.id))
+        || (this.graph?.nodes || []).find(n => this.findPathFieldForNode(n) != null);
+      const field = target.field || (node ? this.findPathFieldForNode(node) : null);
+      if (node && field) {
+        if (this.textEdit?.kind === "field" && this.textEdit.nodeId === node.id && this.textEdit.field === field) {
+          this.cancelActiveTextEdit(cx, true);
+        }
+        this.sel = { nodeIds: [node.id], wireIds: [] };
+        await this.dispatchCmdAwait({ op: "set_field", node_id: node.id, field, value: joined }, cx);
+        return;
+      }
+    }
+
+    // Dropped onto empty canvas -> spawn a fresh `cat` (`read-file`) node pre-filled with the path!
+    const gx = target?.gx ?? 18;
+    const gy = target?.gy ?? 4;
+    const prevIds = new Set((this.graph?.nodes || []).map(n => n.id));
+    const view = await this.dispatchCmdAwait({ op: "drop_node_on_canvas", node_type: "read-file", gx, gy }, cx);
+    const created = (view?.nodes || []).find(n => !prevIds.has(n.id));
+    if (created) {
+      this.sel = { nodeIds: [created.id], wireIds: [] };
+      await this.dispatchCmdAwait({ op: "set_field", node_id: created.id, field: "paths", value: joined }, cx);
+    }
   }
 
   selectSingleNode(nodeId, additive, cx) {
@@ -944,6 +1389,7 @@ export default class MatrixView extends View {
     this.camera.panY = anchorY - ((anchorY - this.camera.panY) / oldZ) * newZ;
     this.camera.zoom = newZ;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    if (this.pinnedWires?.size > 0 || this.textEdit?.inline) this.notifyOverlayOnly(cx);
     cx.notify();
   }
 
@@ -969,6 +1415,7 @@ export default class MatrixView extends View {
       const stepX = (Math.abs(dx) > Math.abs(dy) ? dx : dy) * scale;
       this.camera.panX += stepX;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      if (this.pinnedWires?.size > 0 || this.textEdit?.inline) this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -976,6 +1423,7 @@ export default class MatrixView extends View {
     this.camera.panX += dx * scale;
     this.camera.panY += dy * scale;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    if (this.pinnedWires?.size > 0 || this.textEdit?.inline) this.notifyOverlayOnly(cx);
   }
 
   onModifiersChanged(ev, cx) {
@@ -999,22 +1447,65 @@ export default class MatrixView extends View {
     };
   }
 
+  stageOffsetsFromRoot() {
+    const left = this.inspectorOpen ? (this.inspectorWidth + 6) : 0;
+    const top = 48
+      + (this.bashBarOpen ? 46 : 0)
+      + (this.paletteOpen ? 200 : 0)
+      + (this.graph?.subgrid ? 38 : 0);
+    return { left: left + 1, top: top + 1 };
+  }
+
+  recordRootOrigin(ev) {
+    const z = uiZoom();
+    if (ev?.bounds && Number.isFinite(ev.bounds.x) && Number.isFinite(ev.bounds.y)) {
+      this.rootWinOrigin = { x: ev.bounds.x / z, y: ev.bounds.y / z };
+      this.rootOriginValid = true;
+      if (!this.stageOriginValid) {
+        const off = this.stageOffsetsFromRoot();
+        this.stageWinOrigin = { x: this.rootWinOrigin.x + off.left, y: this.rootWinOrigin.y + off.top };
+      }
+    }
+  }
+
+  recordStageOrigin(ev) {
+    const z = uiZoom();
+    if (ev?.bounds && Number.isFinite(ev.bounds.x) && Number.isFinite(ev.bounds.y)) {
+      this.stageWinOrigin = { x: ev.bounds.x / z, y: ev.bounds.y / z };
+      this.stageOriginValid = true;
+      const off = this.stageOffsetsFromRoot();
+      this.rootWinOrigin = { x: this.stageWinOrigin.x - off.left, y: this.stageWinOrigin.y - off.top };
+      this.rootOriginValid = true;
+    }
+  }
+
+  stageOriginNow() {
+    if (this.rootOriginValid) {
+      const off = this.stageOffsetsFromRoot();
+      return { x: this.rootWinOrigin.x + off.left, y: this.rootWinOrigin.y + off.top };
+    }
+    return this.stageWinOrigin;
+  }
+
+  winToStage(wp) {
+    const o = this.stageOriginNow();
+    return { x: wp.x - o.x, y: wp.y - o.y };
+  }
+
+  /**
+   * ONLY call from handlers attached directly to `#mx-stage` (NEVER from `matrix-root` window listeners!).
+   */
   stagePtFromEvent(ev, fallback) {
     const z = uiZoom();
+    this.recordStageOrigin(ev);
     if (ev?.local_position && Number.isFinite(ev.local_position.x) && Number.isFinite(ev.local_position.y)) {
-      if (ev?.bounds && Number.isFinite(ev.bounds.x) && Number.isFinite(ev.bounds.y)) {
-        this.stageWinOrigin = { x: ev.bounds.x / z, y: ev.bounds.y / z };
-      }
       return {
         x: ev.local_position.x / z,
         y: ev.local_position.y / z,
       };
     }
     if (ev?.position && Number.isFinite(ev.position.x) && Number.isFinite(ev.position.y)) {
-      return {
-        x: ev.position.x / z - this.stageWinOrigin.x,
-        y: ev.position.y / z - this.stageWinOrigin.y,
-      };
+      return this.winToStage({ x: ev.position.x / z, y: ev.position.y / z });
     }
     return fallback || { x: 0, y: 0 };
   }
@@ -1077,11 +1568,23 @@ export default class MatrixView extends View {
   startTapScrollDrag(nodeId, curS, maxS, trackH, thumbH, ev, cx) {
     if (maxS <= 0) return;
     const wp = this.winPt(ev);
+    const z = uiZoom();
+    let startS = curS;
+    if (ev?.local_position && Number.isFinite(ev.local_position.y)) {
+      const ly = ev.local_position.y / z;
+      const avail = Math.max(12, trackH - thumbH);
+      const curThumbY = (curS / maxS) * avail;
+      if (ly < curThumbY || ly > curThumbY + thumbH) {
+        startS = clamp(Math.round(((ly - thumbH / 2) / avail) * maxS), 0, maxS);
+        if (startS === 0) delete this.scopeScroll[nodeId];
+        else this.scopeScroll[nodeId] = startS;
+      }
+    }
     this.drag = {
       kind: "scroll_tap",
       nodeId,
       startWinY: wp.y,
-      origS: curS,
+      origS: startS,
       maxS,
       availPx: Math.max(12, trackH - thumbH),
     };
@@ -1093,11 +1596,23 @@ export default class MatrixView extends View {
   startInspectorOutputScrollDrag(scrollKey, curS, maxS, trackH, thumbH, ev, cx) {
     if (maxS <= 0) return;
     const wp = this.winPt(ev);
+    const z = uiZoom();
+    let startS = curS;
+    if (ev?.local_position && Number.isFinite(ev.local_position.y)) {
+      const ly = ev.local_position.y / z;
+      const avail = Math.max(12, trackH - thumbH);
+      const curThumbY = (curS / maxS) * avail;
+      if (ly < curThumbY || ly > curThumbY + thumbH) {
+        startS = clamp(Math.round(((ly - thumbH / 2) / avail) * maxS), 0, maxS);
+        if (scrollKey === "stdin") this.stdinScroll = startS;
+        else this.liveOutScroll = startS;
+      }
+    }
     this.drag = {
       kind: "scroll_insp_out",
       scrollKey,
       startWinY: wp.y,
-      origS: curS,
+      origS: startS,
       maxS,
       availPx: Math.max(12, trackH - thumbH),
     };
@@ -1234,10 +1749,41 @@ export default class MatrixView extends View {
     this.commitActiveTextEdit(cx);
     this.focusSelf(cx);
     const shift = Boolean(ev?.modifiers?.shift);
+    const now = Date.now();
+
+    // Check double-click FIRST (even if `node` is already selected!) so double-clicking Tap,
+    // Script, or Sub-Grid ALWAYS triggers reliably!
+    if (!shift && this.lastClickNodeId === node.id && now - this.lastClickAt < 420) {
+      this.lastClickNodeId = null;
+      this.lastClickAt = 0;
+      if (node.resizable) {
+        const isLarge = (node.gw || 22) >= 32 || (node.gh || 13) >= 20;
+        this.dispatchCmd({
+          op: "resize_node",
+          node_id: node.id,
+          gw: isLarge ? 22 : 38,
+          gh: isLarge ? 13 : 24,
+        }, cx);
+        return;
+      }
+      if (node.can_split) {
+        this.dispatchCmd({ op: "split_script", node_id: node.id }, cx);
+        return;
+      }
+      if (node.can_dive) {
+        this.diveSubGrid(node.id, null, cx);
+        return;
+      }
+    }
+    this.lastClickNodeId = node.id;
+    this.lastClickAt = now;
+
     // Bitwig multi-select group drag: if clicking a node already inside a multi-selection (without Shift),
     // preserve the whole selection so dragging moves the entire subgraph as a rigid unit!
     if (shift || !this.sel.nodeIds.includes(node.id)) {
       this.selectSingleNode(node.id, shift, cx);
+      this.lastClickNodeId = node.id;
+      this.lastClickAt = now;
     }
     const selIds = this.sel.nodeIds.includes(node.id) ? this.sel.nodeIds : [node.id];
     const allNodes = this.graph?.nodes || [];
@@ -1562,11 +2108,19 @@ export default class MatrixView extends View {
       return;
     }
 
-    // Hit-test wires first (click wire -> select wire ONLY!)
+    // Hit-test wires first (plain click pins scrollable Wire Monitor + selects wire;
+    // LMB-hold marquee NEVER pins!)
     const hitWire = hitTestWire(this.graph, this.camera, sp.x, sp.y);
     if (hitWire) {
       this.sel = { nodeIds: [], wireIds: [hitWire.id] };
       this.lastEmptyClickAt = 0;
+      this.drag = {
+        kind: "wire_click",
+        wireId: hitWire.id,
+        startWinX: wp.x,
+        startWinY: wp.y,
+        moved: false,
+      };
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
       try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
       return;
@@ -1631,6 +2185,21 @@ export default class MatrixView extends View {
       return;
     }
 
+    if (d.kind === "wire_click") {
+      if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
+      return;
+    }
+
+    if (d.kind === "scroll_pinned_wire") {
+      const next = clamp(Math.round(d.origS + (wdy / d.availPx) * d.maxS), 0, d.maxS);
+      const st = this.pinnedWires?.get(d.wireId);
+      if (st && st.scroll !== next) {
+        st.scroll = next;
+        this.notifyOverlayOnly(cx);
+      }
+      return;
+    }
+
     if (d.kind === "scroll_tap") {
       const next = clamp(Math.round(d.origS + (wdy / d.availPx) * d.maxS), 0, d.maxS);
       if ((this.scopeScroll?.[d.nodeId] || 0) !== next) {
@@ -1690,6 +2259,7 @@ export default class MatrixView extends View {
     if (d.kind === "minimap") {
       this.panToMinimapPoint(d.startMx + wdx, d.startMy + wdy, d.mmW, d.mmH);
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      if (this.pinnedWires?.size > 0) this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -1697,6 +2267,7 @@ export default class MatrixView extends View {
       this.camera.panX = d.origPanX + wdx;
       this.camera.panY = d.origPanY + wdy;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      if (this.pinnedWires?.size > 0) this.notifyOverlayOnly(cx);
       return;
     }
 
@@ -1730,7 +2301,7 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "term_block") {
-      const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
+      const sp = this.winToStage(wp);
       if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
       d.sx = sp.x;
       d.sy = sp.y;
@@ -1764,7 +2335,7 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "palette") {
-      const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
+      const sp = this.winToStage(wp);
       if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
       d.sx = sp.x;
       d.sy = sp.y;
@@ -1860,11 +2431,14 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "node") {
-      if (wdx * wdx + wdy * wdy >= 16) d.moved = true;
-      d.sx = d.startX + wdx;
-      d.sy = d.startY + wdy;
+      if (wdx * wdx + wdy * wdy >= 16) {
+        d.moved = true;
+        this.lastClickNodeId = null;
+      }
+      const sp = this.winToStage(wp);
+      d.sx = sp.x;
+      d.sy = sp.y;
       if (d.moved) {
-        const sp = this.stagePtFromEvent(ev, { x: d.sx, y: d.sy });
         this.autoPanNearEdge(sp, cx);
         // Zoom-matched snapping: snap strictly onto the VISIBLE blueprint grid lines at the current zoom!
         const snapUnits = gridSpecForZoom(this.camera.zoom).snapUnits;
@@ -2030,7 +2604,7 @@ export default class MatrixView extends View {
       }
     }
     this.drag = null;
-    if (d.kind === "scroll_tap" || d.kind === "scroll_insp_out") {
+    if (d.kind === "scroll_tap" || d.kind === "scroll_insp_out" || d.kind === "scroll_pinned_wire") {
       this.hoveredScrollbar = null;
     }
     this.notifyOverlayOnly(cx);
@@ -2040,6 +2614,18 @@ export default class MatrixView extends View {
     }
     if (d.kind === "scroll_insp_out") {
       try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    }
+
+    if (d.kind === "wire_click") {
+      if (!d.moved) {
+        this.pinWire(d.wireId, cx);
+      }
+      return;
+    }
+
+    if (d.kind === "scroll_pinned_wire") {
+      this.notifyOverlayOnly(cx);
+      return;
     }
 
     if (d.kind === "resize_node") {
@@ -2315,6 +2901,7 @@ export default class MatrixView extends View {
       placeholder: ctrl.help || ctrl.label || "",
       multiLine: isMulti,
       inline: !isMulti,
+      suggestPaths: ctrl.widget === "file" || ctrl.widget === "glob",
     }, cx);
   }
 
@@ -2363,6 +2950,7 @@ export default class MatrixView extends View {
       done: false,
     };
     this.textEdit = ed;
+    this.pathSuggestions = [];
     if (spec.kind === "toml") this.tomlScrollLine = 0;
 
     if (state) {
@@ -2375,6 +2963,8 @@ export default class MatrixView extends View {
           this.paletteQuery = next;
           this.paletteScrollX = 0;
           try { if (this.palette) c.notify(this.palette); } catch (_) {}
+        } else if (ed.suggestPaths) {
+          this.queryPathSuggestions(next, c);
         }
       });
       state.on("focus", () => { ed.focused = true; });
@@ -2397,6 +2987,9 @@ export default class MatrixView extends View {
         });
       }
       try { state.focus(); } catch (_) {}
+      if (ed.suggestPaths) {
+        this.queryPathSuggestions(val, cx);
+      }
     } else {
       this.focusSelf(cx);
     }
@@ -2407,6 +3000,7 @@ export default class MatrixView extends View {
     const ed = this.textEdit;
     if (!ed) return;
     this.textEdit = null;
+    this.pathSuggestions = [];
     if (ed.kind === "palette_search" && !quiet) {
       this.paletteQuery = "";
       this.paletteScrollX = 0;
@@ -2428,6 +3022,7 @@ export default class MatrixView extends View {
       if (ed.state) val = ed.state.value();
     } catch (_) {}
     this.textEdit = null;
+    this.pathSuggestions = [];
     this.retireTextEdit(ed, cx);
     if (ed.kind === "palette_search") {
       this.paletteQuery = val;
@@ -2736,23 +3331,51 @@ export default class MatrixView extends View {
             })
           )
           .child(
-            div()
-              .id("mx-btn-run-here")
-              .flex_none()
-              .px(8)
-              .py(4)
-              .rounded(5)
-              .bg(alpha(this.runHereConfirm ? ORANGE : GREEN, 0.2))
-              .border(1)
-              .border_color(this.runHereConfirm ? ORANGE : GREEN)
-              .text_size(12)
-              .font_weight(600)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                this.runInMatrix(cx);
-              })
-              .child(this.runHereConfirm ? "Confirm [^R]" : "▶ Run [^R]")
+            (() => {
+              const lr = g?.last_run || null;
+              const runOk = lr ? lr.exit_code === 0 : null;
+              const runCol = this.runHereConfirm
+                ? ORANGE
+                : runOk === true
+                  ? GREEN
+                  : runOk === false
+                    ? RED
+                    : CYAN;
+              const runDotCol = this.runHereConfirm
+                ? ORANGE
+                : runOk === true
+                  ? GREEN
+                  : runOk === false
+                    ? RED
+                    : null;
+              return h_flex()
+                .id("mx-btn-run-here")
+                .flex_none()
+                .items_center()
+                .gap(5)
+                .px(8)
+                .py(4)
+                .rounded(5)
+                .bg(alpha(runCol, runOk === false ? 0.24 : 0.18))
+                .border(1)
+                .border_color(runCol)
+                .text_size(12)
+                .font_weight(600)
+                .text_color(WHITE)
+                .cursor_pointer()
+                .on_hover((entering, cx) => {
+                  this.runBtnHovered = entering;
+                  this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", entering);
+                  cx.notify();
+                })
+                .on_mouse_down("left", (_e, cx) => {
+                  this.runInMatrix(cx);
+                })
+                .when(Boolean(runDotCol), el =>
+                  el.child(div().w(7).h(7).flex_none().rounded_full().bg(runDotCol))
+                )
+                .child(this.runHereConfirm ? "Confirm [^R]" : "▶ Run [^R]");
+            })()
           )
           .when(Boolean(this.statusMsg), el =>
             el.child(
@@ -3360,13 +3983,19 @@ export default class MatrixView extends View {
       .child(workspace);
 
     // Always attach lightweight window drag listeners at `matrix-root` (0 idle work when `!this.drag`)
-    // so drags initiated from ANY child view (Palette, Inspector, Canvas, Splitter) NEVER lose capture!
+    // so drags initiated from ANY child view (Palette, Inspector, Canvas, Splitter) NEVER lose capture,
+    // AND Herdr Files drags (`ram.files.drag`) drop cleanly onto `cat` nodes, Inspector, or Canvas!
     root = root
+      .on_mouse_move((ev, _cx) => {
+        this.recordRootOrigin(ev);
+      })
       .on_window_mouse_move((ev, cx) => {
         if (this.drag) this.onStageWindowMove(ev, cx);
+        else this.onExternalFilesMove(ev, cx);
       })
       .on_window_mouse_up("left", (ev, cx) => {
         if (this.drag) this.onStageWindowUp(ev, cx);
+        else this.onExternalFilesUp(ev, cx);
       })
       .on_window_mouse_up("middle", (ev, cx) => {
         if (this.drag) this.onStageWindowUp(ev, cx);

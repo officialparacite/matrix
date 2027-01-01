@@ -386,6 +386,8 @@ pub struct NodeView {
     pub resizable: bool,
     #[serde(default)]
     pub needs_trigger: bool,
+    #[serde(default)]
+    pub unrouted: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -560,6 +562,12 @@ pub struct FlagHint {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PathHint {
+    pub path: String,
+    pub is_dir: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EffectReceipt {
     pub node_id: u32,
     pub node_name: String,
@@ -640,6 +648,8 @@ pub struct SubGridView {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphView {
     pub rev: u64,
+    #[serde(default)]
+    pub data_rev: u64,
     pub session_id: String,
     pub mode: SessionMode,
     pub title: String,

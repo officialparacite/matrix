@@ -55,6 +55,26 @@ export class InspectorView extends View {
       items = this.renderGraphOverview();
     }
 
+    if (h.externalFileDrag?.target?.kind === "inspector") {
+      const t = h.externalFileDrag.target;
+      const firstPath = String(h.externalFileDrag.paths?.[0] || "");
+      const baseName = firstPath.split("/").filter(Boolean).pop() || firstPath;
+      items = [
+        v_flex()
+          .w_full()
+          .flex_none()
+          .p(10)
+          .rounded(8)
+          .bg(alpha(CYAN, 0.22))
+          .border(1.5)
+          .border_color(CYAN)
+          .gap(3)
+          .child(div().text_size(12.5).font_weight(700).text_color(WHITE).child(`📄 Drop path into ${safeText(t.node?.name || "node")}`))
+          .child(div().w_full().truncate().text_size(12).text_color(CYAN).child(safeText(`Sets [${t.field || "paths"}] ← ${baseName}`))),
+        ...items,
+      ];
+    }
+
     if (this.seenScrollSeq !== h.inspScrollSeq) {
       this.seenScrollSeq = h.inspScrollSeq;
       if (h.inspScrollTarget != null && items.length > 0) {
@@ -372,13 +392,15 @@ export class InspectorView extends View {
         .child(
           div()
             .text_size(12)
-            .text_color(byp ? AMBER : DIM)
+            .text_color(byp ? AMBER : node.unrouted ? MUTED : DIM)
             .child(
               byp
                 ? "muted: this module is bypassed (stdin passes straight to stdout in live preview and generated bash)."
-                : node.pin_label
-                  ? `pinned: using snapshot from your terminal block (${safeText(node.pin_label)}) so downstream nodes preview live without re-running.`
-                  : `${eff.label}: ${eff.desc}`
+                : node.unrouted
+                  ? "unrouted: live scratchpad — wire to Out to include in container stdout."
+                  : node.pin_label
+                    ? `pinned: using snapshot from your terminal block (${safeText(node.pin_label)}) so downstream nodes preview live without re-running.`
+                    : `${eff.label}: ${eff.desc}`
             )
         )
     );
@@ -1237,8 +1259,10 @@ export class InspectorView extends View {
     const isMulti = ((node.node_type === "script" || node.node_type === "block") && c.field === "code") || c.widget === "code";
     const rawVal = String(c.value ?? "");
     const displayVal = rawVal || "(click to type)";
+    const isPathWidget = c.widget === "file" || c.widget === "glob";
+    const suggestions = editing && isPathWidget && Array.isArray(h.pathSuggestions) ? h.pathSuggestions : [];
 
-    return v_flex()
+    const fldWrap = v_flex()
       .w_full()
       .gap(5)
       .child(
@@ -1246,6 +1270,9 @@ export class InspectorView extends View {
           .justify_between()
           .child(div().text_size(13).font_weight(600).text_color(MUTED).child(safeText(c.label)))
           .when(c.wired, el => el.child(div().text_size(12).text_color(AMBER).child("wired via port")))
+          .when(!c.wired && isPathWidget, el =>
+            el.child(div().text_size(11).text_color(DIM).child("type or drop from Files"))
+          )
       )
       .child(
         editing
@@ -1297,10 +1324,45 @@ export class InspectorView extends View {
                   placeholder: c.help || c.label,
                   multiLine: isMulti,
                   inline: false,
+                  suggestPaths: isPathWidget,
                 }, cx);
               })
-              .child(truncate(displayVal, 180))
+              .child(safeText(displayVal))
       );
+
+    if (suggestions.length > 0) {
+      const sugBox = v_flex()
+        .w_full()
+        .p(4)
+        .gap(2)
+        .rounded(6)
+        .bg("#07100c")
+        .border(1)
+        .border_color(alpha(CYAN, 0.55));
+      for (let si = 0; si < Math.min(6, suggestions.length); si++) {
+        const sg = suggestions[si];
+        sugBox.child(
+          h_flex()
+            .id(`mx-isug-${node.id}-${si}`)
+            .w_full()
+            .px(8)
+            .py(4.5)
+            .gap(6)
+            .rounded(4)
+            .items_center()
+            .bg(si === 0 ? alpha(CYAN, 0.14) : "#00000000")
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              cx.stop_propagation();
+              h.pickPathSuggestion(sg, cx);
+            })
+            .child(div().flex_none().text_size(11.5).text_color(sg.is_dir ? AMBER : CYAN).child(sg.is_dir ? "📁" : "📄"))
+            .child(div().flex_1().min_w(0).truncate().text_size(12.5).text_color(WHITE).child(safeText(sg.path)))
+        );
+      }
+      fldWrap.child(sugBox);
+    }
+    return fldWrap;
   }
 
   renderSaveAsNodeBox(nodeIds, scriptNodeId) {
@@ -1404,6 +1466,8 @@ export class InspectorView extends View {
     };
 
     const end = Math.min(total, curS + visibleRows);
+    const wrapOn = Boolean(h.inspOutWrap);
+    const copiedFresh = Boolean(h.inspOutCopiedAt && Date.now() - h.inspOutCopiedAt < 1200);
     const box = v_flex()
       .id(`mx-scope-box-${scrollKey}`)
       .relative()
@@ -1426,54 +1490,94 @@ export class InspectorView extends View {
       .child(
         h_flex()
           .w_full()
-          .pr(maxS > 0 ? 12 : 0)
+          .pr(maxS > 0 ? 14 : 0)
           .justify_between()
           .items_center()
           .gap(4)
           .child(div().flex_1().min_w(0).truncate().text_size(11.5).font_weight(700).text_color(titleCol).child(safeText(title)))
-          .when(maxS > 0, el =>
-            el.child(
-              h_flex()
-                .flex_none()
-                .items_center()
-                .gap(3)
-                .child(
-                  div()
-                    .id(`mx-sc-up-${scrollKey}`)
-                    .px(4)
-                    .rounded(3)
-                    .bg(RAISED)
-                    .text_size(10.5)
-                    .text_color(curS > 0 ? CYAN : DIM)
-                    .cursor_pointer()
-                    .on_mouse_down("left", (_e, cx) => {
-                      cx.stop_propagation();
-                      bumpScroll(-5, cx);
-                    })
-                    .child("▲")
-                )
-                .child(
-                  div()
-                    .text_size(10.5)
-                    .text_color(MUTED)
-                    .child(`${curS + 1}–${end}/${total}`)
-                )
-                .child(
-                  div()
-                    .id(`mx-sc-dn-${scrollKey}`)
-                    .px(4)
-                    .rounded(3)
-                    .bg(RAISED)
-                    .text_size(10.5)
-                    .text_color(curS < maxS ? CYAN : DIM)
-                    .cursor_pointer()
-                    .on_mouse_down("left", (_e, cx) => {
-                      cx.stop_propagation();
-                      bumpScroll(5, cx);
-                    })
-                    .child("▼")
-                )
-            )
+          .child(
+            h_flex()
+              .flex_none()
+              .items_center()
+              .gap(3)
+              .child(
+                div()
+                  .id(`mx-sc-wrap-${scrollKey}`)
+                  .px(5)
+                  .py(1)
+                  .rounded(3)
+                  .bg(wrapOn ? alpha(CYAN, 0.22) : RAISED)
+                  .border(1)
+                  .border_color(wrapOn ? CYAN : BORDER_SUBTLE)
+                  .text_size(10)
+                  .font_weight(wrapOn ? 700 : 500)
+                  .text_color(wrapOn ? WHITE : MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    cx.stop_propagation();
+                    h.inspOutWrap = !h.inspOutWrap;
+                    cx.notify();
+                  })
+                  .child(wrapOn ? "↩ Wrap" : "↩")
+              )
+              .child(
+                div()
+                  .id(`mx-sc-cp-${scrollKey}`)
+                  .px(5)
+                  .py(1)
+                  .rounded(3)
+                  .bg(copiedFresh ? alpha(GREEN, 0.24) : RAISED)
+                  .border(1)
+                  .border_color(copiedFresh ? GREEN : BORDER_SUBTLE)
+                  .text_size(10)
+                  .font_weight(copiedFresh ? 700 : 500)
+                  .text_color(copiedFresh ? GREEN : MUTED)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    cx.stop_propagation();
+                    h.copyLinesToClipboard(lines, stamp => { h.inspOutCopiedAt = stamp; }, cx);
+                  })
+                  .child(copiedFresh ? "✓" : "⧉")
+              )
+              .when(maxS > 0, el =>
+                el
+                  .child(
+                    div()
+                      .id(`mx-sc-up-${scrollKey}`)
+                      .px(4)
+                      .rounded(3)
+                      .bg(RAISED)
+                      .text_size(10.5)
+                      .text_color(curS > 0 ? CYAN : DIM)
+                      .cursor_pointer()
+                      .on_mouse_down("left", (_e, cx) => {
+                        cx.stop_propagation();
+                        bumpScroll(-5, cx);
+                      })
+                      .child("▲")
+                  )
+                  .child(
+                    div()
+                      .text_size(10.5)
+                      .text_color(MUTED)
+                      .child(`${curS + 1}–${end}/${total}`)
+                  )
+                  .child(
+                    div()
+                      .id(`mx-sc-dn-${scrollKey}`)
+                      .px(4)
+                      .rounded(3)
+                      .bg(RAISED)
+                      .text_size(10.5)
+                      .text_color(curS < maxS ? CYAN : DIM)
+                      .cursor_pointer()
+                      .on_mouse_down("left", (_e, cx) => {
+                        cx.stop_propagation();
+                        bumpScroll(5, cx);
+                      })
+                      .child("▼")
+                  )
+              )
           )
       );
 
@@ -1483,15 +1587,16 @@ export class InspectorView extends View {
       if (isDiff) {
         lnCol = ln.startsWith("+ ") ? GREEN : ln.startsWith("- ") ? RED : MUTED;
       }
-      box.child(
-        div()
-          .w_full()
-          .pr(maxS > 0 ? 10 : 0)
-          .truncate()
-          .text_size(12.5)
-          .text_color(lnCol)
-          .child(truncate(ln, 48))
-      );
+      // NO artificial 48-char cutoff! Uses full live Inspector width (and soft-wraps when Wrap is ON!)
+      let rowEl = div()
+        .w_full()
+        .min_w(0)
+        .pr(maxS > 0 ? 12 : 0)
+        .text_size(12.5)
+        .text_color(lnCol)
+        .child(safeText(ln || " "));
+      if (!wrapOn) rowEl = rowEl.truncate();
+      box.child(rowEl);
     }
 
     if (maxS > 0) {
@@ -1663,9 +1768,11 @@ export class InspectorView extends View {
 
     const items = [];
 
-    // Prefer Soloed node when Solo (`s`) is active, else explicit `Run Here`, else best live Scope/sink!
+    // Prefer Soloed node when Solo (`s`) is active, else `Out` sink, else `Tap`, else rightmost active node!
     const soloNode = g?.solo_node_id != null ? nodes.find(n => n.id === g.solo_node_id) : null;
-    let monitorNode = soloNode || nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
+    let monitorNode = soloNode
+      || nodes.find(n => n.node_type === "out" && (scopes[n.id] || scopes[String(n.id)])?.out_lines > 0)
+      || nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
     if (!monitorNode) {
       let bestX = -Infinity;
       for (let i = 0; i < nodes.length; i++) {

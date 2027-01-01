@@ -34,13 +34,13 @@ def test_doctor_and_clean_slate_kdl_palette():
 
     cats = json.loads(subprocess.check_output([MATRIX_BIN, "nodes"], text=True))
     factory_ids = [n["node_type"] for c in cats for n in c["nodes"] if n.get("has_factory_default")]
-    assert factory_ids == ["read-file", "probe", "keep-lines"], f"unexpected clean-slate primitives: {factory_ids}"
+    assert factory_ids == ["start", "read-file", "probe", "out", "keep-lines"], f"unexpected clean-slate primitives: {factory_ids}"
     all_vis = {n["node_type"] for c in cats for n in c["nodes"]}
     for hidden in ("command", "script", "block"):
         assert hidden not in all_vis, f"internal node {hidden} leaked into palette"
     tap_pal = next(n for c in cats for n in c["nodes"] if n["node_type"] == "probe")
     assert tap_pal["name"] == "Tap" and tap_pal["resizable"] is True and tap_pal["default_gw"] == 22, tap_pal
-    print("[PASS] doctor & clean-slate KDL primitives palette (cat, grep, Tap + hidden Law-1 fallbacks)")
+    print("[PASS] doctor & clean-slate KDL primitives palette (Start, cat, Tap, Out, grep + hidden fallbacks)")
 
 
 def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
@@ -62,7 +62,7 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
         "start_collapsed": False,
     })
     assert v["bash"] == src, f"Law 1 verbatim failed: {v['bash']!r}"
-    assert [n["node_type"] for n in v["nodes"]] == ["read-file", "keep-lines", "command"]
+    assert [n["node_type"] for n in v["nodes"]] == ["read-file", "keep-lines", "command", "out"], [n["node_type"] for n in v["nodes"]]
     assert v["starter_kdl"] and "layout {" in v["starter_kdl"]
 
     keep_id = v["nodes"][1]["id"]
@@ -123,7 +123,8 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
     kdl_path = os.path.join(tmp, ".matrix", "nodes", "top-upper.kdl")
     assert os.path.isfile(kdl_path), "expected .kdl file on disk"
 
-    # Build fan-out: cat -> grep error -> (grep db AND top-upper)
+    # Build fan-out: cat -> grep error -> (grep db -> Out AND top-upper -> Out2)
+    out1_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
     v = run_cmd(sid2, {
         "op": "drop_node_on_port",
         "node_type": "keep-lines",
@@ -147,7 +148,11 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
     run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "top-upper", "gx": 42, "gy": 14})
     v = run_cmd(sid2, {"op": "get_view"})
     top_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "top-upper")
-    v = run_cmd(sid2, {"op": "connect", "from_node": g1_id, "from_port": "out", "to_node": top_id, "to_port": "in"})
+    run_cmd(sid2, {"op": "connect", "from_node": g1_id, "from_port": "out", "to_node": top_id, "to_port": "in"})
+    run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "out", "gx": 64, "gy": 14})
+    v = run_cmd(sid2, {"op": "get_view"})
+    out2_id = [n["id"] for n in v["nodes"] if n["node_type"] == "out" and n["id"] != out1_id][0]
+    v = run_cmd(sid2, {"op": "connect", "from_node": top_id, "from_port": "out", "to_node": out2_id, "to_port": "stdout"})
 
     emitted = v["bash"]
     assert "mktemp" in emitted and "trap 'rm -f" in emitted, emitted
@@ -207,12 +212,13 @@ def test_tap_resize_wire_telemetry_and_shape_sniffing(tmp):
 
 def test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp):
     sid = f"e2e-bitwig-{os.getpid()}"
-    run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
-
     # 1. Shallow vertical skim pushes vertically, preserving X!
-    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 10, "gy": 10})
-    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "keep-lines", "gx": 10, "gy": 18})
-    a, b = v["nodes"][0], v["nodes"][1]
+    v_init = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
+    out_id = next(n["id"] for n in v_init["nodes"] if n["node_type"] == "out")
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 10, "gy": 16})
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "keep-lines", "gx": 10, "gy": 24})
+    a = next(n for n in v["nodes"] if n["node_type"] == "read-file")
+    b = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
     assert a["gx"] == b["gx"], f"shallow vertical skim scattered horizontally: {a} vs {b}"
 
     # 2. Flush abutment docking + auto-wire + Shift suppress (`auto_wire: False`) + Undo!
@@ -253,6 +259,7 @@ def test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp):
     run_cmd(sid, {"op": "set_field", "node_id": a["id"], "field": "paths", "value": sample})
     run_cmd(sid, {"op": "set_field", "node_id": b["id"], "field": "text", "value": "beta"})
     run_cmd(sid, {"op": "set_field", "node_id": b["id"], "field": "extra_flags", "value": "-n"})
+    run_cmd(sid, {"op": "connect", "from_node": b["id"], "from_port": "out", "to_node": out_id, "to_port": "stdout"})
     v = run_cmd(sid, {"op": "run_in_matrix", "force": False})
     assert v["last_run"]["stdout_lines"] == ["2:beta"], v["last_run"]
 
@@ -264,6 +271,46 @@ def test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp):
     print("[PASS] Auto-Push skim, flush dock, KDL factory reset, Extra flags, Mute & Run-in-Matrix Diff")
 
 
+def test_start_out_routing_ansi_and_paths(tmp):
+    sid = f"e2e-start-out-{os.getpid()}"
+    # Empty scratch opens with Start + Out and empty bash!
+    v = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
+    assert [n["node_type"] for n in v["nodes"]] == ["start", "out"], v["nodes"]
+    assert v["bash"] == "", v["bash"]
+    out1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
+    drev_before_move = v["data_rev"]
+
+    # MoveNode MUST NOT bump data_rev (prevents spurious wire pulse when rearranging nodes!)
+    v_mv = run_cmd(sid, {"op": "move_node", "node_id": out1, "gx": 50, "gy": 4})
+    assert v_mv["data_rev"] == drev_before_move, (v_mv["data_rev"], drev_before_move)
+
+    # ANSI-colored file renders clean text in NodeScope.out_head (no ESC garbage, no 48-char truncation!)
+    ansi_f = os.path.join(tmp, "ls_color.txt")
+    with open(ansi_f, "w") as f:
+        f.write("\x1b[01;34mdrwxr-xr-x\x1b[0m - paracite 31 Dec 05:22 \x1b[36mDesktop_Full_Directory_Name_Verified\x1b[0m\n")
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 22, "gy": 4})
+    c1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "read-file")
+    v = run_cmd(sid, {"op": "set_field", "node_id": c1, "field": "paths", "value": ansi_f})
+    assert v["bash"] == "", f"unrouted cat should be omitted when Out exists: {v['bash']!r}"
+    assert next(n for n in v["nodes"] if n["id"] == c1)["unrouted"] is True
+    v = run_cmd(sid, {"op": "connect", "from_node": c1, "from_port": "out", "to_node": out1, "to_port": "stdout"})
+    assert v["bash"] == f"cat {ansi_f}", v["bash"]
+    out_sc = v["scopes"][str(out1)]
+    assert out_sc["out_head"] == ["drwxr-xr-x - paracite 31 Dec 05:22 Desktop_Full_Directory_Name_Verified"], out_sc
+
+    # `matrix-core paths` suggests files & folders cleanly
+    os.makedirs(os.path.join(tmp, "subdir"), exist_ok=True)
+    with open(os.path.join(tmp, "subdir", "nested.log"), "w") as f:
+        f.write("ok\n")
+    ph = json.loads(subprocess.check_output([MATRIX_BIN, "paths", "--cwd", tmp, "--query", "sub"], text=True))
+    assert any(p["path"] == "subdir/" and p["is_dir"] for p in ph), ph
+    ph2 = json.loads(subprocess.check_output([MATRIX_BIN, "paths", "--cwd", tmp, "--query", "subdir/n"], text=True))
+    assert any(p["path"] == "subdir/nested.log" and not p["is_dir"] for p in ph2), ph2
+
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Start/Out Audio-Out routing, ANSI stripping, data_rev move guard & `matrix-core paths`")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
     try:
@@ -271,6 +318,7 @@ def main():
         test_law1_law2_custom_kdl_and_fanout_real_bash(tmp)
         test_tap_resize_wire_telemetry_and_shape_sniffing(tmp)
         test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp)
+        test_start_out_routing_ansi_and_paths(tmp)
         print("\nALL MATRIX E2E CHECKS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

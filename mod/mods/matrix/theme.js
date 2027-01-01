@@ -93,6 +93,8 @@ export const MATRIX_OPEN_KEY = "matrix.open";
 export const MATRIX_DONE_KEY = "matrix.done";
 export const MATRIX_SCRATCH_KEY = "matrix.scratch";
 export const MATRIX_DRAG_KEY = "ram.matrix.drag";
+export const FILES_DRAG_KEY = "ram.files.drag";
+export const HINT_KEY = "ram.hint";
 export const MATRIX_BAR_KEY = "matrix.bar";
 export const MATRIX_TERM_BLOCKS_KEY = "comet.term.blocks";
 export const KB_TOOK_KEY = "ram.kb.took";
@@ -271,24 +273,77 @@ export function staticPortsForNode(node, side) {
 }
 
 /**
+ * Shared exact port-jack layout metrics used by BOTH `CanvasView.renderNodeCard` AND
+ * `portScreenPos` so wire endpoints and spotlight port rings align dead-center (0px drift!).
+ */
+export function cardPortMetrics(cam) {
+  const z = cam.zoom;
+  const borderW = Math.max(1.5, Math.round(2.5 * z * 2) / 2);
+  const padOuter = Math.max(2, Math.round(7.5 * z));
+  const dotSize = Math.max(4, Math.round((13 * z) / 2) * 2);
+  const headerH = CARD_HEADER_H * z;
+  const footerH = CARD_FOOTER_H * z;
+  return { borderW, padOuter, dotSize, headerH, footerH };
+}
+
+/**
  * Exact screen-space center of a port jack under Bitwig uniform 2D vector scaling.
- * Matches `CanvasView.renderNodeCard` proportions 1:1 at every zoom (15%–300%).
+ * Matches `CanvasView.renderNodeCard` box coordinates 1:1 at every zoom (15%–300%).
  */
 export function portScreenPos(node, portId, side, cam) {
-  const z = cam.zoom;
   const rect = nodeScreenRect(node, cam);
+  const rx = Math.round(rect.x);
+  const ry = Math.round(rect.y);
+  const rw = Math.max(18, Math.round(rect.w));
+  const rh = Math.max(12, Math.round(rect.h));
+  const { borderW, padOuter, dotSize, headerH, footerH } = cardPortMetrics(cam);
   const list = staticPortsForNode(node, side);
   let idx = list.findIndex(p => p.id === portId);
   if (idx < 0) idx = 0;
-  const topInsetH = CARD_TOP_H * z;
-  const headerH = CARD_HEADER_H * z;
-  const footerH = CARD_FOOTER_H * z;
-  const bodyH = Math.max(4, rect.h - topInsetH - headerH - footerH);
+  const bodyTop = ry + borderW + headerH;
+  const bodyH = Math.max(4, rh - 2 * borderW - headerH - footerH);
   const count = Math.max(1, list.length);
-  const y = rect.y + topInsetH + headerH + ((idx + 0.5) / count) * bodyH;
-  const inset = CARD_PORT_INSET * z;
-  const x = side === "in" ? rect.x + inset : rect.x + rect.w - inset;
+  const y = bodyTop + ((idx + 0.5) / count) * bodyH;
+  const x = side === "in"
+    ? rx + borderW + padOuter + dotSize / 2
+    : rx + rw - borderW - padOuter - dotSize / 2;
   return { x, y };
+}
+
+const CTRL_CHAR_RE = /[\x00-\x1f\x7f-\x9f\u2028\u2029]/;
+
+/**
+ * Sanitize paths dropped from Herdr Files: refuse control characters / empty / huge paths.
+ */
+export function sanitizeDroppedPaths(paths) {
+  const accepted = [];
+  let refused = 0;
+  if (!Array.isArray(paths)) return { accepted, refused };
+  for (let i = 0; i < Math.min(16, paths.length); i++) {
+    const raw = String(paths[i] ?? "");
+    if (!raw || raw.length > 4096 || CTRL_CHAR_RE.test(raw)) {
+      refused++;
+      continue;
+    }
+    accepted.push(raw);
+  }
+  return { accepted, refused };
+}
+
+/**
+ * Format a dropped absolute path cleanly relative to `cwd` when inside `cwd`,
+ * or `~/...` when inside `$HOME`, otherwise keep the clean absolute path.
+ */
+export function formatPathForCwd(absPath, cwd) {
+  const p = String(absPath || "").replace(/\/+$/, "") || "/";
+  const base = String(cwd || "").replace(/\/+$/, "");
+  if (base && p.startsWith(base + "/")) {
+    return p.slice(base.length + 1);
+  }
+  const h = String(home?.() || "").replace(/\/+$/, "");
+  if (h && p === h) return "~";
+  if (h && p.startsWith(h + "/")) return "~/" + p.slice(h.length + 1);
+  return p;
 }
 
 export function kindsCompatible(outKind, inKind) {

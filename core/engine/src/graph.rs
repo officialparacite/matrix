@@ -7,7 +7,8 @@
 //!     `_vN=$(...)`), triggers (`&&`/`||`), `For each`, and deterministic subshell stream
 //!     fan-out (`( _m1=$(mktemp); trap 'rm -f "$_m1"' EXIT; ... )`) all round-trip cleanly.
 use crate::nodes::NodeRegistry;
-use crate::protocol::{PortKind, PortMode, WireRole};
+use crate::preview::is_safe_pure_bash;
+use crate::protocol::{NodeEffect, PortKind, PortMode, WireRole};
 use crate::quoting::is_valid_ident;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -180,6 +181,52 @@ impl GraphState {
             && !self.wires.iter().any(|w| w.from_node == nid && w.role == WireRole::Pipe)
     }
 
+    /// Bitwig Audio-Out routing rule:
+    ///   - If the canvas has NO `out` node, returns `None` (all chains emit normally).
+    ///   - If >= 1 `out` node exists, returns `Some(routed)` containing every `out` node,
+    ///     every non-bypassed side-effect sink, and all of their upstream ancestors.
+    ///     Pure nodes outside `routed` remain live for preview/Tap, dim as `unrouted`,
+    ///     and are omitted from emitted Bash so scratch experiments never pollute stdout!
+    pub fn active_routed_nodes(&self, reg: &NodeRegistry) -> Option<HashSet<u32>> {
+        if !self.nodes.iter().any(|n| n.node_type == "out") {
+            return None;
+        }
+        let mut routed = HashSet::new();
+        for n in &self.nodes {
+            let is_sink = if n.node_type == "out" {
+                true
+            } else if n.bypassed || matches!(n.node_type.as_str(), "start" | "probe") {
+                false
+            } else {
+                let eff = reg
+                    .get(&n.node_type)
+                    .map(|r| r.spec.effect)
+                    .unwrap_or(NodeEffect::Unknown);
+                match eff {
+                    NodeEffect::Changes | NodeEffect::Interactive => true,
+                    NodeEffect::Unknown => {
+                        let pure_ov = (n.node_type == "script" || n.node_type == "block")
+                            && n.fields
+                                .get("pure_override")
+                                .and_then(|v| v.as_bool())
+                                .unwrap_or(false);
+                        if pure_ov {
+                            false
+                        } else {
+                            let cmd = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+                            !is_safe_pure_bash(&cmd)
+                        }
+                    }
+                    _ => false,
+                }
+            };
+            if is_sink {
+                routed.extend(self.ancestors_of(n.id));
+            }
+        }
+        Some(routed)
+    }
+
     /// Number of outgoing stream wires from `(node_id, port)` (ignoring transparent leaf Scope taps).
     pub fn out_stream_degree(&self, node_id: u32, port: &str) -> usize {
         self.wires
@@ -311,12 +358,26 @@ impl<'a> BashEmitter<'a> {
     }
 
     fn emit_all(&mut self) -> String {
+        // Bitwig Audio-Out pruning: when >= 1 `Out` node exists on canvas, omit unrouted pure nodes
+        // so scratchpad experiments stay live in preview/Tap without polluting container stdout!
+        let routed = self.graph.active_routed_nodes(self.reg);
+        if let Some(ref keep) = routed {
+            for n in &self.graph.nodes {
+                if !keep.contains(&n.id) {
+                    self.consumed.insert(n.id);
+                }
+            }
+        }
+
         // 1. Find any producer whose output feeds Capture (`arg`/`int`) wires:
         //    - `set-var` nodes with >=1 Capture wire hoist cleanly as `VAR=...` (never `"$(VAR=...)"`!)
         //    - Command streams with >=2 Capture wires hoist once as `_vN=$(...)` so they never execute twice!
         let mut capture_fanout: HashMap<u32, usize> = HashMap::new();
         for w in &self.graph.wires {
-            if w.role == WireRole::Capture {
+            if w.role == WireRole::Capture
+                && !self.consumed.contains(&w.from_node)
+                && !self.consumed.contains(&w.to_node)
+            {
                 *capture_fanout.entry(w.from_node).or_insert(0) += 1;
             }
         }
@@ -324,14 +385,23 @@ impl<'a> BashEmitter<'a> {
         ordered_nodes.sort_by_key(|n| (n.gy, n.gx, n.id));
 
         for n in &ordered_nodes {
+            if self.consumed.contains(&n.id) {
+                continue;
+            }
             let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
             if cap_deg >= 1 && n.node_type == "set-var" {
                 self.ensure_hoisted_var(n.id, &mut HashSet::new());
             }
         }
         for n in &ordered_nodes {
+            if self.consumed.contains(&n.id) {
+                continue;
+            }
             let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
-            if cap_deg >= 2 && n.node_type != "set-var" && !self.consumed.contains(&n.id) && !self.var_names.contains_key(&n.id) {
+            if cap_deg >= 2
+                && !matches!(n.node_type.as_str(), "set-var" | "start" | "out")
+                && !self.var_names.contains_key(&n.id)
+            {
                 let root = self.chain_root(n.id);
                 let expr = self.emit_chain_until(root, Some(n.id), None);
                 self.var_idx += 1;
@@ -344,7 +414,15 @@ impl<'a> BashEmitter<'a> {
         // 2. Identify nodes owned inline by a single Capture wire OR owned as inputs to a Logic gate (`&&` / `||`)
         let mut owned_inline: HashSet<u32> = HashSet::new();
         for n in &ordered_nodes {
-            let outs: Vec<&GraphWire> = self.graph.wires.iter().filter(|w| w.from_node == n.id).collect();
+            if self.consumed.contains(&n.id) {
+                continue;
+            }
+            let outs: Vec<&GraphWire> = self
+                .graph
+                .wires
+                .iter()
+                .filter(|w| w.from_node == n.id && !self.consumed.contains(&w.to_node))
+                .collect();
             if outs.len() == 1 && outs[0].role == WireRole::Capture && n.node_type != "set-var" {
                 owned_inline.insert(n.id);
             }
@@ -371,14 +449,76 @@ impl<'a> BashEmitter<'a> {
         }
 
         let mut stmts = std::mem::take(&mut self.prefix_stmts);
+
+        // 3. When explicit `Out` sink(s) exist, emit each `Out` top-to-bottom by Y position!
+        let mut out_nodes: Vec<&GraphNode> = ordered_nodes
+            .iter()
+            .copied()
+            .filter(|n| n.node_type == "out" && !self.consumed.contains(&n.id))
+            .collect();
+        out_nodes.sort_by_key(|n| (n.gy, n.gx, n.id));
+        for out_n in &out_nodes {
+            self.consumed.insert(out_n.id);
+            let mut in_wires: Vec<&GraphWire> = self
+                .graph
+                .wires
+                .iter()
+                .filter(|w| w.to_node == out_n.id)
+                .collect();
+            // Order ports cleanly: stdout first, then stderr (>&2), then exit
+            in_wires.sort_by_key(|w| {
+                let rank = match w.to_port.as_str() {
+                    "stdout" | "in" => 0,
+                    "stderr" => 1,
+                    "exit" => 2,
+                    _ => 3,
+                };
+                (rank, w.id)
+            });
+            for iw in in_wires {
+                if self.consumed.contains(&iw.from_node) {
+                    continue;
+                }
+                let root = self.chain_root(iw.from_node);
+                if self.consumed.contains(&root) {
+                    continue;
+                }
+                let anc = self.graph.ancestors_of(iw.from_node);
+                let has_fanout = anc
+                    .iter()
+                    .any(|&aid| self.graph.out_stream_degree(aid, "out") >= 2 || self.graph.out_stream_degree(aid, "stdin") >= 2);
+                let mut s = if has_fanout {
+                    self.emit_chain_from(root, None)
+                } else {
+                    self.emit_chain_until(root, Some(iw.from_node), None)
+                };
+                if s.is_empty() {
+                    continue;
+                }
+                if iw.to_port == "stderr" && !s.ends_with(">&2") {
+                    s = format!("{s} >&2");
+                }
+                stmts.push(s);
+            }
+        }
+
+        // 4. Emit any remaining routed roots (e.g. side-effect sinks or graphs without `Out`)
         for n in &ordered_nodes {
-            if self.consumed.contains(&n.id) || owned_inline.contains(&n.id) {
+            if self.consumed.contains(&n.id)
+                || owned_inline.contains(&n.id)
+                || matches!(n.node_type.as_str(), "start" | "out")
+            {
                 continue;
             }
             let is_logic = n.node_type == "and-then" || n.node_type == "or-else";
             let has_in_flow = !is_logic
                 && self.graph.wires.iter().any(|w| {
                     w.to_node == n.id
+                        && !self
+                            .graph
+                            .node(w.from_node)
+                            .map(|fn_node| fn_node.node_type == "start")
+                            .unwrap_or(false)
                         && matches!(w.role, WireRole::Pipe | WireRole::TriggerOk | WireRole::TriggerFail | WireRole::List)
                 });
             if !has_in_flow {
@@ -388,9 +528,9 @@ impl<'a> BashEmitter<'a> {
                 }
             }
         }
-        // Fallback: emit any remaining disconnected nodes deterministically
+        // Fallback: emit any remaining non-bookend routed nodes deterministically
         for n in &ordered_nodes {
-            if !self.consumed.contains(&n.id) {
+            if !self.consumed.contains(&n.id) && !matches!(n.node_type.as_str(), "start" | "out") {
                 let s = self.emit_chain_from(n.id, None);
                 if !s.is_empty() {
                     stmts.push(s);
@@ -477,7 +617,18 @@ impl<'a> BashEmitter<'a> {
         for cw in cap_wires {
             let field = cw.to_port.strip_prefix("arg:").unwrap_or(&cw.to_port).to_string();
             let mode = self.reg.input_port_mode(&n.node_type, &cw.to_port);
-            let expr = if let Some(vname) = self.var_names.get(&cw.from_node).cloned() {
+            let from_is_start = self
+                .graph
+                .node(cw.from_node)
+                .map(|sn| sn.node_type == "start")
+                .unwrap_or(false);
+            let expr = if from_is_start {
+                if cw.from_port == "args" {
+                    "\"$@\"".to_string()
+                } else {
+                    "\"$(cat)\"".to_string()
+                }
+            } else if let Some(vname) = self.var_names.get(&cw.from_node).cloned() {
                 match (mode, is_arith) {
                     (PortMode::Int, true) => format!("${{{vname}:-0}}"),
                     (PortMode::Int, false) => format!("\"$(( ${{{vname}:-0}} ))\""),
@@ -506,7 +657,7 @@ impl<'a> BashEmitter<'a> {
             let skip_stage = self
                 .graph
                 .node(cur)
-                .map(|n| n.node_type == "probe" || n.bypassed)
+                .map(|n| matches!(n.node_type.as_str(), "probe" | "start" | "out") || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
                 let mut cmd = self.render_single_node(cur);
@@ -525,11 +676,27 @@ impl<'a> BashEmitter<'a> {
                 .graph
                 .wires
                 .iter()
-                .filter(|w| w.from_node == cur && w.role == WireRole::Pipe)
+                .filter(|w| {
+                    w.from_node == cur
+                        && w.role == WireRole::Pipe
+                        && !self.graph.is_leaf_probe(w.to_node)
+                })
                 .cloned()
                 .collect();
             if pipe_outs.len() == 1 {
                 cur = pipe_outs[0].to_node;
+            } else if pipe_outs.len() > 1 {
+                if let Some(target) = stop_at {
+                    let anc = self.graph.ancestors_of(target);
+                    if let Some(next_w) = pipe_outs
+                        .iter()
+                        .find(|w| w.to_node == target || anc.contains(&w.to_node))
+                    {
+                        cur = next_w.to_node;
+                        continue;
+                    }
+                }
+                break;
             } else {
                 break;
             }
@@ -547,11 +714,11 @@ impl<'a> BashEmitter<'a> {
                 break;
             }
             self.consumed.insert(cur);
-            // Transparent zero-overhead Scope (`probe`) OR Bitwig-style bypassed module: bridges stdin -> stdout!
+            // Transparent zero-overhead Scope (`probe`), I/O bookend (`start`/`out`), OR bypassed module
             let skip_stage = self
                 .graph
                 .node(cur)
-                .map(|n| n.node_type == "probe" || n.bypassed)
+                .map(|n| matches!(n.node_type.as_str(), "probe" | "start" | "out") || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
                 let is_write_file = self
@@ -623,6 +790,16 @@ impl<'a> BashEmitter<'a> {
             if pipe_outs.len() == 1 {
                 let next_id = pipe_outs[0].to_node;
                 if let Some(nn) = self.graph.node(next_id) {
+                    if nn.node_type == "out" {
+                        self.consumed.insert(next_id);
+                        if pipe_outs[0].to_port == "stderr" && !pipe_parts.is_empty() {
+                            if let Some(last) = pipe_parts.last_mut() {
+                                *last = format!("{last} >&2");
+                            }
+                        }
+                        cur = next_id;
+                        break;
+                    }
                     if nn.node_type == "write-file" && !nn.bypassed && !pipe_parts.is_empty() {
                         // True Unix redirection: `cmd1 | cmd2 > out.txt` (or `>> out.txt`)!
                         self.consumed.insert(next_id);

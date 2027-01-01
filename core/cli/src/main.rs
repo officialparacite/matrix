@@ -11,6 +11,7 @@ use matrix_engine::nodes::NodeRegistry;
 use matrix_engine::ops::{build_view, dispatch_command};
 use matrix_engine::preview::suggest_cli_flags;
 use matrix_engine::protocol::{MatrixCommand, SessionMode};
+use matrix_engine::quoting::suggest_paths;
 use matrix_engine::session::SessionData;
 use matrix_engine::shfmt::{parse_bash_to_graph, shfmt_version};
 use std::io::Read;
@@ -27,6 +28,7 @@ fn main() {
         "parse-line" => run_parse_line(&args[1..]),
         "nodes" => run_nodes(&args[1..]),
         "flags" => run_flags(&args[1..]),
+        "paths" => run_paths(&args[1..]),
         "doctor" => run_doctor(),
         other => Err(format!("unknown subcommand '{other}'")),
     };
@@ -110,6 +112,7 @@ fn run_parse_line(args: &[String]) -> Result<String, String> {
         edited_stage: false,
         pinned_node_id: None,
         rev: 1,
+        data_rev: 1,
         graph,
         undo: Vec::new(),
         redo: Vec::new(),
@@ -138,6 +141,16 @@ fn run_flags(args: &[String]) -> Result<String, String> {
         return Err("usage: matrix-core flags (--node-type TYPE | --cmd BIN) [--query Q]".into());
     };
     let hints = suggest_cli_flags(&bin, &query);
+    serde_json::to_string(&hints).map_err(|e| e.to_string())
+}
+
+fn run_paths(args: &[String]) -> Result<String, String> {
+    let cwd = flag_val(args, "--cwd").unwrap_or_else(|| ".".to_string());
+    let query = flag_val(args, "--query").unwrap_or_default();
+    let limit = flag_val(args, "--limit")
+        .and_then(|s| s.parse::<usize>().ok())
+        .unwrap_or(12);
+    let hints = suggest_paths(&cwd, &query, limit);
     serde_json::to_string(&hints).map_err(|e| e.to_string())
 }
 

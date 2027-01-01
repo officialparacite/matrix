@@ -32,6 +32,7 @@ mod tests {
             edited_stage: false,
             pinned_node_id: None,
             rev: 1,
+            data_rev: 1,
             graph,
             undo: Vec::new(),
             redo: Vec::new(),
@@ -53,13 +54,13 @@ mod tests {
         let (sess, reg) = make_sess("cat a.log | grep -i error", false);
         let view = build_view(&sess, &reg, Vec::new());
 
-        // Visible built-in palette shows ONLY the clean-slate primitives (`cat`, `Tap`, `grep`)!
+        // Visible built-in palette shows ONLY the clean-slate primitives (`Start`, `cat`, `Tap`, `Out`, `grep`)!
         let vis_factory: Vec<&str> = view
             .palette
             .iter()
             .flat_map(|c| c.nodes.iter().filter(|n| n.has_factory_default).map(|n| n.node_type.as_str()))
             .collect();
-        assert_eq!(vis_factory, vec!["read-file", "probe", "keep-lines"]);
+        assert_eq!(vis_factory, vec!["start", "read-file", "probe", "out", "keep-lines"]);
         let cat_ids: Vec<&str> = view.palette.iter().map(|c| c.id.as_str()).collect();
         assert!(cat_ids.contains(&"io") && cat_ids.contains(&"text") && cat_ids.contains(&"yours"));
 
@@ -758,6 +759,179 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
 
         let hints = crate::preview::suggest_cli_flags("grep", "line-number");
         assert!(hints.iter().any(|h| h.flag == "-n"), "hints={hints:?}");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn start_out_bitwig_audio_out_rule_multiple_outs_and_max_one_start() {
+        let sid = format!("test-start-out-{}", std::process::id());
+        // 1. Empty Scratch session auto-places Start + Out and emits empty bash!
+        let v0 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::OpenSession {
+                session_id: sid.clone(),
+                mode: SessionMode::Scratch,
+                cwd: "/tmp".into(),
+                cmd: None,
+                file: None,
+                spool_path: None,
+                edited_stage: false,
+                start_collapsed: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(v0.nodes.iter().filter(|n| n.node_type == "start").count(), 1);
+        assert_eq!(v0.nodes.iter().filter(|n| n.node_type == "out").count(), 1);
+        assert_eq!(v0.bash, "", "empty Start+Out canvas must emit empty bash");
+        let out1_id = v0.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
+        let rev0 = v0.rev;
+        let drev0 = v0.data_rev;
+
+        // 2. Dropping a second `Start` is refused with warning; moving a node bumps `rev` but NOT `data_rev`!
+        let v_dup_start = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "start".into(),
+                gx: 10,
+                gy: 20,
+            },
+        )
+        .unwrap();
+        assert_eq!(v_dup_start.nodes.iter().filter(|n| n.node_type == "start").count(), 1);
+        assert!(!v_dup_start.problems.is_empty());
+
+        let v_mv = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::MoveNode {
+                node_id: out1_id,
+                gx: 48,
+                gy: 4,
+            },
+        )
+        .unwrap();
+        assert!(v_mv.rev > rev0);
+        assert_eq!(v_mv.data_rev, v_dup_start.data_rev, "MoveNode must NOT bump data_rev (prevents spurious wire pulse!)");
+        assert!(v_dup_start.data_rev > drev0);
+
+        // 3. Add two `cat` nodes: wire cat1 -> Out1, leave cat2 UNROUTED!
+        let v_c1 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "read-file".into(),
+                gx: 22,
+                gy: 4,
+            },
+        )
+        .unwrap();
+        let c1_id = v_c1.nodes.last().unwrap().id;
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetField {
+                node_id: c1_id,
+                field: "paths".into(),
+                value: Value::String("first.log".into()),
+            },
+        )
+        .unwrap();
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect {
+                from_node: c1_id,
+                from_port: "out".into(),
+                to_node: out1_id,
+                to_port: "stdout".into(),
+            },
+        )
+        .unwrap();
+        let v_c2 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "read-file".into(),
+                gx: 22,
+                gy: 18,
+            },
+        )
+        .unwrap();
+        let c2_id = v_c2.nodes.last().unwrap().id;
+        let v_unr = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetField {
+                node_id: c2_id,
+                field: "paths".into(),
+                value: Value::String("scratch.log".into()),
+            },
+        )
+        .unwrap();
+        assert_eq!(v_unr.bash, "cat first.log", "unrouted pure node must be omitted when Out exists!");
+        assert!(!v_unr.nodes.iter().find(|n| n.id == c1_id).unwrap().unrouted);
+        assert!(v_unr.nodes.iter().find(|n| n.id == c2_id).unwrap().unrouted);
+
+        // 4. Add a SECOND Out node below Out1 and wire c2 -> Out2.stderr -> top-to-bottom + `>&2`!
+        let v_o2 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "out".into(),
+                gx: 48,
+                gy: 18,
+            },
+        )
+        .unwrap();
+        let out2_id = v_o2.nodes.last().unwrap().id;
+        let v_both = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect {
+                from_node: c2_id,
+                from_port: "out".into(),
+                to_node: out2_id,
+                to_port: "stderr".into(),
+            },
+        )
+        .unwrap();
+        assert_eq!(v_both.bash, "cat first.log\ncat scratch.log >&2");
+        assert!(!v_both.nodes.iter().find(|n| n.id == c2_id).unwrap().unrouted);
+
+        // 5. Opening a terminal Block wires tail cleanly into Out while preserving Law 1 byte-for-byte!
+        let bsid = format!("test-blk-out-{}", std::process::id());
+        let vb = crate::ops::dispatch_command(
+            &bsid,
+            MatrixCommand::OpenSession {
+                session_id: bsid.clone(),
+                mode: SessionMode::Block,
+                cwd: "/tmp".into(),
+                cmd: Some("cat a.log | grep -i error".into()),
+                file: None,
+                spool_path: None,
+                edited_stage: false,
+                start_collapsed: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(vb.bash, "cat a.log | grep -i error");
+        assert!(vb.nodes.iter().any(|n| n.node_type == "out"));
+
+        crate::session::delete_session(&sid);
+        crate::session::delete_session(&bsid);
+    }
+
+    #[test]
+    fn strip_ansi_clean_and_suggest_paths() {
+        let raw = b"\x1b[01;34mdrwxr-xr-x\x1b[0m - user 31 Dec 05:22 \x1b]8;;file:///home/u/Desktop\x07Desktop\x1b]8;;\x07\r\n\tREADME.md\n";
+        let clean = crate::preview::strip_ansi_clean(raw);
+        assert_eq!(clean, "drwxr-xr-x - user 31 Dec 05:22 Desktop\n    README.md\n");
+
+        let tmp = format!("/tmp/matrix-paths-{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(format!("{tmp}/docs")).unwrap();
+        std::fs::write(format!("{tmp}/README.md"), "hi").unwrap();
+        std::fs::write(format!("{tmp}/docs/guide.md"), "hi").unwrap();
+
+        let all = crate::quoting::suggest_paths(&tmp, "", 10);
+        assert!(all.iter().any(|p| p.path == "docs/" && p.is_dir));
+        assert!(all.iter().any(|p| p.path == "README.md" && !p.is_dir));
+        let sub = crate::quoting::suggest_paths(&tmp, "docs/g", 10);
+        assert_eq!(sub.len(), 1);
+        assert_eq!(sub[0].path, "docs/guide.md");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

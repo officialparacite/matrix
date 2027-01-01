@@ -316,6 +316,146 @@ pub fn list_glob_matches(pattern: &str, cwd: &str, max_items: usize) -> Vec<Stri
     matched
 }
 
+/// Fast bounded filesystem path suggester for `file-input` / `glob-input` nodes (`cat`, etc.).
+/// Walks at most 400 entries (skipping `.git`, `target`, `node_modules`), ranking directories
+/// and prefix matches first. Never executes shell commands.
+pub fn suggest_paths(cwd: &str, query: &str, limit: usize) -> Vec<crate::protocol::PathHint> {
+    let lim = limit.clamp(1, 32);
+    let q = query.trim();
+    if has_control_chars(q) {
+        return Vec::new();
+    }
+    let home = std::env::var("HOME").ok();
+    let (base_dir, display_prefix, needle, show_hidden) = if let Some(slash) = q.rfind('/') {
+        let dir_part = &q[..=slash];
+        let leaf = &q[slash + 1..];
+        let resolved = if let Some(rest) = dir_part.strip_prefix("~/") {
+            match &home {
+                Some(h) => std::path::PathBuf::from(format!("{h}/{rest}")),
+                None => std::path::PathBuf::from(dir_part),
+            }
+        } else if dir_part.starts_with('/') {
+            std::path::PathBuf::from(dir_part)
+        } else {
+            Path::new(cwd).join(dir_part)
+        };
+        (resolved, dir_part.to_string(), leaf.to_ascii_lowercase(), leaf.starts_with('.'))
+    } else if q == "~" {
+        match &home {
+            Some(h) => (std::path::PathBuf::from(h), "~/".to_string(), String::new(), false),
+            None => (std::path::PathBuf::from(cwd), String::new(), String::new(), false),
+        }
+    } else {
+        (
+            std::path::PathBuf::from(cwd),
+            String::new(),
+            q.to_ascii_lowercase(),
+            q.starts_with('.'),
+        )
+    };
+
+    let Ok(rd) = std::fs::read_dir(&base_dir) else {
+        return Vec::new();
+    };
+    let mut scored: Vec<(u8, bool, String)> = Vec::new();
+    for entry in rd.flatten().take(400) {
+        let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+            continue;
+        };
+        if name.starts_with('.') && !show_hidden {
+            continue;
+        }
+        if matches!(name.as_str(), ".git" | "target" | "node_modules") && needle.is_empty() {
+            continue;
+        }
+        let low = name.to_ascii_lowercase();
+        let rank = if needle.is_empty() {
+            1
+        } else if low.starts_with(&needle) {
+            0
+        } else if low.contains(&needle) {
+            2
+        } else if is_subseq(&needle, &low) {
+            3
+        } else {
+            continue;
+        };
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        let full = if is_dir {
+            format!("{display_prefix}{name}/")
+        } else {
+            format!("{display_prefix}{name}")
+        };
+        scored.push((rank, !is_dir, full));
+    }
+
+    // If single-token query has few matches in immediate dir, also check 1 level deeper (bounded)!
+    if display_prefix.is_empty() && !needle.is_empty() && scored.len() < lim {
+        if let Ok(rd2) = std::fs::read_dir(&base_dir) {
+            let mut visited = 0usize;
+            for entry in rd2.flatten().take(64) {
+                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
+                    continue;
+                }
+                let Some(dname) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if dname.starts_with('.') || matches!(dname.as_str(), "target" | "node_modules") {
+                    continue;
+                }
+                let Ok(sub) = std::fs::read_dir(entry.path()) else {
+                    continue;
+                };
+                for se in sub.flatten().take(80) {
+                    visited += 1;
+                    if visited > 320 {
+                        break;
+                    }
+                    let Some(sname) = se.file_name().to_str().map(|s| s.to_string()) else {
+                        continue;
+                    };
+                    if sname.starts_with('.') && !show_hidden {
+                        continue;
+                    }
+                    let rel = format!("{dname}/{sname}");
+                    let low = rel.to_ascii_lowercase();
+                    if low.contains(&needle) || is_subseq(&needle, &low) {
+                        let is_dir = se.file_type().map(|t| t.is_dir()).unwrap_or(false);
+                        scored.push((
+                            if low.contains(&needle) { 4 } else { 5 },
+                            !is_dir,
+                            if is_dir { format!("{rel}/") } else { rel },
+                        ));
+                    }
+                }
+                if visited > 320 {
+                    break;
+                }
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)).then(a.2.cmp(&b.2)));
+    scored
+        .into_iter()
+        .take(lim)
+        .map(|(_, not_dir, path)| crate::protocol::PathHint {
+            path,
+            is_dir: !not_dir,
+        })
+        .collect()
+}
+
+fn is_subseq(needle: &str, hay: &str) -> bool {
+    let mut hi = hay.chars();
+    for nc in needle.chars() {
+        if !hi.any(|c| c == nc) {
+            return false;
+        }
+    }
+    true
+}
+
 /// Simple safe glob expansion counter (never runs shell / `$(...)`) for Read/For-each badges.
 /// Handles common `dir/*.ext`, `*.ext`, or single existing file paths.
 pub fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {

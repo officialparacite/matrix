@@ -50,8 +50,35 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             };
 
             let mut problems = Vec::new();
-            let graph = if raw_bash.trim().is_empty() {
-                GraphState::new()
+            let mut graph = if raw_bash.trim().is_empty() {
+                let mut g = GraphState::new();
+                if mode == SessionMode::Scratch && reg.get("start").is_some() && reg.get("out").is_some() {
+                    let sid_n = g.alloc_node_id();
+                    g.nodes.push(GraphNode {
+                        id: sid_n,
+                        node_type: "start".into(),
+                        gx: 2,
+                        gy: 4,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields("start"),
+                        span: None,
+                        bypassed: false,
+                    });
+                    let oid_n = g.alloc_node_id();
+                    g.nodes.push(GraphNode {
+                        id: oid_n,
+                        node_type: "out".into(),
+                        gx: 42,
+                        gy: 4,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields("out"),
+                        span: None,
+                        bypassed: false,
+                    });
+                }
+                g
             } else {
                 match parse_bash_to_graph(&raw_bash, &reg, start_collapsed) {
                     Ok(g) => g,
@@ -84,11 +111,68 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             };
 
             let pinned_node_id = if spool_path.is_some() {
-                // Pin onto the first (leftmost) root node, or tail of the pre-loaded block command!
-                graph.nodes.last().map(|n| n.id)
+                // Pin onto the tail real command node BEFORE attaching the visual Out sink!
+                graph
+                    .nodes
+                    .iter()
+                    .rev()
+                    .find(|n| !matches!(n.node_type.as_str(), "start" | "out" | "probe"))
+                    .map(|n| n.id)
             } else {
                 None
             };
+
+            // On terminal Block open, wire the command chain's tail cleanly into an explicit `Out` sink
+            // (preserving Law 1 `dirty_topology = false` so untouched bash emits byte-for-byte!).
+            if mode == SessionMode::Block
+                && !graph.nodes.is_empty()
+                && reg.get("out").is_some()
+                && !graph.nodes.iter().any(|n| n.node_type == "out")
+            {
+                let tail = graph
+                    .nodes
+                    .iter()
+                    .filter(|n| !matches!(n.node_type.as_str(), "start" | "out" | "probe"))
+                    .filter(|n| {
+                        !graph
+                            .wires
+                            .iter()
+                            .any(|w| w.from_node == n.id && w.role == WireRole::Pipe)
+                    })
+                    .max_by_key(|n| (n.gx, n.id))
+                    .cloned();
+                if let Some(tn) = tail {
+                    let has_out_port = reg
+                        .get(&tn.node_type)
+                        .map(|r| r.spec.ports.outputs.iter().any(|p| p.id == "out"))
+                        .unwrap_or(false);
+                    if has_out_port {
+                        let (tw, _) = node_grid_size(&tn, &reg);
+                        let oid = graph.alloc_node_id();
+                        graph.nodes.push(GraphNode {
+                            id: oid,
+                            node_type: "out".into(),
+                            gx: (tn.gx + tw + 4).clamp(-10000, 10000),
+                            gy: tn.gy,
+                            gw: None,
+                            gh: None,
+                            fields: reg.default_fields("out"),
+                            span: None,
+                            bypassed: false,
+                        });
+                        let wid = graph.alloc_wire_id();
+                        graph.wires.push(GraphWire {
+                            id: wid,
+                            from_node: tn.id,
+                            from_port: "out".into(),
+                            to_node: oid,
+                            to_port: "stdout".into(),
+                            kind: PortKind::Stream,
+                            role: WireRole::Pipe,
+                        });
+                    }
+                }
+            }
 
             let mut sess = SessionData {
                 session_id: sid.clone(),
@@ -100,6 +184,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 edited_stage,
                 pinned_node_id,
                 rev: 1,
+                data_rev: 1,
                 graph,
                 undo: Vec::new(),
                 redo: Vec::new(),
@@ -128,8 +213,18 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             let mut sess = load_session(session_id)?;
             let mut reg = NodeRegistry::load(Some(&sess.cwd));
             let mut problems = Vec::new();
+            let layout_only = matches!(
+                &other,
+                MatrixCommand::GetView
+                    | MatrixCommand::MoveNode { .. }
+                    | MatrixCommand::MoveNodes { .. }
+                    | MatrixCommand::ResizeNode { .. }
+            );
             apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
             sess.rev += 1;
+            if !layout_only {
+                sess.data_rev = sess.data_rev.saturating_add(1);
+            }
             let bash = fold_full_bash(&sess, &reg);
             if !bash.trim().is_empty() {
                 sess.scratch = write_scratch_script(&sess.title, &bash).ok();
@@ -152,6 +247,15 @@ pub fn apply_in_memory(
         MatrixCommand::DropNodeOnCanvas { node_type, gx, gy } => {
             if reg.get(&node_type).is_none() {
                 return Err(format!("unknown node type '{node_type}'"));
+            }
+            if node_type == "start" && sess.graph.nodes.iter().any(|n| n.node_type == "start") {
+                problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: "Only one Start node is allowed per canvas — wire multiple branches from its outputs.".into(),
+                    node_id: None,
+                    help: None,
+                });
+                return Ok(());
             }
             sess.push_undo();
             let nid = sess.graph.alloc_node_id();
@@ -223,6 +327,15 @@ pub fn apply_in_memory(
         } => {
             if reg.get(&node_type).is_none() {
                 return Err(format!("unknown node type '{node_type}'"));
+            }
+            if node_type == "start" && sess.graph.nodes.iter().any(|n| n.node_type == "start") {
+                problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: "Only one Start node is allowed per canvas.".into(),
+                    node_id: None,
+                    help: None,
+                });
+                return Ok(());
             }
             let target = sess
                 .graph
@@ -476,6 +589,15 @@ pub fn apply_in_memory(
                 if reg.get(&nt).is_none() {
                     return Err(format!("unknown node type '{nt}'"));
                 }
+                if nt == "start" && sess.graph.nodes.iter().any(|n| n.node_type == "start") {
+                    problems.push(Diagnostic {
+                        severity: "warn".into(),
+                        message: "Only one Start node is allowed per canvas.".into(),
+                        node_id: None,
+                        help: None,
+                    });
+                    return Ok(());
+                }
                 (nt, None, false)
             } else {
                 return Err("dock_module requires node_id or node_type".into());
@@ -576,7 +698,7 @@ pub fn apply_in_memory(
                 .graph
                 .nodes
                 .iter()
-                .filter(|n| nset.contains(&n.id))
+                .filter(|n| nset.contains(&n.id) && n.node_type != "start")
                 .cloned()
                 .collect();
             if origs.is_empty() {
@@ -2093,7 +2215,23 @@ fn infer_wire_role(
     if from_port == "stderr" {
         return (PortKind::Stderr, WireRole::Stderr);
     }
+    if let Some(fn_node) = graph.node(from_node) {
+        if fn_node.node_type == "start" {
+            if from_port == "args" {
+                return (PortKind::Value, WireRole::Capture);
+            }
+            if from_port == "trigger" {
+                return (PortKind::Trigger, WireRole::TriggerOk);
+            }
+        }
+    }
     if let Some(tn) = graph.node(to_node) {
+        if tn.node_type == "out" {
+            if to_port == "exit" {
+                return (PortKind::Status, WireRole::TriggerOk);
+            }
+            return (PortKind::Stream, WireRole::Pipe);
+        }
         if tn.node_type == "and-then" {
             return (PortKind::Status, WireRole::TriggerOk);
         }
@@ -2208,6 +2346,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
 
     let mut mutating_nodes = Vec::new();
     let mut touched_files = Vec::new();
+    let routed_set = sess.graph.active_routed_nodes(reg);
 
     let nodes: Vec<NodeView> = sess
         .graph
@@ -2449,6 +2588,10 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                     }
                     _ => false,
                 };
+            let unrouted = routed_set
+                .as_ref()
+                .map(|r| !r.contains(&n.id) && !matches!(n.node_type.as_str(), "start" | "out" | "probe"))
+                .unwrap_or(false);
 
             let mut preview_wired_args: HashMap<String, String> = HashMap::new();
             let is_arith = reg.is_arithmetic_node(&n.node_type);
@@ -2584,6 +2727,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
                 layout,
                 resizable,
                 needs_trigger,
+                unrouted,
                 badge,
                 hero_value,
                 pin_label,
@@ -2743,6 +2887,7 @@ pub fn build_view(sess: &SessionData, reg: &NodeRegistry, mut problems: Vec<Diag
 
     GraphView {
         rev: sess.rev,
+        data_rev: sess.data_rev,
         session_id: sess.session_id.clone(),
         mode: sess.mode,
         title: sess.title.clone(),
