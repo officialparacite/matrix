@@ -122,54 +122,81 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 None
             };
 
-            // On terminal Block open, wire the command chain's tail cleanly into an explicit `Out` sink
-            // (preserving Law 1 `dirty_topology = false` so untouched bash emits byte-for-byte!).
-            if mode == SessionMode::Block
-                && !graph.nodes.is_empty()
-                && reg.get("out").is_some()
-                && !graph.nodes.iter().any(|n| n.node_type == "out")
-            {
-                let tail = graph
-                    .nodes
-                    .iter()
-                    .filter(|n| !matches!(n.node_type.as_str(), "start" | "out" | "probe"))
-                    .filter(|n| {
-                        !graph
-                            .wires
-                            .iter()
-                            .any(|w| w.from_node == n.id && w.role == WireRole::Pipe)
-                    })
-                    .max_by_key(|n| (n.gx, n.id))
-                    .cloned();
-                if let Some(tn) = tail {
-                    let has_out_port = reg
-                        .get(&tn.node_type)
-                        .map(|r| r.spec.ports.outputs.iter().any(|p| p.id == "out"))
-                        .unwrap_or(false);
-                    if has_out_port {
-                        let (tw, _) = node_grid_size(&tn, &reg);
-                        let oid = graph.alloc_node_id();
-                        graph.nodes.push(GraphNode {
-                            id: oid,
-                            node_type: "out".into(),
-                            gx: (tn.gx + tw + 4).clamp(-10000, 10000),
-                            gy: tn.gy,
-                            gw: None,
-                            gh: None,
-                            fields: reg.default_fields("out"),
-                            span: None,
-                            bypassed: false,
-                        });
-                        let wid = graph.alloc_wire_id();
-                        graph.wires.push(GraphWire {
-                            id: wid,
-                            from_node: tn.id,
-                            from_port: "out".into(),
-                            to_node: oid,
-                            to_port: "stdout".into(),
-                            kind: PortKind::Stream,
-                            role: WireRole::Pipe,
-                        });
+            // On terminal Block open, place `IN` (inherited cwd/env) on the left AND wire the tail
+            // cleanly into `OUT` on the right (keeping Law 1 `dirty_topology = false` verbatim!).
+            if mode == SessionMode::Block && !graph.nodes.is_empty() {
+                if reg.get("start").is_some() && !graph.nodes.iter().any(|n| n.node_type == "start") {
+                    let min_gx = graph.nodes.iter().map(|n| n.gx).min().unwrap_or(2);
+                    let first_gy = graph
+                        .nodes
+                        .iter()
+                        .min_by_key(|n| (n.gx, n.gy, n.id))
+                        .map(|n| n.gy)
+                        .unwrap_or(4);
+                    // Shift parsed nodes right so `IN` sits neatly at gx = 2 with a 4-cell gap!
+                    let shift_x = (22 - min_gx).max(0);
+                    if shift_x > 0 {
+                        for n in &mut graph.nodes {
+                            n.gx = (n.gx + shift_x).clamp(-10000, 10000);
+                        }
+                    }
+                    let in_gx = (min_gx + shift_x - 20).clamp(-10000, 10000);
+                    let sid_n = graph.alloc_node_id();
+                    graph.nodes.push(GraphNode {
+                        id: sid_n,
+                        node_type: "start".into(),
+                        gx: in_gx,
+                        gy: first_gy,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields("start"),
+                        span: None,
+                        bypassed: false,
+                    });
+                }
+                if reg.get("out").is_some() && !graph.nodes.iter().any(|n| n.node_type == "out") {
+                    let tail = graph
+                        .nodes
+                        .iter()
+                        .filter(|n| !matches!(n.node_type.as_str(), "start" | "out" | "probe"))
+                        .filter(|n| {
+                            !graph
+                                .wires
+                                .iter()
+                                .any(|w| w.from_node == n.id && w.role == WireRole::Pipe)
+                        })
+                        .max_by_key(|n| (n.gx, n.id))
+                        .cloned();
+                    if let Some(tn) = tail {
+                        let has_out_port = reg
+                            .get(&tn.node_type)
+                            .map(|r| r.spec.ports.outputs.iter().any(|p| p.id == "out"))
+                            .unwrap_or(false);
+                        if has_out_port {
+                            let (tw, _) = node_grid_size(&tn, &reg);
+                            let oid = graph.alloc_node_id();
+                            graph.nodes.push(GraphNode {
+                                id: oid,
+                                node_type: "out".into(),
+                                gx: (tn.gx + tw + 4).clamp(-10000, 10000),
+                                gy: tn.gy,
+                                gw: None,
+                                gh: None,
+                                fields: reg.default_fields("out"),
+                                span: None,
+                                bypassed: false,
+                            });
+                            let wid = graph.alloc_wire_id();
+                            graph.wires.push(GraphWire {
+                                id: wid,
+                                from_node: tn.id,
+                                from_port: "out".into(),
+                                to_node: oid,
+                                to_port: "stdout".into(),
+                                kind: PortKind::Stream,
+                                role: WireRole::Pipe,
+                            });
+                        }
                     }
                 }
             }
@@ -251,7 +278,7 @@ pub fn apply_in_memory(
             if node_type == "start" && sess.graph.nodes.iter().any(|n| n.node_type == "start") {
                 problems.push(Diagnostic {
                     severity: "warn".into(),
-                    message: "Only one Start node is allowed per canvas — wire multiple branches from its outputs.".into(),
+                    message: "Only one IN node is allowed per canvas — every node inherits its cwd/env automatically.".into(),
                     node_id: None,
                     help: None,
                 });
@@ -331,7 +358,7 @@ pub fn apply_in_memory(
             if node_type == "start" && sess.graph.nodes.iter().any(|n| n.node_type == "start") {
                 problems.push(Diagnostic {
                     severity: "warn".into(),
-                    message: "Only one Start node is allowed per canvas.".into(),
+                    message: "Only one IN node is allowed per canvas.".into(),
                     node_id: None,
                     help: None,
                 });
@@ -592,7 +619,7 @@ pub fn apply_in_memory(
                 if nt == "start" && sess.graph.nodes.iter().any(|n| n.node_type == "start") {
                     problems.push(Diagnostic {
                         severity: "warn".into(),
-                        message: "Only one Start node is allowed per canvas.".into(),
+                        message: "Only one IN node is allowed per canvas.".into(),
                         node_id: None,
                         help: None,
                     });

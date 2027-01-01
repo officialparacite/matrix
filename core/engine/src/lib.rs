@@ -891,7 +891,7 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         assert_eq!(v_both.bash, "cat first.log\ncat scratch.log >&2");
         assert!(!v_both.nodes.iter().find(|n| n.id == c2_id).unwrap().unrouted);
 
-        // 5. Opening a terminal Block wires tail cleanly into Out while preserving Law 1 byte-for-byte!
+        // 5. Opening a terminal Block places `IN` on left + wires tail into `OUT` on right (Law 1 verbatim!)
         let bsid = format!("test-blk-out-{}", std::process::id());
         let vb = crate::ops::dispatch_command(
             &bsid,
@@ -908,7 +908,8 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         )
         .unwrap();
         assert_eq!(vb.bash, "cat a.log | grep -i error");
-        assert!(vb.nodes.iter().any(|n| n.node_type == "out"));
+        assert!(vb.nodes.iter().any(|n| n.node_type == "start" && n.name == "IN"));
+        assert!(vb.nodes.iter().any(|n| n.node_type == "out" && n.name == "OUT"));
 
         crate::session::delete_session(&sid);
         crate::session::delete_session(&bsid);

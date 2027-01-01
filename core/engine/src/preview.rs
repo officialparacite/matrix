@@ -1048,8 +1048,19 @@ pub fn evaluate_live_preview(
                 }
             }
 
-            // Special Case 0a: `start` (Script Entry) — ready bookend with zero subprocess overhead!
+            // Special Case 0a: `start` (`IN` — inherited cwd/env/stdin/$@) — ready bookend with zero subprocess overhead!
             if n.node_type == "start" {
+                let short_cwd = if let Ok(home) = std::env::var("HOME") {
+                    if cwd == home {
+                        "~".to_string()
+                    } else if let Some(rest) = cwd.strip_prefix(&format!("{home}/")) {
+                        format!("~/{rest}")
+                    } else {
+                        cwd.to_string()
+                    }
+                } else {
+                    cwd.to_string()
+                };
                 scopes.insert(
                     n.id,
                     NodeScope {
@@ -1057,11 +1068,11 @@ pub fn evaluate_live_preview(
                         out_lines: 0,
                         out_bytes: 0,
                         in_head: Vec::new(),
-                        out_head: Vec::new(),
+                        out_head: vec![short_cwd.clone()],
                         stderr_head: Vec::new(),
                         exit_code: Some(0),
                         duration_ms: Some(0),
-                        status_text: "entry · $@ · stdin".into(),
+                        status_text: format!("cwd: {short_cwd}"),
                         pinned: false,
                         lifecycle: "done_ok".into(),
                         scope_mode: "idle".into(),

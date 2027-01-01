@@ -62,7 +62,7 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
         "start_collapsed": False,
     })
     assert v["bash"] == src, f"Law 1 verbatim failed: {v['bash']!r}"
-    assert [n["node_type"] for n in v["nodes"]] == ["read-file", "keep-lines", "command", "out"], [n["node_type"] for n in v["nodes"]]
+    assert [n["node_type"] for n in v["nodes"]] == ["read-file", "keep-lines", "command", "start", "out"], [n["node_type"] for n in v["nodes"]]
     assert v["starter_kdl"] and "layout {" in v["starter_kdl"]
 
     keep_id = v["nodes"][1]["id"]

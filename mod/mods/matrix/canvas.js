@@ -760,7 +760,7 @@ export class CanvasView extends View {
                 .text_size(tagFs)
                 .font_weight(700)
                 .text_color(GREEN)
-                .child("▶ START")
+                .child("▶ IN")
             )
           )
           .when(!isBypassed && !isSoloed && !isGated && !isUnrouted && isOutNode, e2 =>
@@ -884,7 +884,9 @@ export class CanvasView extends View {
     const bodyH = Math.max(20, rect.h - headerH - footerH);
     const centerBody = isTapNode
       ? this.renderTapFaceplate(node, bodyH, cam, scope)
-      : this.renderKdlFaceplate(node, cam, famCol, scope, isBypassed);
+      : isStartNode
+        ? this.renderInFaceplate(cam, scope)
+        : this.renderKdlFaceplate(node, cam, famCol, scope, isBypassed);
 
     const bodyRow = h_flex()
       .flex_1()
@@ -1373,6 +1375,47 @@ export class CanvasView extends View {
       .py(Math.max(2, 6 * z))
       .px(Math.max(1.5, 4 * z))
       .child(screen);
+  }
+
+  /**
+   * Dedicated `IN` faceplate displaying the live inherited `cwd` & environment context
+   * automatically shared by every node on the canvas.
+   */
+  renderInFaceplate(cam, scope) {
+    const z = cam.zoom;
+    const cwdDisplay = scope?.out_head?.[0] || this.host.graph?.cwd || ".";
+    return v_flex()
+      .flex_1()
+      .min_w(0)
+      .h_full()
+      .px(Math.max(2, 7 * z))
+      .py(Math.max(2, 5 * z))
+      .gap(Math.max(1.5, 4 * z))
+      .justify_center()
+      .overflow_hidden()
+      .child(
+        div()
+          .text_size(Math.max(2.2, 10.5 * z))
+          .font_weight(600)
+          .text_color(MUTED)
+          .truncate()
+          .child("Inherited by all nodes")
+      )
+      .child(
+        div()
+          .w_full()
+          .px(Math.max(2, 7 * z))
+          .py(Math.max(1.5, 3.5 * z))
+          .rounded(Math.max(2, 5 * z))
+          .bg("#06100b")
+          .border(Math.max(0.5, 1 * z))
+          .border_color(alpha(GREEN, 0.42))
+          .text_size(Math.max(2.4, 11.5 * z))
+          .font_weight(600)
+          .text_color(GREEN)
+          .truncate()
+          .child(safeText(cwdDisplay))
+      );
   }
 
   /**
