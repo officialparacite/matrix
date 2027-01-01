@@ -12,7 +12,8 @@ import {
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET, SKY,
-  ICON_MATRIX, GRID_UNIT, WIRE_SNAP_RADIUS, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
+  ICON_MATRIX, ICON_MODS, ICON_BASH, ICON_INSPECTOR, ICON_CLOSE, ICON_PLAY,
+  GRID_UNIT, WIRE_SNAP_RADIUS, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
   MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, FILES_DRAG_KEY, HINT_KEY, KB_TOOK_KEY,
   KEY_CONTEXT, KEY_CONTEXT_EDIT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, alpha, clamp, gridSpecForZoom, snapGridUnits,
@@ -87,6 +88,7 @@ export default class MatrixView extends View {
     this.scopeScroll = {};
     this.runHereConfirm = false;
     this.quickAdd = null;
+    this.catEdit = null;
     this.lastEmptyClickAt = 0;
     this.lastEmptyClickPt = null;
     this.deleteModal = null;
@@ -128,6 +130,8 @@ export default class MatrixView extends View {
     try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
     try { this.handle?.release?.(); } catch (_) {}
     try { this.textEdit?.state?.release?.(); } catch (_) {}
+    try { this.quickAdd?.inputState?.release?.(); } catch (_) {}
+    try { this.catEdit?.state?.release?.(); } catch (_) {}
     this.handle = null;
     this.graph = null;
     this.drag = null;
@@ -148,6 +152,7 @@ export default class MatrixView extends View {
     this.pulseRunning = false;
     this.pulsePhase = 0;
     this.quickAdd = null;
+    this.catEdit = null;
     this.deleteModal = null;
     this.closeModal = null;
     this.textEdit = null;
@@ -326,6 +331,7 @@ export default class MatrixView extends View {
     this.sel = { nodeIds: [], wireIds: [] };
     this.drag = null;
     this.quickAdd = null;
+    this.catEdit = null;
     this.deleteModal = null;
     this.closeModal = null;
     this.openedRev = 0;
@@ -864,11 +870,20 @@ export default class MatrixView extends View {
       }
       if (msg.deleteModal) this.deleteModal = msg.deleteModal;
       else if (msg.deleteModal === null) this.deleteModal = null;
+      if (typeof msg.createCategory === "string" && msg.createCategory.trim()) {
+        await this.dispatchCmdAwait({ op: "create_category", name: msg.createCategory.trim() }, cx);
+      }
+      if (msg.renameCategory && typeof msg.renameCategory === "object") {
+        await this.dispatchCmdAwait({ op: "rename_category", id: String(msg.renameCategory.id || ""), name: String(msg.renameCategory.name || "") }, cx);
+      }
+      if (msg.deleteCategory && typeof msg.deleteCategory === "object") {
+        await this.dispatchCmdAwait({ op: "delete_category", id: String(msg.deleteCategory.id || ""), delete_nodes: Boolean(msg.deleteCategory.deleteNodes) }, cx);
+      }
       if (msg.quickAdd === true) {
         this.openQuickAdd(Math.round((this.canvasSize.w || 960) * 0.45), Math.round((this.canvasSize.h || 520) * 0.32), null, cx);
         return;
       } else if (msg.quickAdd === false) {
-        this.quickAdd = null;
+        this.closeQuickAdd(cx);
       }
       this.notifyAll(cx);
       return;
@@ -901,15 +916,7 @@ export default class MatrixView extends View {
 
   requestClose(cx) {
     if (this.hasActiveFloatingEditor()) {
-      const top = this.topFloatingEditor();
-      if (key === "escape" && top) {
-        this.closeFloatingEditor(top.key, cx);
-      } else if (ctrl && key === "s" && top) {
-        this.saveFloatingEditor(top.key, cx, true);
-      } else if (mod.alt && key === "z" && top) {
-        this.toggleFloatingEditorWrap(top.key, cx);
-      }
-      return;
+      this.closeAllFloatingEditors(cx, true);
     }
 
     if (this.textEdit) {
@@ -1005,7 +1012,19 @@ export default class MatrixView extends View {
   // ---- Modal Confirmation Dialog for Custom Node Deletion -------------------
 
   openDeleteModal(nodeType, name, cx) {
-    this.deleteModal = { nodeType, name: name || nodeType };
+    this.deleteModal = { kind: "node", nodeType, name: name || nodeType };
+    this.focusSelf(cx);
+    this.notifyOverlayOnly(cx);
+  }
+
+  requestDeleteCategory(catId, label, count, cx) {
+    if (!catId) return;
+    if (!count || count <= 0) {
+      if (this.activeCat === catId) this.activeCat = "all";
+      this.dispatchCmd({ op: "delete_category", id: catId, delete_nodes: false }, cx);
+      return;
+    }
+    this.deleteModal = { kind: "category", catId, name: label || catId, count };
     this.focusSelf(cx);
     this.notifyOverlayOnly(cx);
   }
@@ -1021,7 +1040,12 @@ export default class MatrixView extends View {
     this.deleteModal = null;
     this.notifyOverlayOnly(cx);
     if (!m) return;
-    this.dispatchCmd({ op: "delete_user_node", node_type: m.nodeType }, cx);
+    if (m.kind === "category") {
+      if (this.activeCat === m.catId) this.activeCat = "all";
+      this.dispatchCmd({ op: "delete_category", id: m.catId, delete_nodes: true }, cx);
+    } else {
+      this.dispatchCmd({ op: "delete_user_node", node_type: m.nodeType }, cx);
+    }
   }
 
   // ---- Palette & Inspector helpers ------------------------------------------
@@ -1030,8 +1054,118 @@ export default class MatrixView extends View {
     this.activeCat = catId;
     this.paletteQuery = "";
     this.paletteScrollX = 0;
+    this.cancelCatEdit(cx, true);
     if (this.textEdit?.kind === "palette_search") this.cancelActiveTextEdit(cx, true);
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+  }
+
+  beginCreateCategory(cx) {
+    this.cancelCatEdit(cx, true);
+    if (this.textEdit) this.cancelActiveTextEdit(cx, true);
+    let st = null;
+    try {
+      st = InputState.new({ value: "", placeholder: "Category name…" });
+    } catch (_) {
+      st = null;
+    }
+    const ce = { mode: "create", catId: null, value: "", state: st, done: false };
+    this.catEdit = ce;
+    if (st) {
+      st.on("change", (_e, c) => {
+        if (this.catEdit !== ce || ce.done) return;
+        try { ce.value = st.value(); } catch (_) {}
+      });
+      st.on("submit", (_e, c) => {
+        if (this.catEdit !== ce || ce.done) return;
+        this.commitCatEdit(c);
+      });
+      st.on("blur", (_e, c) => {
+        c.spawn(async c2 => {
+          await c2.sleep(110);
+          if (!this.alive || ce.done || this.catEdit !== ce) return;
+          this.cancelCatEdit(c2, false);
+        });
+      });
+      try { st.focus(); } catch (_) {}
+    }
+    try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+    cx.notify();
+  }
+
+  beginRenameCategory(catId, currentLabel, cx) {
+    this.cancelCatEdit(cx, true);
+    if (this.textEdit) this.cancelActiveTextEdit(cx, true);
+    let st = null;
+    try {
+      st = InputState.new({ value: String(currentLabel || ""), placeholder: "Rename category…" });
+    } catch (_) {
+      st = null;
+    }
+    const ce = { mode: "rename", catId, value: String(currentLabel || ""), state: st, done: false };
+    this.catEdit = ce;
+    if (st) {
+      st.on("change", (_e, c) => {
+        if (this.catEdit !== ce || ce.done) return;
+        try { ce.value = st.value(); } catch (_) {}
+      });
+      st.on("submit", (_e, c) => {
+        if (this.catEdit !== ce || ce.done) return;
+        this.commitCatEdit(c);
+      });
+      st.on("blur", (_e, c) => {
+        c.spawn(async c2 => {
+          await c2.sleep(140);
+          if (!this.alive || ce.done || this.catEdit !== ce) return;
+          this.cancelCatEdit(c2, false);
+        });
+      });
+      try { st.focus(); } catch (_) {}
+    }
+    try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+    cx.notify();
+  }
+
+  cancelCatEdit(cx, quiet = false) {
+    const ce = this.catEdit;
+    if (!ce) return;
+    ce.done = true;
+    this.catEdit = null;
+    const st = ce.state;
+    ce.state = null;
+    if (st) this.retireEditorState(st, cx);
+    if (!quiet) {
+      this.focusSelf(cx);
+      try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+      cx.notify();
+    }
+  }
+
+  commitCatEdit(cx) {
+    const ce = this.catEdit;
+    if (!ce) return;
+    let val = ce.value;
+    try { if (ce.state) val = ce.state.value(); } catch (_) {}
+    val = String(val || "").trim();
+    ce.done = true;
+    this.catEdit = null;
+    const st = ce.state;
+    ce.state = null;
+    if (st) this.retireEditorState(st, cx);
+    this.focusSelf(cx);
+    if (!val) {
+      try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+      cx.notify();
+      return;
+    }
+    if (ce.mode === "create") {
+      const prevIds = new Set((this.graph?.palette || []).map(c => c.id));
+      this.dispatchCmd({ op: "create_category", name: val }, cx, view => {
+        const added = (view?.palette || []).find(c => c.is_custom && !prevIds.has(c.id));
+        if (added) this.activeCat = added.id;
+      });
+    } else if (ce.mode === "rename" && ce.catId) {
+      this.dispatchCmd({ op: "rename_category", id: ce.catId, name: val }, cx);
+    }
   }
 
   setPaletteQuery(q, cx) {
@@ -1046,8 +1180,18 @@ export default class MatrixView extends View {
     this.inspScrollSeq = (this.inspScrollSeq || 0) + 1;
   }
 
-  openNewKdlMaker(cx) {
-    this.openFloatingEditor(null, { isNew: true, tab: "bash", split: true, keepOthers: false }, cx);
+  openNewKdlMaker(cx, family = null) {
+    const cats = this.graph?.palette || [];
+    const customCat = family
+      ? cats.find(c => c.id === family && c.is_custom)
+      : cats.find(c => c.id === this.activeCat && c.is_custom) || cats.find(c => c.is_custom);
+    this.openFloatingEditor(null, {
+      isNew: true,
+      family: customCat?.id || "yours",
+      tab: "bash",
+      split: true,
+      keepOthers: false,
+    }, cx);
   }
 
   // ---- Floating Resizable Draggable Workbench (`run.sh` | `node.kdl` | `? Help`) ----
@@ -1112,7 +1256,7 @@ export default class MatrixView extends View {
   }
 
   isTextEditing() {
-    return Boolean(this.textEdit || this.hasFocusedFloatingEditor() || this.activePinnedWireSearch());
+    return Boolean(this.textEdit || this.quickAdd || this.catEdit || this.hasFocusedFloatingEditor() || this.activePinnedWireSearch());
   }
 
   topFloatingEditor() {
@@ -1320,7 +1464,7 @@ export default class MatrixView extends View {
     }
 
     if (this.textEdit) this.cancelActiveTextEdit(cx, true);
-    this.quickAdd = null;
+    this.closeQuickAdd(cx);
 
     const cw = Math.max(420, this.canvasSize.w || 960);
     const ch = Math.max(280, this.canvasSize.h || 520);
@@ -1355,13 +1499,15 @@ export default class MatrixView extends View {
     }
 
     const tab = opts.tab || "bash";
+    const newFamily = String(opts.family || "yours");
+    const starterKdl = String(this.graph?.starter_kdl || "").replace(/family="[^"]*"/, `family="${newFamily}"`);
     const ed = {
       key,
       isNew,
       nodeId: hasGridNode ? node.id : null,
       nodeType: isNew ? "my-node" : node.node_type,
       name: isNew ? "New Node" : (node.name || node.node_type),
-      family: isNew ? "yours" : (node.family || "yours"),
+      family: isNew ? newFamily : (node.family || "yours"),
       effect: isNew ? "pure" : (node.effect || "pure"),
       isFactoryOverride: isNew ? false : Boolean(node.is_factory_override),
       hasFactoryDefault: isNew ? false : Boolean(node.has_factory_default),
@@ -1389,7 +1535,7 @@ export default class MatrixView extends View {
         ? (this.graph?.starter_run_sh || "#!/usr/bin/env bash\nset -euo pipefail\ncat\n")
         : (node.run_sh || "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"),
       kdlText: isNew
-        ? (this.graph?.starter_kdl || "")
+        ? starterKdl
         : (node.kdl_source || node.toml_source || ""),
       readmeText: isNew
         ? (this.graph?.starter_readme_md || "# New Custom Node\n")
@@ -2940,30 +3086,6 @@ export default class MatrixView extends View {
     this.liveOutScroll = 0;
     this.stdinScroll = 0;
     this.commitActiveTextEdit(cx);
-    const now = Date.now();
-    if (!additive && this.lastClickNodeId === nodeId && now - this.lastClickAt < 380) {
-      const node = (this.graph?.nodes || []).find(n => n.id === nodeId);
-      if (node?.resizable) {
-        this.lastClickNodeId = null;
-        const isLarge = (node.gw || 22) >= 32 || (node.gh || 13) >= 20;
-        const nextW = isLarge ? 22 : 38;
-        const nextH = isLarge ? 13 : 24;
-        this.dispatchCmd({ op: "resize_node", node_id: nodeId, gw: nextW, gh: nextH }, cx);
-        return;
-      }
-      if (node?.can_split) {
-        this.lastClickNodeId = null;
-        this.dispatchCmd({ op: "split_script", node_id: nodeId }, cx);
-        return;
-      }
-      if (node?.can_dive) {
-        this.lastClickNodeId = null;
-        this.diveSubGrid(nodeId, null, cx);
-        return;
-      }
-    }
-    this.lastClickNodeId = nodeId;
-    this.lastClickAt = now;
 
     if (additive) {
       const has = this.sel.nodeIds.includes(nodeId);
@@ -3529,10 +3651,17 @@ export default class MatrixView extends View {
 
   openQuickAdd(sx, sy, pendingWire, cx) {
     this.commitActiveTextEdit(cx);
+    this.closeQuickAdd(cx, true);
     const wpt = screenToWorld(sx, sy, this.camera);
     const gx = snapGridUnits((wpt.x - 8 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
     const gy = snapGridUnits((wpt.y - 4.5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
-    this.quickAdd = {
+    let inputState = null;
+    try {
+      inputState = InputState.new({ value: "", placeholder: "Search nodes…" });
+    } catch (_) {
+      inputState = null;
+    }
+    const qa = {
       x: sx,
       y: sy,
       gx,
@@ -3540,15 +3669,48 @@ export default class MatrixView extends View {
       query: "",
       selectedIdx: 0,
       pendingWire: pendingWire || null,
+      inputState,
+      closed: false,
     };
-    this.focusSelf(cx);
+    this.quickAdd = qa;
+    if (inputState) {
+      inputState.on("change", (_e, c) => {
+        if (this.quickAdd !== qa || qa.closed) return;
+        let val = "";
+        try { val = inputState.value(); } catch (_) {}
+        qa.query = val;
+        qa.selectedIdx = 0;
+        this.notifyOverlayOnly(c);
+      });
+      inputState.on("submit", (_e, c) => {
+        if (this.quickAdd !== qa || qa.closed) return;
+        const items = this.getQuickAddItems();
+        const pick = items[clamp(qa.selectedIdx || 0, 0, Math.max(0, items.length - 1))];
+        if (pick) this.commitQuickAdd(pick, c);
+        else this.closeQuickAdd(c);
+      });
+      try { inputState.focus(); } catch (_) {}
+      try { cx?.timer?.after?.(20, () => { if (this.alive && this.quickAdd === qa && !qa.closed) { try { inputState.focus(); } catch (_) {} } }); } catch (_) {}
+    } else {
+      this.focusSelf(cx);
+    }
     this.notifyOverlayOnly(cx);
+    cx?.notify?.();
   }
 
-  closeQuickAdd(cx) {
-    if (!this.quickAdd) return;
+  closeQuickAdd(cx, quiet = false) {
+    const qa = this.quickAdd;
+    if (!qa) return;
+    qa.closed = true;
     this.quickAdd = null;
-    this.notifyOverlayOnly(cx);
+    const st = qa.inputState;
+    qa.inputState = null;
+    if (st) this.retireEditorState(st, cx);
+    if (!quiet) {
+      this.focusSelf(cx);
+      this.notifyOverlayOnly(cx);
+      cx?.notify?.();
+    }
   }
 
   getQuickAddItems() {
@@ -3582,7 +3744,8 @@ export default class MatrixView extends View {
   commitQuickAdd(item, cx) {
     const qa = this.quickAdd;
     if (!qa || !item) return;
-    this.quickAdd = null;
+    this.closeQuickAdd(cx, true);
+    this.focusSelf(cx);
     this.notifyOverlayOnly(cx);
     if (qa.pendingWire) {
       const pw = qa.pendingWire;
@@ -4135,6 +4298,7 @@ export default class MatrixView extends View {
       if (wdx * wdx + wdy * wdy >= 16) {
         d.moved = true;
         this.lastClickNodeId = null;
+        this.lastClickAt = 0;
       }
       const sp = this.winToStage(wp);
       d.sx = sp.x;
@@ -5005,19 +5169,62 @@ export default class MatrixView extends View {
 
     const vSep = () => div().w(1).h(18).flex_none().bg(BORDER_SUBTLE);
 
+    const iconToggleBtn = (id, iconPath, active, tip, keyHint, onClick) =>
+      div()
+        .id(id)
+        .w(28)
+        .h(28)
+        .flex_none()
+        .rounded(5)
+        .flex()
+        .items_center()
+        .justify_center()
+        .bg(active ? alpha(CYAN, 0.18) : "#00000000")
+        .border(1)
+        .border_color(active ? CYAN : BORDER_SUBTLE)
+        .cursor_pointer()
+        .on_hover((entering, cx) => {
+          this.setGlobalHint(id, tip, keyHint, entering);
+          if (entering) cx.notify();
+        })
+        .on_mouse_down("left", (e, cx) => {
+          onClick(e, cx);
+        })
+        .child(svg(iconPath).size(14).text_color(active ? CYAN : MUTED));
+
+    const lr = g?.last_run || null;
+    const curDataRev = g?.data_rev ?? g?.rev ?? 0;
+    const lrFresh = Boolean(lr && (lr.data_rev || lr.rev || 0) >= curDataRev);
+    const runOk = lrFresh ? lr.exit_code === 0 : null;
+    const runCol = this.runHereConfirm
+      ? ORANGE
+      : runOk === true
+        ? GREEN
+        : runOk === false
+          ? RED
+          : CYAN;
+    const runDotCol = this.runHereConfirm
+      ? ORANGE
+      : runOk === true
+        ? GREEN
+        : runOk === false
+          ? RED
+          : null;
+
     const header = h_flex()
       .id("mx-header")
       .w_full()
-      .h(48)
+      .h(44)
       .flex_none()
       .px(10)
-      .gap(6)
+      .gap(8)
       .items_center()
       .justify_between()
       .bg(HEADER_BG)
       .border_b(1)
       .border_color(BORDER)
       .child(
+        // LEFT ZONE: Identity + panel toggle icons (Mods, Bash, Inspector)
         h_flex()
           .flex_1()
           .min_w(0)
@@ -5029,32 +5236,32 @@ export default class MatrixView extends View {
               .flex_none()
               .items_center()
               .gap(5)
-              .child(svg(ICON_MATRIX).size(16).text_color(CYAN))
-              .child(div().text_size(14).font_weight(700).text_color(WHITE).child("MATRIX"))
+              .child(svg(ICON_MATRIX).size(15).text_color(CYAN))
+              .child(div().text_size(13.5).font_weight(700).text_color(WHITE).child("MATRIX"))
           )
           .child(
             div()
               .flex_none()
-              .px(7)
-              .py(2.5)
+              .px(6)
+              .py(2)
               .rounded(4)
               .bg(alpha(CYAN, 0.14))
               .border(1)
-              .border_color(alpha(CYAN, 0.38))
-              .text_size(11.5)
+              .border_color(alpha(CYAN, 0.36))
+              .text_size(11)
               .font_weight(600)
               .text_color(CYAN)
               .child(mode === "block" ? `#${this.openReq?.blockId ?? ""}` : "Scratch")
           )
           .child(vSep())
           .child(
-            headerBtn("mx-btn-pal", "▦ Mods", this.paletteOpen, (_e, cx) => {
+            iconToggleBtn("mx-btn-pal", ICON_MODS, this.paletteOpen, "Toggle Mods browser", "Tab", (_e, cx) => {
               this.paletteOpen = !this.paletteOpen;
               this.notifyAll(cx);
             })
           )
           .child(
-            headerBtn("mx-btn-bash", "Bash", this.bashBarOpen, (_e, cx) => {
+            iconToggleBtn("mx-btn-bash", ICON_BASH, this.bashBarOpen, "Toggle Bash input bar", "a", (_e, cx) => {
               this.bashBarOpen = !this.bashBarOpen;
               if (this.bashBarOpen) {
                 this.beginTextEdit({ kind: "bash", value: this.graph?.bash || "", multiLine: false }, cx);
@@ -5064,96 +5271,93 @@ export default class MatrixView extends View {
             })
           )
           .child(
-            (() => {
-              const lr = g?.last_run || null;
-              const curDataRev = g?.data_rev ?? g?.rev ?? 0;
-              const lrFresh = Boolean(lr && (lr.data_rev || lr.rev || 0) >= curDataRev);
-              const runOk = lrFresh ? lr.exit_code === 0 : null;
-              const runCol = this.runHereConfirm
-                ? ORANGE
-                : runOk === true
-                  ? GREEN
-                  : runOk === false
-                    ? RED
-                    : CYAN;
-              const runDotCol = this.runHereConfirm
-                ? ORANGE
-                : runOk === true
-                  ? GREEN
-                  : runOk === false
-                    ? RED
-                    : null;
-              return h_flex()
-                .id("mx-btn-run-here")
-                .flex_none()
-                .items_center()
-                .gap(5)
-                .px(8)
-                .py(4)
-                .rounded(5)
-                .bg(alpha(runCol, runOk === false ? 0.24 : 0.18))
-                .border(1)
-                .border_color(runCol)
-                .text_size(12)
-                .font_weight(600)
-                .text_color(WHITE)
-                .cursor_pointer()
-                .on_hover((entering, cx) => {
-                  this.runBtnHovered = entering;
-                  this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", entering);
-                  cx.notify();
-                })
-                .on_mouse_down("left", (_e, cx) => {
-                  this.runInMatrix(cx);
-                })
-                .when(Boolean(runDotCol), el =>
-                  el.child(div().w(7).h(7).flex_none().rounded_full().bg(runDotCol))
-                )
-                .child(this.runHereConfirm ? "Confirm [^R]" : "▶ Run [^R]");
-            })()
+            iconToggleBtn("mx-btn-insp", ICON_INSPECTOR, this.inspectorOpen, "Toggle Inspector panel", "i", (_e, cx) => {
+              this.inspectorOpen = !this.inspectorOpen;
+              this.notifyAll(cx);
+            })
           )
           .when(Boolean(this.statusMsg), el =>
             el.child(
               div()
                 .flex_1()
                 .min_w(0)
-                .max_w(220)
+                .max_w(200)
                 .truncate()
-                .px(8)
-                .py(2.5)
+                .px(7)
+                .py(2)
                 .rounded(4)
                 .bg(this.statusMsg.err ? alpha(RED, 0.2) : alpha(AMBER, 0.18))
                 .border(1)
                 .border_color(this.statusMsg.err ? RED : AMBER)
-                .text_size(11.5)
+                .text_size(11)
                 .text_color(WHITE)
-                .child(truncate(this.statusMsg.text, 40))
+                .child(truncate(this.statusMsg.text, 36))
             )
           )
       )
       .child(
+        // CENTER ZONE: Transport Run button (always dead center!)
         h_flex()
+          .id("mx-btn-run-here")
           .flex_none()
+          .h(28)
+          .items_center()
+          .gap(6)
+          .px(14)
+          .rounded(6)
+          .bg(alpha(runCol, runOk === false ? 0.26 : 0.18))
+          .border(1)
+          .border_color(runCol)
+          .text_size(12.5)
+          .font_weight(700)
+          .text_color(WHITE)
+          .cursor_pointer()
+          .on_hover((entering, cx) => {
+            this.runBtnHovered = entering;
+            this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", entering);
+            cx.notify();
+          })
+          .on_mouse_down("left", (_e, cx) => {
+            this.runInMatrix(cx);
+          })
+          .when(Boolean(runDotCol), el =>
+            el.child(div().w(7).h(7).flex_none().rounded_full().bg(runDotCol))
+          )
+          .child(svg(ICON_PLAY).size(11).text_color(runCol))
+          .child(this.runHereConfirm ? "Confirm" : "Run")
+      )
+      .child(
+        // RIGHT ZONE: Canvas controls + single crisp Close icon
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .justify_end()
           .items_center()
           .gap(5)
           .child(
             div()
               .id("mx-btn-grid")
               .flex_none()
+              .h(28)
               .px(7)
-              .py(3.5)
-              .rounded(4)
+              .rounded(5)
+              .flex()
+              .items_center()
               .bg(this.showGrid ? INPUT_BG : "#00000000")
               .border(1)
               .border_color(this.showGrid ? BORDER_SUBTLE : DIM)
-              .text_size(11.5)
+              .text_size(11)
               .text_color(this.showGrid ? MUTED : DIM)
               .cursor_pointer()
+              .on_hover((entering, cx) => {
+                this.setGlobalHint("mx-btn-grid", this.showGrid ? "Hide snap grid" : "Show snap grid", "", entering);
+                if (entering) cx.notify();
+              })
               .on_mouse_down("left", (_e, cx) => {
                 this.showGrid = !this.showGrid;
                 this.notifyAll(cx);
               })
-              .child(this.showGrid ? gridSpec.label : "No grid")
+              .child(this.showGrid ? gridSpec.label : "Off")
           )
           .child(
             headerBtn("mx-btn-undo", "↶", false, (_e, cx) => {
@@ -5168,10 +5372,10 @@ export default class MatrixView extends View {
           .child(
             h_flex()
               .flex_none()
+              .h(28)
               .items_center()
               .gap(1)
               .px(5)
-              .py(2.5)
               .rounded(5)
               .bg(INPUT_BG)
               .border(1)
@@ -5184,7 +5388,6 @@ export default class MatrixView extends View {
                   .text_color(MUTED)
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
-                    // Bitwig spec: header +/-/100% zoom anchors to viewport center!
                     this.zoomAt(this.camera.zoom * 0.82, this.canvasSize.w / 2, this.canvasSize.h / 2, cx);
                   })
                   .child("−")
@@ -5217,7 +5420,7 @@ export default class MatrixView extends View {
                 div()
                   .id("mx-zoom-fit")
                   .px(4)
-                  .text_size(11.5)
+                  .text_size(11)
                   .font_weight(600)
                   .text_color(CYAN)
                   .cursor_pointer()
@@ -5230,29 +5433,27 @@ export default class MatrixView extends View {
           )
           .child(vSep())
           .child(
-            headerBtn("mx-btn-insp", "Insp", this.inspectorOpen, (_e, cx) => {
-              this.inspectorOpen = !this.inspectorOpen;
-              this.notifyAll(cx);
-            })
-          )
-          .child(
             div()
               .id("mx-btn-close")
+              .w(28)
+              .h(28)
               .flex_none()
-              .px(9)
-              .py(4)
               .rounded(5)
-              .bg(alpha(CYAN, 0.18))
+              .flex()
+              .items_center()
+              .justify_center()
+              .bg(alpha(CYAN, 0.14))
               .border(1)
-              .border_color(CYAN)
-              .text_size(12)
-              .font_weight(600)
-              .text_color(WHITE)
+              .border_color(alpha(CYAN, 0.7))
               .cursor_pointer()
+              .on_hover((entering, cx) => {
+                this.setGlobalHint("mx-btn-close", "Close Matrix", "Esc", entering);
+                if (entering) cx.notify();
+              })
               .on_mouse_down("left", (_e, cx) => {
                 this.requestClose(cx);
               })
-              .child("Close [Esc]")
+              .child(svg(ICON_CLOSE).size(13).text_color(WHITE))
           )
       );
 
@@ -5627,6 +5828,8 @@ export default class MatrixView extends View {
           this.closeCloseModal(cx);
         } else if (this.deleteModal) {
           this.closeDeleteModal(cx);
+        } else if (this.catEdit) {
+          this.cancelCatEdit(cx);
         } else if (this.quickAdd) {
           this.closeQuickAdd(cx);
         } else if (this.drag) {
@@ -5718,7 +5921,7 @@ export default class MatrixView extends View {
       .child(header)
       .when(this.bashBarOpen, el => el.child(bashBar))
       .when(this.paletteOpen, el =>
-        el.child(div().w_full().h(224).flex_none().child(this.palette))
+        el.child(div().w_full().h(184).flex_none().child(this.palette))
       )
       .when(Boolean(subgridBar), el => el.child(subgridBar))
       .child(workspace);
@@ -5767,14 +5970,17 @@ export default class MatrixView extends View {
 function headerBtn(id, label, active, onClick, disabled = false) {
   return div()
     .id(id)
+    .h(28)
     .flex_none()
     .px(7)
-    .py(4)
     .rounded(5)
+    .flex()
+    .items_center()
+    .justify_center()
     .bg(active ? alpha(CYAN, 0.18) : "#00000000")
     .border(1)
     .border_color(active ? CYAN : BORDER_SUBTLE)
-    .text_size(12)
+    .text_size(12.5)
     .font_weight(active ? 600 : 500)
     .text_color(disabled ? DIM : active ? WHITE : MUTED)
     .cursor_pointer()

@@ -9,9 +9,9 @@ use crate::kdl_nodes::{
     STARTER_RUN_SH,
 };
 use crate::nodes::{
-    delete_user_node, import_node_folder, materialize_node_bundle, port_display_label,
-    reset_factory_node, toml_to_json_pub, write_user_node_bundle, write_user_node_config,
-    NodeRegistry,
+    create_custom_category, delete_custom_category, delete_user_node, import_node_folder,
+    materialize_node_bundle, port_display_label, rename_custom_category, reset_factory_node,
+    toml_to_json_pub, write_user_node_bundle, write_user_node_config, NodeRegistry,
 };
 use crate::preview::{compute_for_each_items, evaluate_live_preview, run_full_graph_in_matrix};
 use crate::protocol::*;
@@ -1651,6 +1651,44 @@ pub fn apply_in_memory(
                         message: msg,
                         node_id: None,
                         help: Some("Only custom user/project .toml nodes on disk can be deleted".into()),
+                    });
+                }
+            }
+        }
+
+        MatrixCommand::CreateCategory { name } => {
+            if let Err(msg) = create_custom_category(&name) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: msg,
+                    node_id: None,
+                    help: Some("Choose a unique non-reserved category name".into()),
+                });
+            }
+        }
+
+        MatrixCommand::RenameCategory { id, name } => {
+            if let Err(msg) = rename_custom_category(&id, &name) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: msg,
+                    node_id: None,
+                    help: Some("Only custom categories can be renamed".into()),
+                });
+            }
+        }
+
+        MatrixCommand::DeleteCategory { id, delete_nodes } => {
+            match delete_custom_category(&id, delete_nodes, Some(&sess.cwd), reg) {
+                Ok(()) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some("Only custom categories can be deleted".into()),
                     });
                 }
             }

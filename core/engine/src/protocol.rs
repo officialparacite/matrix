@@ -310,6 +310,18 @@ pub enum MatrixCommand {
     DeleteUserNode {
         node_type: String,
     },
+    CreateCategory {
+        name: String,
+    },
+    RenameCategory {
+        id: String,
+        name: String,
+    },
+    DeleteCategory {
+        id: String,
+        #[serde(default)]
+        delete_nodes: bool,
+    },
     Undo,
     Redo,
     RunPreview,
@@ -582,6 +594,8 @@ pub struct PaletteNodeView {
 pub struct PaletteCategory {
     pub id: String,
     pub label: String,
+    #[serde(default)]
+    pub is_custom: bool,
     pub nodes: Vec<PaletteNodeView>,
 }
 

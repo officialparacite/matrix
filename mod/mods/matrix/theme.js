@@ -103,6 +103,11 @@ export const KEY_CONTEXT_EDIT = "MatrixTextEdit";
 export const KEYS_BOUND_KEY = "matrix.keysBound.v5";
 
 export const ICON_MATRIX = "mods/matrix/icons/matrix.svg";
+export const ICON_MODS = "mods/matrix/icons/mods.svg";
+export const ICON_BASH = "mods/matrix/icons/bash.svg";
+export const ICON_INSPECTOR = "mods/matrix/icons/inspector.svg";
+export const ICON_CLOSE = "mods/matrix/icons/close.svg";
+export const ICON_PLAY = "mods/matrix/icons/play.svg";
 
 // Global CATALYST UI scale factor (matches `herdr-ram/mods/ram/ui.js` U = 1.25)
 export const U = 1.25;
@@ -156,7 +161,9 @@ export function sigColor(kind) {
 }
 
 export function familyColor(fam) {
-  return FAMILY_COLORS[fam] || CYAN;
+  if (FAMILY_COLORS[fam]) return FAMILY_COLORS[fam];
+  // Custom user categories get a clean distinctive rose/pink accent
+  return PINK;
 }
 
 export function alpha(hex, a) {

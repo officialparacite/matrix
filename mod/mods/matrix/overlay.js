@@ -1366,18 +1366,35 @@ export class OverlayView extends View {
               )
               .child(
                 div()
+                  .id("mx-qa-input")
                   .w_full()
-                  .px(10)
-                  .py(6)
+                  .h(30)
+                  .px(8)
                   .rounded(5)
                   .bg(INPUT_BG)
                   .border(1)
                   .border_color(CYAN)
-                  .text_size(13.5)
-                  .text_color(WHITE)
-                  .whitespace_nowrap()
+                  .flex()
+                  .items_center()
                   .overflow_hidden()
-                  .child(q ? `${safeText(q)}▌` : "Type scope, grep, sed, if, for…▌")
+                  .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                  .on_key_down((ev, cx) => {
+                    const k = String(ev?.key || "").toLowerCase();
+                    if (k === "up" || k === "down" || k === "escape") {
+                      cx.stop_propagation();
+                      h.onKeyDown(ev, cx);
+                    }
+                  })
+                  .child(
+                    quickAdd.inputState
+                      ? Input.new(quickAdd.inputState).w_full().h_full().text_size(13).text_color(WHITE)
+                      : div()
+                          .text_size(13)
+                          .text_color(q ? WHITE : DIM)
+                          .whitespace_nowrap()
+                          .overflow_hidden()
+                          .child(q ? safeText(q) : "Search nodes…")
+                  )
               )
               .child(listEl)
           )
@@ -2201,25 +2218,37 @@ export class OverlayView extends View {
                   .text_size(16.5)
                   .font_weight(700)
                   .text_color(WHITE)
-                  .child(`Delete custom node "${safeText(modal.name)}"?`)
+                  .child(
+                    modal.kind === "category"
+                      ? `Delete category "${safeText(modal.name)}"?`
+                      : `Delete custom node "${safeText(modal.name)}"?`
+                  )
               )
               .child(
                 div()
                   .text_size(13.5)
                   .text_color(MUTED)
-                  .child("This permanently removes the custom node bundle folder from disk. Built-in factory nodes are unaffected.")
+                  .child(
+                    modal.kind === "category"
+                      ? modal.count > 0
+                        ? `This removes the custom category and permanently deletes its ${modal.count} custom node(s) from disk.`
+                        : "This removes the empty custom category from your palette."
+                      : "This permanently removes the custom node bundle folder from disk. Built-in factory nodes are unaffected."
+                  )
               )
-              .child(
-                div()
-                  .px(11)
-                  .py(7)
-                  .rounded(5)
-                  .bg(INPUT_BG)
-                  .border(1)
-                  .border_color(BORDER)
-                  .text_size(12.5)
-                  .text_color(DIM)
-                  .child(`~/.config/matrix/nodes/${safeText(modal.nodeType)}/`)
+              .when(modal.kind !== "category", el =>
+                el.child(
+                  div()
+                    .px(11)
+                    .py(7)
+                    .rounded(5)
+                    .bg(INPUT_BG)
+                    .border(1)
+                    .border_color(BORDER)
+                    .text_size(12.5)
+                    .text_color(DIM)
+                    .child(`~/.config/matrix/nodes/${safeText(modal.nodeType)}/`)
+                )
               )
               .child(
                 h_flex()

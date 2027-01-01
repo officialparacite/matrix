@@ -1195,6 +1195,42 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
         .unwrap();
         assert_eq!(v_gate_start.solo_node_id, None, "IN (start) cannot itself be set as Gate target");
 
+        // Custom categories: create, rename, custom node family preserved, and delete cleanly!
+        let v_cat1 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::CreateCategory { name: "Test Docker Ops".into() },
+        )
+        .unwrap();
+        assert!(v_cat1.problems.is_empty(), "create cat problems: {:?}", v_cat1.problems);
+        let created_cat = v_cat1.palette.iter().find(|c| c.id == "test-docker-ops").expect("custom category created");
+        assert!(created_cat.is_custom);
+        assert_eq!(created_cat.label, "Test Docker Ops");
+
+        let v_cat2 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::RenameCategory {
+                id: "test-docker-ops".into(),
+                name: "Containers".into(),
+            },
+        )
+        .unwrap();
+        assert!(v_cat2.problems.is_empty());
+        assert_eq!(
+            v_cat2.palette.iter().find(|c| c.id == "test-docker-ops").unwrap().label,
+            "Containers"
+        );
+
+        let v_cat3 = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DeleteCategory {
+                id: "test-docker-ops".into(),
+                delete_nodes: false,
+            },
+        )
+        .unwrap();
+        assert!(v_cat3.problems.is_empty());
+        assert!(!v_cat3.palette.iter().any(|c| c.id == "test-docker-ops"));
+
         crate::session::delete_session(&sid);
         let _ = std::fs::remove_dir_all(&tmp);
     }

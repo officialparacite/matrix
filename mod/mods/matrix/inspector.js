@@ -405,12 +405,6 @@ export class InspectorView extends View {
     }
 
     outItems.push(
-      div()
-        .w_full()
-        .flex_none()
-        .text_size(12)
-        .text_color(DIM)
-        .child("Click a chip above to inspect one node · Drag group to move · m mute · Ctrl+D duplicate · Arrows nudge."),
       this.renderSaveAsNodeBox(selNodes.map(n => n.id), null)
     );
     return outItems;
@@ -2116,48 +2110,6 @@ export class InspectorView extends View {
                 el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(MUTED).child(`(${safeText(monitorNode.name)})`))
               )
           )
-          .child(
-            h_flex()
-              .flex_none()
-              .items_center()
-              .gap(5)
-              .child(
-                div()
-                  .id("mx-insp-run-here")
-                  .px(7)
-                  .py(3)
-                  .rounded(4)
-                  .bg(alpha(h.runHereConfirm ? ORANGE : GREEN, 0.2))
-                  .border(1)
-                  .border_color(h.runHereConfirm ? ORANGE : GREEN)
-                  .text_size(11.5)
-                  .font_weight(600)
-                  .text_color(WHITE)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_e, cx) => {
-                    h.runInMatrix(cx);
-                  })
-                  .child(h.runHereConfirm ? "Confirm" : "▶ Run")
-              )
-              .child(
-                div()
-                  .id("mx-insp-drop-scope")
-                  .px(7)
-                  .py(3)
-                  .rounded(4)
-                  .bg(alpha(CYAN, 0.16))
-                  .border(1)
-                  .border_color(alpha(CYAN, 0.5))
-                  .text_size(11.5)
-                  .font_weight(600)
-                  .text_color(CYAN)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_e, cx) => {
-                    h.dropScopeQuick(cx);
-                  })
-                  .child("+ Tap")
-              )
-          )
       );
 
     if (soloNode) {
@@ -2326,8 +2278,8 @@ export class InspectorView extends View {
               useRun
                 ? `Completed with empty stdout (exit ${exitCode}, ${durMs}ms).`
                 : monScope
-                  ? safeText(monScope.status_text || "No stdout yet — click ▶ Run [^R].")
-                  : "Click ▶ Run [^R] to run inside Matrix, or drop a Tap node."
+                  ? safeText(monScope.status_text || "No stdout yet — click Run in the top bar.")
+                  : "Click Run in the top bar to execute."
             )
         );
       }
@@ -2413,24 +2365,6 @@ export class InspectorView extends View {
       }
       items.push(pbox);
     }
-
-    items.push(
-      v_flex()
-        .w_full()
-        .flex_none()
-        .p(12)
-        .rounded(9)
-        .bg(CARD_BG)
-        .border(1)
-        .border_color(BORDER_SUBTLE)
-        .gap(5)
-        .child(div().text_size(12).font_weight(700).text_color(MUTED).child("BITWIG ERGONOMICS"))
-        .child(div().text_size(12).text_color(FG).child("• Double-click canvas / drop wire = Quick-Add"))
-        .child(div().text_size(12).text_color(FG).child("• Drop module onto wire = auto-splice in"))
-        .child(div().text_size(12).text_color(FG).child("• Right-drag wires = knife cutter ✂"))
-        .child(div().text_size(12).text_color(FG).child("• Select group + m = mute · Ctrl+D = dup"))
-        .child(div().text_size(12).text_color(FG).child("• Wheel / Alt+Wheel / Ctrl+Wheel = pan & zoom"))
-    );
 
     return items;
   }

@@ -1,27 +1,35 @@
-// Bitwig-Grid-inspired Module Browser:
-//   - Live command + keyword search bar (`/`)
-//   - Clean 3x3 category grid (including dedicated Logic category: &&, ||)
-//   - Smooth mouse-wheel horizontal scrolling directly over the module shelf!
-//   - Hardware-styled miniature cards with labeled ports + modal delete trigger (`×`)
+// Matrix Module Browser:
+//   - Slim top search bar ("Search nodes") + signal legend
+//   - Left-side fixed-width vertically scrollable Category Sidebar (built-ins + custom categories + `+` add, right-click custom to rename/delete)
+//   - Right-side horizontally wheel-scrollable WYSIWYG node shelf
+//   - Minimal `+ New Node` card at the RIGHT end of custom categories only
 import { View, div } from "gpui-kit";
-import { h_flex, v_flex, Input } from "gpui-base";
+import { h_flex, v_flex, Input, ScrollHandle, Scrollbar } from "gpui-base";
 import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED, PINK,
   GRID_UNIT, MATRIX_TERM_BLOCKS_KEY,
-  sigColor, familyColor, alpha, clamp, uiZoom, EFFECT_META, safeText, truncate,
+  familyColor, alpha, clamp, uiZoom, safeText, truncate,
 } from "./theme.js";
 import { renderUnifiedNodeCard, paletteNodeToCardModel } from "./nodecard.js";
 
-const CARD_W = 216;
-const CARD_MAX_H = 132;
+const CARD_W = 212;
+const NEW_CARD_W = 148;
+const CARD_MAX_H = 128;
 const CARD_GAP = 10;
+const CAT_SIDEBAR_W = 160;
 
 export class PaletteView extends View {
   init(p) {
     this.host = p.host;
     this.shelfW = 700;
+    this.catScroller = ScrollHandle.new();
+  }
+
+  close() {
+    try { this.catScroller?.release(); } catch (_) {}
+    this.catScroller = null;
   }
 
   render() {
@@ -34,6 +42,9 @@ export class PaletteView extends View {
     const termBlocksPkg = shared(MATRIX_TERM_BLOCKS_KEY);
     const termBlocks = Array.isArray(termBlocksPkg?.blocks) ? termBlocksPkg.blocks : [];
 
+    const activeCatObj = cats.find(c => c.id === activeCat) || null;
+    const isCustomActive = Boolean(activeCatObj?.is_custom);
+
     let cards = [];
     let blockCards = [];
     if (activeCat === "blocks" && query.length === 0) {
@@ -45,8 +56,7 @@ export class PaletteView extends View {
           for (let j = 0; j < list.length; j++) cards.push(list[j]);
         }
       } else {
-        const found = cats.find(c => c.id === activeCat);
-        cards = found ? (found.nodes || []) : [];
+        cards = activeCatObj ? (activeCatObj.nodes || []) : [];
       }
       if (query.length > 0) {
         cards = cards.filter(n => matchesQuery(n, query));
@@ -56,19 +66,20 @@ export class PaletteView extends View {
       }
     }
 
-    const showNewKdlCard = !query && (activeCat === "yours" || activeCat === "all");
+    // Only show minimal `+ New Node` card at the RIGHT end of custom categories!
+    const showNewKdlCard = !query && isCustomActive;
     const cardScaleFor = n => {
       const gw = Math.max(14, n.default_gw || 16);
       const gh = Math.max(8, n.default_gh || 9);
-      const z = Math.min(0.68, CARD_MAX_H / (gh * GRID_UNIT));
-      const w = Math.max(168, Math.min(260, Math.round(gw * GRID_UNIT * z)));
-      const h = Math.max(96, Math.round(gh * GRID_UNIT * z));
-      return { z, w, h };
+      const z = Math.min(0.66, CARD_MAX_H / (gh * GRID_UNIT));
+      const w = Math.max(168, Math.min(256, Math.round(gw * GRID_UNIT * z)));
+      const ht = Math.max(96, Math.round(gh * GRID_UNIT * z));
+      return { z, w, h: ht };
     };
     const totalItems = blockCards.length + cards.length + (showNewKdlCard ? 1 : 0);
     let totalContentW = totalItems > 0 ? 20 + Math.max(0, totalItems - 1) * CARD_GAP : 0;
     totalContentW += blockCards.length * CARD_W;
-    if (showNewKdlCard) totalContentW += CARD_W;
+    if (showNewKdlCard) totalContentW += NEW_CARD_W;
     for (let i = 0; i < cards.length; i++) {
       totalContentW += cardScaleFor(cards[i]).w;
     }
@@ -76,12 +87,12 @@ export class PaletteView extends View {
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
     if (scrollX !== (h.paletteScrollX || 0)) h.paletteScrollX = scrollX;
 
-    // Top search + signal legend strip
-    const searchDisplay = h.paletteQuery || "Search primitives or custom .kdl nodes (cat, grep, Tap…)  [/]";
+    // Slim top search bar ("Search nodes") + signal legend
+    const searchDisplay = h.paletteQuery || "Search nodes";
 
     const topStrip = h_flex()
       .w_full()
-      .h(38)
+      .h(34)
       .flex_none()
       .px(10)
       .gap(10)
@@ -95,12 +106,12 @@ export class PaletteView extends View {
           .items_center()
           .gap(6)
           .flex_1()
-          .max_w(520)
+          .max_w(420)
           .child(
             div()
               .id("mx-pal-search")
               .flex_1()
-              .h(26)
+              .h(24)
               .px(9)
               .rounded(5)
               .bg(INPUT_BG)
@@ -118,15 +129,15 @@ export class PaletteView extends View {
                 h.beginTextEdit({
                   kind: "palette_search",
                   value: h.paletteQuery || "",
-                  placeholder: "Search command or primitive…",
+                  placeholder: "Search nodes",
                   multiLine: false,
                 }, cx);
               })
               .child(
                 editingSearch && h.textEdit?.state
-                  ? Input.new(h.textEdit.state).w_full().h_full().text_size(12.5).text_color(WHITE)
+                  ? Input.new(h.textEdit.state).w_full().h_full().text_size(12).text_color(WHITE)
                   : div()
-                      .text_size(12.5)
+                      .text_size(12)
                       .whitespace_nowrap()
                       .overflow_hidden()
                       .text_color(h.paletteQuery ? FG : DIM)
@@ -137,11 +148,11 @@ export class PaletteView extends View {
             el.child(
               div()
                 .id("mx-pal-search-clr")
-                .px(8)
-                .py(3)
+                .px(7)
+                .py(2)
                 .rounded(4)
                 .bg(RAISED)
-                .text_size(12.5)
+                .text_size(12)
                 .text_color(MUTED)
                 .cursor_pointer()
                 .on_mouse_down("left", (_e, cx) => {
@@ -164,89 +175,228 @@ export class PaletteView extends View {
             el.child(
               div()
                 .pl(2)
-                .text_size(11)
+                .text_size(10.5)
                 .text_color(DIM)
                 .child("wheel ↔")
             )
           )
       );
 
-    // Slim full-width single-row horizontal category pill strip (gives full width below to module cards!)
-    const gridItems = [
-      { id: "all", label: "All", count: countAllNodes(cats), color: CYAN },
-      { id: "blocks", label: "Blocks", count: termBlocks.length, color: AMBER },
+    // Left-side fixed-width vertically scrollable Category Sidebar
+    const builtinRows = [
+      { id: "all", label: "All", count: countAllNodes(cats), color: CYAN, isCustom: false },
+      { id: "blocks", label: "Blocks", count: termBlocks.length, color: AMBER, isCustom: false },
     ];
+    const customRows = [];
     for (let i = 0; i < cats.length; i++) {
       const c = cats[i];
       const shortLbl = c.id === "variables" ? "Vars" : c.id === "conditions" ? "Logic" : c.label;
-      gridItems.push({
+      const row = {
         id: c.id,
         label: shortLbl,
         count: (c.nodes || []).length,
         color: familyColor(c.id),
-      });
+        isCustom: Boolean(c.is_custom),
+      };
+      if (row.isCustom) customRows.push(row);
+      else builtinRows.push(row);
     }
 
-    const catBar = h_flex()
-      .id("mx-pal-cats")
-      .w_full()
-      .h(36)
-      .flex_none()
-      .px(10)
-      .gap(6)
-      .items_center()
-      .bg("#0a120e")
-      .border_b(1)
-      .border_color(BORDER_SUBTLE)
-      .overflow_hidden();
-
-    for (let i = 0; i < gridItems.length; i++) {
-      const item = gridItems[i];
+    const catEdit = h.catEdit || null;
+    const catListItems = [];
+    const renderCatRow = item => {
       const selected = !query && activeCat === item.id;
-      catBar.child(
-        h_flex()
-          .id(`mx-cat-${item.id}`)
-          .flex_1()
-          .min_w(0)
+      const isRenaming = Boolean(catEdit && catEdit.mode === "rename" && catEdit.catId === item.id && catEdit.state);
+      if (isRenaming) {
+        return h_flex()
+          .id(`mx-cat-rename-${item.id}`)
+          .w_full()
           .h(26)
-          .px(7)
+          .flex_none()
+          .px(5)
           .gap(4)
           .rounded(5)
           .items_center()
-          .justify_between()
-          .bg(selected ? alpha(item.color, 0.24) : "#111c16")
+          .bg(INPUT_BG)
           .border(1)
-          .border_color(selected ? item.color : BORDER)
-          .cursor_pointer()
-          .on_mouse_down("left", (_e, cx) => {
-            h.setActiveCategory(item.id, cx);
+          .border_color(CYAN)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_key_down((ev, cx) => {
+            if (String(ev?.key || "").toLowerCase() === "escape") {
+              cx.stop_propagation();
+              h.cancelCatEdit(cx);
+            }
           })
+          .child(Input.new(catEdit.state).flex_1().min_w(0).h_full().text_size(11.5).text_color(WHITE))
           .child(
             div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(11.5)
-              .font_weight(selected ? 700 : 600)
-              .text_color(selected ? WHITE : FG)
-              .child(item.label)
-          )
-          .child(
-            div()
+              .id(`mx-cat-del-${item.id}`)
               .flex_none()
-              .px(5)
-              .py(0.5)
-              .rounded(4)
-              .bg(selected ? alpha(item.color, 0.25) : INPUT_BG)
-              .text_size(10.5)
+              .px(4)
+              .py(1)
+              .rounded(3)
+              .bg(alpha(RED, 0.22))
+              .text_size(11)
               .font_weight(700)
-              .text_color(selected ? WHITE : MUTED)
-              .child(String(item.count))
-          )
+              .text_color(RED)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                cx.stop_propagation();
+                h.cancelCatEdit(cx, true);
+                h.requestDeleteCategory(item.id, item.label, item.count, cx);
+              })
+              .child("×")
+          );
+      }
+
+      let rowEl = h_flex()
+        .id(`mx-cat-${item.id}`)
+        .w_full()
+        .h(26)
+        .flex_none()
+        .px(7)
+        .gap(5)
+        .rounded(5)
+        .items_center()
+        .justify_between()
+        .bg(selected ? alpha(item.color, 0.24) : "#111c16")
+        .border(1)
+        .border_color(selected ? item.color : BORDER_SUBTLE)
+        .overflow_hidden()
+        .cursor_pointer()
+        .on_mouse_down("left", (_e, cx) => {
+          h.setActiveCategory(item.id, cx);
+        })
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .truncate()
+            .text_size(11.5)
+            .font_weight(selected ? 700 : 500)
+            .text_color(selected ? WHITE : FG)
+            .child(safeText(item.label))
+        )
+        .child(
+          div()
+            .flex_none()
+            .min_w(20)
+            .px(4.5)
+            .py(0.5)
+            .rounded(4)
+            .bg(selected ? alpha(item.color, 0.25) : INPUT_BG)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(10)
+            .font_weight(700)
+            .text_color(selected ? WHITE : MUTED)
+            .child(String(item.count))
+        );
+
+      if (item.isCustom) {
+        rowEl = rowEl
+          .on_mouse_down("right", (ev, cx) => {
+            cx.stop_propagation();
+            h.beginRenameCategory(item.id, item.label, cx);
+          })
+          .on_hover((entering, cx) => {
+            h.setGlobalHint(`mx-cat-hint-${item.id}`, `Right-click "${item.label}" to rename or delete`, "rmb", entering);
+            if (entering) cx.notify();
+          });
+      }
+      return rowEl;
+    };
+
+    for (let i = 0; i < builtinRows.length; i++) {
+      catListItems.push(renderCatRow(builtinRows[i]));
+    }
+    catListItems.push(
+      div().w_full().h(1).flex_none().my(2).bg(BORDER_SUBTLE)
+    );
+    for (let i = 0; i < customRows.length; i++) {
+      catListItems.push(renderCatRow(customRows[i]));
+    }
+
+    if (catEdit && catEdit.mode === "create" && catEdit.state) {
+      catListItems.push(
+        h_flex()
+          .id("mx-cat-new-input")
+          .w_full()
+          .h(26)
+          .flex_none()
+          .px(6)
+          .rounded(5)
+          .items_center()
+          .bg(INPUT_BG)
+          .border(1)
+          .border_color(PINK)
+          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+          .on_key_down((ev, cx) => {
+            if (String(ev?.key || "").toLowerCase() === "escape") {
+              cx.stop_propagation();
+              h.cancelCatEdit(cx);
+            }
+          })
+          .child(Input.new(catEdit.state).w_full().h_full().text_size(11.5).text_color(WHITE))
+      );
+    } else {
+      catListItems.push(
+        h_flex()
+          .id("mx-cat-add-btn")
+          .w_full()
+          .h(26)
+          .flex_none()
+          .px(7)
+          .gap(5)
+          .rounded(5)
+          .items_center()
+          .justify_center()
+          .bg(alpha(PINK, 0.08))
+          .border(1)
+          .border_color(alpha(PINK, 0.42))
+          .cursor_pointer()
+          .on_hover((entering, cx) => {
+            h.setGlobalHint("mx-cat-add", "Add custom node category", "+", entering);
+            if (entering) cx.notify();
+          })
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            h.beginCreateCategory(cx);
+          })
+          .child(div().text_size(12.5).font_weight(700).text_color(PINK).child("+"))
+          .child(div().text_size(11).font_weight(600).text_color(MUTED).child("Category"))
       );
     }
 
-    // Horizontally wheel-scrollable full-width shelf (100% WYSIWYG scaled cards!)
+    const catSidebar = v_flex()
+      .relative()
+      .w(CAT_SIDEBAR_W)
+      .h_full()
+      .flex_none()
+      .bg("#0a120e")
+      .border_r(1)
+      .border_color(BORDER)
+      .child(
+        v_flex()
+          .id("mx-pal-cats-scroll")
+          .size_full()
+          .min_h(0)
+          .p(6)
+          .pr(10)
+          .gap(4)
+          .overflow_y_scroll()
+          .track_scroll(this.catScroller)
+          .children(catListItems)
+      )
+      .child(
+        Scrollbar.vertical("mx-pal-cats-scroll")
+          .mode("hover")
+          .absolute()
+          .inset_0()
+      );
+
+    // Horizontally wheel-scrollable WYSIWYG node shelf (with `+ New Node` ONLY on right of custom categories!)
     const track = h_flex()
       .absolute()
       .left(Math.round(10 - scrollX))
@@ -258,14 +408,11 @@ export class PaletteView extends View {
     for (let i = 0; i < blockCards.length; i++) {
       track.child(this.renderTermBlockCard(blockCards[i]));
     }
-    if (showNewKdlCard && activeCat === "yours") {
-      track.child(this.renderNewKdlMakerCard());
-    }
     for (let i = 0; i < cards.length; i++) {
       track.child(this.renderMiniCard(cards[i], cardScaleFor(cards[i])));
     }
-    if (showNewKdlCard && activeCat === "all") {
-      track.child(this.renderNewKdlMakerCard());
+    if (showNewKdlCard) {
+      track.child(this.renderNewKdlMakerCard(activeCat));
     }
 
     const shelf = div()
@@ -282,7 +429,6 @@ export class PaletteView extends View {
         cx.stop_propagation();
         const dx = Number(ev?.delta?.x ?? 0);
         const dy = Number(ev?.delta?.y ?? 0);
-        // Bitwig rule: vertical mouse wheel over module shelf translates cleanly to horizontal scroll!
         const raw = Math.abs(dx) > Math.abs(dy) ? -dx : -dy;
         if (raw === 0 || maxScrollX <= 0) return;
         const step = Math.abs(raw) < 6 ? raw * 52 : raw * 1.4;
@@ -299,20 +445,19 @@ export class PaletteView extends View {
           .px(16)
           .child(
             div()
-              .text_size(13.5)
+              .text_size(13)
               .text_color(MUTED)
               .child(
                 activeCat === "blocks"
-                  ? "Run any command in the terminal to pull its Block here as a draggable Sub-Grid node."
+                  ? "Run any command in the terminal to pull its Block here."
                   : query
-                    ? `No modules matching "${safeText(h.paletteQuery)}" — try cat, echo, grep, sed, sort, head, var=, if, for, while, find.`
-                    : "No modules in this category."
+                    ? `No nodes matching "${safeText(h.paletteQuery)}".`
+                    : "No nodes in this category."
               )
           )
       );
     } else {
       shelf.child(track);
-      // Subtle bottom scroll indicator bar when shelf overflows
       if (maxScrollX > 0) {
         const trackW = Math.max(80, this.shelfW - 20);
         const thumbW = Math.max(36, Math.round((this.shelfW / totalContentW) * trackW));
@@ -340,6 +485,14 @@ export class PaletteView extends View {
       }
     }
 
+    const bodyRow = h_flex()
+      .flex_1()
+      .w_full()
+      .min_h(0)
+      .overflow_hidden()
+      .child(catSidebar)
+      .child(shelf);
+
     return v_flex()
       .id("mx-palette")
       .w_full()
@@ -349,62 +502,30 @@ export class PaletteView extends View {
       .border_color(BORDER)
       .overflow_hidden()
       .child(topStrip)
-      .child(catBar)
-      .child(shelf);
+      .child(bodyRow);
   }
 
-  renderNewKdlMakerCard() {
+  renderNewKdlMakerCard(familyId) {
     const h = this.host;
     return v_flex()
       .id("mx-pal-new-kdl")
-      .w(CARD_W)
-      .h(122)
+      .w(NEW_CARD_W)
+      .h(116)
       .flex_none()
       .rounded(9)
-      .bg(alpha(PINK, 0.08))
-      .border(2)
-      .border_color(alpha(PINK, 0.72))
-      .p(9)
-      .gap(4)
-      .justify_between()
-      .overflow_hidden()
+      .bg(alpha(PINK, 0.07))
+      .border(1.5)
+      .border_color(alpha(PINK, 0.65))
+      .items_center()
+      .justify_center()
+      .gap(6)
       .cursor_pointer()
       .on_mouse_down("left", (_ev, cx) => {
         cx.stop_propagation();
-        h.openNewKdlMaker(cx);
+        h.openNewKdlMaker(cx, familyId);
       })
-      .child(
-        h_flex()
-          .items_center()
-          .justify_between()
-          .child(div().text_size(14).font_weight(700).text_color(WHITE).child("+ New Node"))
-          .child(
-            div()
-              .px(6)
-              .py(1)
-              .rounded(4)
-              .bg(alpha(PINK, 0.22))
-              .text_size(10.5)
-              .font_weight(700)
-              .text_color(PINK)
-              .child("sh+kdl")
-          )
-      )
-      .child(
-        div()
-          .text_size(11.5)
-          .text_color(MUTED)
-          .child("Folder bundle: run.sh + node.kdl")
-      )
-      .child(
-        div()
-          .w_full()
-          .truncate()
-          .text_size(10.5)
-          .font_weight(600)
-          .text_color(PINK)
-          .child("✎ workbench · $EDITOR · .matrix_env.sh →")
-      );
+      .child(div().text_size(22).font_weight(500).text_color(PINK).child("+"))
+      .child(div().text_size(12.5).font_weight(600).text_color(WHITE).child("New Node"));
   }
 
   renderTermBlockCard(tb) {
@@ -415,7 +536,7 @@ export class PaletteView extends View {
     return v_flex()
       .id(`mx-pal-blk-${tb.id}`)
       .w(CARD_W)
-      .h(122)
+      .h(118)
       .flex_none()
       .rounded(9)
       .bg(CARD_BG)
@@ -498,6 +619,7 @@ export class PaletteView extends View {
             div()
               .flex_none()
               .text_size(11)
+              .font_weight(600)
               .text_color(AMBER)
               .child(`${tb.total_lines || 0} ln`)
           )
@@ -507,9 +629,9 @@ export class PaletteView extends View {
   renderMiniCard(node, dims) {
     const h = this.host;
     const cardModel = paletteNodeToCardModel(node);
-    const z = dims?.z ?? 0.68;
+    const z = dims?.z ?? 0.66;
     const w = dims?.w ?? CARD_W;
-    const height = dims?.h ?? 122;
+    const height = dims?.h ?? 118;
     return renderUnifiedNodeCard({
       host: h,
       node: cardModel,
@@ -521,26 +643,20 @@ export class PaletteView extends View {
   }
 }
 
-function legendDot(col, label) {
+function legendDot(col, text) {
   return h_flex()
     .items_center()
-    .gap(5)
-    .child(div().w(8).h(8).rounded_full().bg(col))
-    .child(div().text_size(12).text_color(MUTED).child(label));
+    .gap(4)
+    .child(div().w(7).h(7).rounded_full().bg(col))
+    .child(div().text_size(11).text_color(MUTED).child(text));
 }
 
-function matchesQuery(node, q) {
-  const hay = [
-    node.name,
-    node.node_type,
-    node.summary,
-    node.cmd_hint,
-    node.family,
-    ...(node.words || []),
-  ]
-    .join(" ")
-    .toLowerCase();
-  return hay.includes(q);
+function shortDir(cwd) {
+  if (!cwd) return "~";
+  const h = home() || "";
+  const s = h && cwd.startsWith(h) ? `~${cwd.slice(h.length)}` : cwd;
+  const parts = s.split("/").filter(Boolean);
+  return parts.length <= 2 ? s : `…/${parts.slice(-2).join("/")}`;
 }
 
 function countAllNodes(cats) {
@@ -549,10 +665,14 @@ function countAllNodes(cats) {
   return n;
 }
 
-function shortDir(p) {
-  const s = String(p || "");
-  const h = home?.() || "";
-  if (h && s === h) return "~";
-  if (h && s.startsWith(h + "/")) return "~" + s.slice(h.length);
-  return s;
+function matchesQuery(n, q) {
+  const hay = [
+    n.name || "",
+    n.node_type || "",
+    n.summary || "",
+    n.cmd_hint || "",
+    n.family || "",
+    ...(n.words || []),
+  ].join(" ").toLowerCase();
+  return hay.includes(q);
 }

@@ -79,18 +79,226 @@ pub fn is_factory_node_id(id: &str) -> bool {
     FACTORY_BUNDLES.iter().any(|&(fid, _, _, _)| fid == id)
 }
 
-pub fn normalize_family(fam: &str) -> &'static str {
-    match fam {
-        "io" | "sources" => "io",
-        "text" | "filters" | "math" => "text",
-        "variables" | "vars" => "variables",
-        "conditions" | "logic" => "conditions",
-        "loops" | "flow" => "loops",
-        "files" => "files",
-        "shell" | "structure" => "shell",
-        "yours" => "yours",
-        _ => "yours",
+pub const BUILTIN_CATEGORIES: &[(&str, &str)] = &[
+    ("io", "I/O"),
+    ("text", "Text"),
+    ("variables", "Variables"),
+    ("conditions", "Conditions"),
+    ("loops", "Loops"),
+    ("files", "Files"),
+    ("shell", "Shell"),
+];
+
+pub fn is_builtin_family(id: &str) -> bool {
+    BUILTIN_CATEGORIES.iter().any(|&(cid, _)| cid == id)
+}
+
+pub fn sanitize_category_id(raw: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in raw.trim().chars() {
+        let lower = ch.to_ascii_lowercase();
+        if lower.is_ascii_alphanumeric() {
+            out.push(lower);
+            prev_dash = false;
+        } else if (ch == '-' || ch == '_' || ch == ' ') && !prev_dash && !out.is_empty() {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 32 {
+            break;
+        }
     }
+    out.trim_matches('-').to_string()
+}
+
+pub fn normalize_family(fam: &str) -> String {
+    let low = fam.trim().to_ascii_lowercase();
+    match low.as_str() {
+        "io" | "sources" => "io".to_string(),
+        "text" | "filters" | "math" => "text".to_string(),
+        "variables" | "vars" => "variables".to_string(),
+        "conditions" | "logic" => "conditions".to_string(),
+        "loops" | "flow" => "loops".to_string(),
+        "files" => "files".to_string(),
+        "shell" | "structure" => "shell".to_string(),
+        _ => {
+            let clean = sanitize_category_id(&low);
+            if clean.is_empty() || clean == "all" || clean == "blocks" {
+                "yours".to_string()
+            } else {
+                clean
+            }
+        }
+    }
+}
+
+pub fn title_case_slug(slug: &str) -> String {
+    slug.split('-')
+        .filter(|s| !s.is_empty())
+        .map(|part| {
+            let mut chars = part.chars();
+            match chars.next() {
+                Some(first) => format!("{}{}", first.to_ascii_uppercase(), chars.as_str()),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CustomCategoryEntry {
+    pub id: String,
+    pub label: String,
+}
+
+const MAX_CUSTOM_CATEGORIES: usize = 64;
+
+pub fn user_categories_path() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("matrix").join("categories.json"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".config").join("matrix").join("categories.json"))
+}
+
+pub fn load_custom_categories() -> Vec<CustomCategoryEntry> {
+    let Some(path) = user_categories_path() else {
+        return vec![CustomCategoryEntry {
+            id: "yours".into(),
+            label: "Yours".into(),
+        }];
+    };
+    if !path.exists() {
+        return vec![CustomCategoryEntry {
+            id: "yours".into(),
+            label: "Yours".into(),
+        }];
+    }
+    let Ok(raw) = std::fs::read_to_string(&path) else {
+        return Vec::new();
+    };
+    let Ok(entries) = serde_json::from_str::<Vec<CustomCategoryEntry>>(&raw) else {
+        return Vec::new();
+    };
+    let mut seen = std::collections::HashSet::new();
+    let mut out = Vec::new();
+    for e in entries.into_iter().take(MAX_CUSTOM_CATEGORIES) {
+        let id = sanitize_category_id(&e.id);
+        let label = e.label.trim().chars().take(40).collect::<String>();
+        if id.is_empty()
+            || id == "all"
+            || id == "blocks"
+            || is_builtin_family(&id)
+            || label.is_empty()
+            || !seen.insert(id.clone())
+        {
+            continue;
+        }
+        out.push(CustomCategoryEntry { id, label });
+    }
+    out
+}
+
+pub fn save_custom_categories(entries: &[CustomCategoryEntry]) -> Result<(), String> {
+    let path = user_categories_path().ok_or("cannot locate ~/.config/matrix/categories.json")?;
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    }
+    let bounded: Vec<&CustomCategoryEntry> = entries.iter().take(MAX_CUSTOM_CATEGORIES).collect();
+    let json = serde_json::to_string_pretty(&bounded).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension("json.tmp");
+    std::fs::write(&tmp, json).map_err(|e| format!("write categories failed: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("rename categories failed: {e}"))?;
+    Ok(())
+}
+
+pub fn create_custom_category(name: &str) -> Result<CustomCategoryEntry, String> {
+    let label: String = name.trim().chars().take(40).collect();
+    if label.is_empty() {
+        return Err("Category name cannot be empty".into());
+    }
+    let base_id = sanitize_category_id(&label);
+    if base_id.is_empty()
+        || base_id == "all"
+        || base_id == "blocks"
+        || is_builtin_family(&base_id)
+    {
+        return Err(format!("'{label}' is reserved for a built-in category"));
+    }
+    let mut cats = load_custom_categories();
+    if cats.len() >= MAX_CUSTOM_CATEGORIES {
+        return Err(format!("Maximum {MAX_CUSTOM_CATEGORIES} custom categories reached"));
+    }
+    let mut id = base_id.clone();
+    let mut suffix = 2usize;
+    while cats.iter().any(|c| c.id == id) {
+        id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+    let entry = CustomCategoryEntry { id, label };
+    cats.push(entry.clone());
+    save_custom_categories(&cats)?;
+    Ok(entry)
+}
+
+pub fn rename_custom_category(id: &str, new_name: &str) -> Result<CustomCategoryEntry, String> {
+    let cid = sanitize_category_id(id);
+    if cid.is_empty() || is_builtin_family(&cid) || cid == "all" || cid == "blocks" {
+        return Err("Only custom categories can be renamed".into());
+    }
+    let label: String = new_name.trim().chars().take(40).collect();
+    if label.is_empty() {
+        return Err("Category name cannot be empty".into());
+    }
+    let mut cats = load_custom_categories();
+    if let Some(existing) = cats.iter_mut().find(|c| c.id == cid) {
+        existing.label = label.clone();
+    } else {
+        if cats.len() >= MAX_CUSTOM_CATEGORIES {
+            return Err(format!("Maximum {MAX_CUSTOM_CATEGORIES} custom categories reached"));
+        }
+        cats.push(CustomCategoryEntry {
+            id: cid.clone(),
+            label: label.clone(),
+        });
+    }
+    save_custom_categories(&cats)?;
+    Ok(CustomCategoryEntry { id: cid, label })
+}
+
+pub fn delete_custom_category(
+    id: &str,
+    delete_nodes: bool,
+    project_cwd: Option<&str>,
+    reg: &NodeRegistry,
+) -> Result<(), String> {
+    let cid = sanitize_category_id(id);
+    if cid.is_empty() || is_builtin_family(&cid) || cid == "all" || cid == "blocks" {
+        return Err("Only custom categories can be deleted".into());
+    }
+    let members: Vec<String> = reg
+        .all()
+        .filter(|r| r.spec.visible && r.spec.family == cid && !r.has_factory_default)
+        .map(|r| r.spec.id.clone())
+        .collect();
+    if !members.is_empty() && !delete_nodes {
+        return Err(format!(
+            "Category '{cid}' still contains {} node(s); confirm deletion to remove them",
+            members.len()
+        ));
+    }
+    for mid in members {
+        let _ = delete_user_node(&mid, project_cwd);
+    }
+    let mut cats = load_custom_categories();
+    cats.retain(|c| c.id != cid);
+    save_custom_categories(&cats)?;
+    Ok(())
 }
 
 pub fn port_display_label(id: &str) -> String {
@@ -104,16 +312,7 @@ pub fn port_display_label(id: &str) -> String {
     }
 }
 
-pub const CATEGORY_GRID: &[(&str, &str)] = &[
-    ("io", "I/O"),
-    ("text", "Text"),
-    ("variables", "Variables"),
-    ("conditions", "Conditions"),
-    ("loops", "Loops"),
-    ("files", "Files"),
-    ("shell", "Shell"),
-    ("yours", "Yours"),
-];
+pub const CATEGORY_GRID: &[(&str, &str)] = BUILTIN_CATEGORIES;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortSpec {
@@ -1259,13 +1458,10 @@ impl NodeRegistry {
     }
 
     pub fn to_palette_views(&self) -> Vec<PaletteCategory> {
-        CATEGORY_GRID
-            .iter()
-            .filter_map(|&(cid, label)| {
-                let nodes: Vec<PaletteNodeView> = self
-                    .all()
-                    .filter(|r| r.spec.visible && r.spec.family == cid && r.spec.id != "block")
-                    .map(|r| {
+        let build_nodes = |cid: &str| -> Vec<PaletteNodeView> {
+            self.all()
+                .filter(|r| r.spec.visible && r.spec.family == cid && r.spec.id != "block")
+                .map(|r| {
                         let mini_widget = if r.spec.ui.frame {
                             "frame"
                         } else if matches!(r.spec.ui.display.as_deref(), Some("tap") | Some("scope")) {
@@ -1473,18 +1669,49 @@ impl NodeRegistry {
                             toml_source: r.source.clone(),
                         }
                     })
-                    .collect();
-                if cid == "yours" || !nodes.is_empty() {
-                    Some(PaletteCategory {
-                        id: cid.to_string(),
-                        label: label.to_string(),
-                        nodes,
-                    })
-                } else {
-                    None
-                }
-            })
-            .collect()
+                    .collect()
+        };
+
+        let mut out: Vec<PaletteCategory> = Vec::new();
+        for &(cid, label) in BUILTIN_CATEGORIES {
+            let nodes = build_nodes(cid);
+            if !nodes.is_empty() {
+                out.push(PaletteCategory {
+                    id: cid.to_string(),
+                    label: label.to_string(),
+                    is_custom: false,
+                    nodes,
+                });
+            }
+        }
+
+        let mut custom_entries = load_custom_categories();
+        let mut seen_custom: std::collections::HashSet<String> =
+            custom_entries.iter().map(|c| c.id.clone()).collect();
+        // Auto-discover any custom `family="..."` declared in user `node.kdl` files!
+        for r in self.all() {
+            if !r.spec.visible || r.spec.id == "block" {
+                continue;
+            }
+            let fam = r.spec.family.as_str();
+            if !is_builtin_family(fam) && seen_custom.insert(fam.to_string()) {
+                custom_entries.push(CustomCategoryEntry {
+                    id: fam.to_string(),
+                    label: title_case_slug(fam),
+                });
+            }
+        }
+
+        for ce in custom_entries.into_iter().take(MAX_CUSTOM_CATEGORIES) {
+            let nodes = build_nodes(&ce.id);
+            out.push(PaletteCategory {
+                id: ce.id,
+                label: ce.label,
+                is_custom: true,
+                nodes,
+            });
+        }
+        out
     }
 }
 
