@@ -65,6 +65,7 @@ export default class MatrixView extends View {
     this.hoveredScrollbar = null;
     this.pinnedWires = new Map();
     this.nvimEd = null;
+    this.nvimLaunching = false;
     this.expandedSections = new Set();
     this.externalFileDrag = null;
     this.pathSuggestions = [];
@@ -203,7 +204,14 @@ export default class MatrixView extends View {
         if (!this.alive || !cmd) break;
         if (cmd === "focus") {
           this.syncFromOpenShared(c);
-          this.focusSelf(c);
+          this.syncNvimTabVisibility();
+          // Don't steal focus away from the live embedded Neovim floating window!
+          if (!this.nvimEd || this.nvimEd.closed || this.nvimEd.hiddenByTab) {
+            this.focusSelf(c);
+          } else {
+            this.publishHintBar();
+            c?.notify?.();
+          }
         } else if (typeof cmd === "string" && cmd.startsWith("ipc:")) {
           await this.handleIpc(cmd.slice(4), c);
         }
@@ -560,13 +568,30 @@ export default class MatrixView extends View {
         await this.toggleNvimSplitAwait(cx);
       } else if (msg.op === "toggle_fullscreen") {
         await this.toggleNvimFullscreenAwait(cx);
+      } else if (msg.op === "resize") {
+        await this.resizeNvimOverlayAwait(Number(msg.width), Number(msg.height), Boolean(msg.done), cx);
+      } else if (msg.op === "send_keys" && typeof msg.keys === "string" && this.nvimEd && !this.nvimEd.closed) {
+        try {
+          await exec("nvim", ["--server", this.nvimEd.sock, "--remote-send", msg.keys], { timeout: 1500 });
+          if (cx?.sleep) await cx.sleep(160);
+          await this.refreshNvimDirtyStateAwait(this.nvimEd);
+        } catch (_) {}
       } else if (msg.op === "close") {
-        await this.closeNvimEditorAwait(cx, false);
+        await this.requestCloseNvimEditorAwait(cx);
+      } else if (msg.op === "close_save") {
+        await this.closeNvimEditorAwait(cx, { save: true, quiet: false });
+      } else if (msg.op === "close_discard") {
+        await this.closeNvimEditorAwait(cx, { save: false, discardNew: true, quiet: false });
+      } else if (msg.op === "cancel_close") {
+        if (this.nvimEd && !this.nvimEd.closed) {
+          this.nvimEd.confirmClose = false;
+          this.syncNvimState();
+        }
       } else if (msg.op === "open") {
         if (msg.newNode === true) {
           const cats = this.graph?.palette || [];
-          const customCat = cats.find(c => c.id === (msg.family || this.activeCat) && c.is_custom) || cats.find(c => c.is_custom);
-          await this.openNvimEditorAwait(null, { isNew: true, family: customCat?.id || "yours", tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
+          const targetCat = cats.find(c => c.id === (msg.family || this.activeCat) && !c.locked) || cats.find(c => !c.locked);
+          await this.openNvimEditorAwait(null, { isNew: true, family: targetCat?.id || "yours", tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
         } else if (msg.nodeId != null) {
           const node = (this.graph?.nodes || []).find(n => n.id === Number(msg.nodeId));
           if (node) await this.openNvimEditorAwait(node, { tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
@@ -581,6 +606,11 @@ export default class MatrixView extends View {
           tab: ed.tab,
           split: Boolean(ed.split),
           fullscreen: Boolean(ed.fullscreen),
+          dirty: Boolean(ed.dirty),
+          confirmClose: Boolean(ed.confirmClose),
+          hiddenByTab: Boolean(ed.hiddenByTab),
+          width: ed.width,
+          height: ed.height,
           tid: ed.tid,
           overlayId: ed.overlayId,
           dir: ed.paths?.dir || null,
@@ -917,8 +947,8 @@ export default class MatrixView extends View {
           await this.closeNvimEditorAwait(cx, false);
         } else if (fe.newNode === true) {
           const cats = this.graph?.palette || [];
-          const customCat = cats.find(c => c.id === this.activeCat && c.is_custom) || cats.find(c => c.is_custom);
-          await this.openNvimEditorAwait(null, { isNew: true, family: customCat?.id || "yours", tab: fe.tab || "bash" }, cx);
+          const targetCat = cats.find(c => c.id === this.activeCat && !c.locked) || cats.find(c => !c.locked);
+          await this.openNvimEditorAwait(null, { isNew: true, family: targetCat?.id || "yours", tab: fe.tab || "bash" }, cx);
         } else if (fe.nodeId != null) {
           const node = (this.graph?.nodes || []).find(n => n.id === Number(fe.nodeId));
           if (node) {
@@ -1450,14 +1480,26 @@ export default class MatrixView extends View {
     return `my-node-${Date.now() % 10000}`;
   }
 
+  activeHerdrTabId() {
+    try {
+      const sp = (spaces() || []).find(s => s.active);
+      const tb = (sp?.tabs || []).find(t => t.active);
+      return tb?.id ? String(tb.id) : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
   openNvimOverlayWindow(ed) {
     const isFull = Boolean(ed.fullscreen);
     const isSplit = Boolean(ed.split);
+    const w = clamp(Math.round(Number(ed.width) || (isSplit ? 1040 : 740)), 460, 1680);
+    const h = clamp(Math.round(Number(ed.height) || (isSplit ? 620 : 490)), 300, 980);
     return openOverlay({
       kind: "window",
       key: isFull ? "matrix-nvim-full" : isSplit ? "matrix-nvim-split" : "matrix-nvim-float",
-      width: isFull ? 0.96 : isSplit ? 0.84 : 740,
-      height: isFull ? 0.94 : isSplit ? 0.72 : 490,
+      width: isFull ? 0.96 : w,
+      height: isFull ? 0.94 : h,
       layout: {
         type: "column",
         children: [
@@ -1469,8 +1511,8 @@ export default class MatrixView extends View {
     });
   }
 
-  reattachNvimOverlay(ed) {
-    if (!ed || ed.closed) return;
+  async reattachNvimOverlayAwait(ed, cx = null) {
+    if (!ed || ed.closed || ed.hiddenByTab) return;
     ed.isTogglingFullscreen = true;
     const oldOv = ed.overlayId;
     try {
@@ -1479,7 +1521,33 @@ export default class MatrixView extends View {
     try {
       ed.overlayId = this.openNvimOverlayWindow(ed);
     } catch (_) {}
+    this.syncNvimState();
+    if (cx?.sleep) await cx.sleep(60);
     ed.isTogglingFullscreen = false;
+  }
+
+  async readNvimStateFileAwait(ed) {
+    if (!ed || ed.closed || !ed.stateFile) return null;
+    try {
+      const res = await exec("cat", [ed.stateFile], { timeout: 600 });
+      if (res?.code !== 0) return null;
+      const parts = String(res.stdout || "").trim().split(/\s+/);
+      if (parts.length < 2) return null;
+      return { dirty: parts[0] === "1", saveSeq: Number(parts[1]) || 0 };
+    } catch (_) {
+      return null;
+    }
+  }
+
+  async refreshNvimDirtyStateAwait(ed) {
+    if (!ed || ed.closed) return false;
+    const st = await this.readNvimStateFileAwait(ed);
+    if (!st || ed.closed) return Boolean(ed.dirty);
+    const changed = Boolean(ed.dirty) !== st.dirty;
+    ed.dirty = st.dirty;
+    if (!st.dirty && ed.confirmClose) ed.confirmClose = false;
+    if (changed) this.syncNvimState();
+    return st.dirty;
   }
 
   syncNvimState() {
@@ -1506,12 +1574,18 @@ export default class MatrixView extends View {
         tab: ed.tab || "bash",
         split: Boolean(ed.split),
         fullscreen: Boolean(ed.fullscreen),
+        dirty: Boolean(ed.dirty),
+        confirmClose: Boolean(ed.confirmClose),
+        width: ed.width,
+        height: ed.height,
+        overlayId: ed.overlayId || null,
+        ownerTab: ed.ownerTab || null,
         error: errText,
         exitCode: scope?.exit_code ?? null,
         durMs: scope?.duration_ms ?? null,
         outLines: (scope?.out_head || []).slice(0, 2),
         errLines: (scope?.stderr_head || []).slice(0, 2),
-        statusText: scope?.status_text || (ed.isNew ? "New node · auto-syncs to Mods on Esc / :w" : "Auto-syncs live on Esc / :w"),
+        statusText: scope?.status_text || (ed.isNew ? "New node · run :w to save & add to Mods" : "Explicit save: run :w to apply edits live"),
         at: Date.now(),
       });
     } catch (_) {}
@@ -1525,106 +1599,123 @@ export default class MatrixView extends View {
   }
 
   async openNvimEditorAwait(node, opts = {}, cx) {
-    if (!this.alive) return null;
+    if (!this.alive || this.nvimLaunching) return null;
     const isNew = Boolean(opts.isNew || !node);
     const tab = opts.tab === "kdl" ? "kdl" : opts.tab === "help" ? "help" : "bash";
 
-    // If the exact same node is already open in embedded Neovim, simply switch buffer tab & focus!
+    // If the exact same node is already open in embedded Neovim, simply switch buffer tab!
     if (this.nvimEd && !this.nvimEd.closed && !isNew && node && this.nvimEd.nodeType === node.node_type) {
       if (opts.error) this.nvimEd.error = opts.error;
       await this.switchNvimTabAwait(tab, cx);
       return this.nvimEd;
     }
 
-    if (this.textEdit) this.cancelActiveTextEdit(cx, true);
-    this.closeQuickAdd(cx, true);
-    await this.closeNvimEditorAwait(cx, true);
-
-    const newFamily = String(opts.family || "yours");
-    let nodeType = isNew ? this.pickUniqueNewNodeSlug() : String(node.node_type || "custom");
-    let draftKdl = null;
-    let draftSh = null;
-    let draftMd = null;
-    if (isNew) {
-      draftKdl = String(this.graph?.starter_kdl || "")
-        .replace(/node\s+"[^"]*"/, `node "${nodeType}"`)
-        .replace(/name="[^"]*"/, `name="${nodeType}"`)
-        .replace(/family="[^"]*"/, `family="${newFamily}"`);
-      draftSh = String(this.graph?.starter_run_sh || "#!/usr/bin/env bash\nset -euo pipefail\ncat\n");
-      draftMd = String(this.graph?.starter_readme_md || `# ${nodeType}\n`);
-    }
-
-    const view = await this.dispatchCmdAwait({
-      op: "materialize_node_bundle",
-      node_type: nodeType,
-      kdl_source: draftKdl,
-      run_sh: draftSh,
-      readme_md: draftMd,
-    }, cx);
-    if (!this.alive) return null;
-    const paths = view?.materialized_bundle;
-    if (!paths || !paths.dir) {
-      this.statusMsg = { err: true, text: "Could not materialize node bundle for Neovim" };
-      this.notifyAll(cx);
-      return null;
-    }
-
-    const sock = `/tmp/mx_nvim_${paths.node_type}_${Date.now()}.sock`;
-    const luaPath = `${home()}/.config/matrix/nvim_embed.lua`;
-    const wantSplit = Boolean(opts.split);
-    const fileOrder = wantSplit
-      ? ["-O", paths.run_sh, paths.node_kdl]
-      : tab === "kdl"
-        ? [paths.node_kdl, paths.run_sh, paths.readme_md]
-        : tab === "help"
-          ? [paths.readme_md, paths.run_sh, paths.node_kdl]
-          : [paths.run_sh, paths.node_kdl, paths.readme_md];
-
-    let hcRes = null;
+    this.nvimLaunching = true;
     try {
-      hcRes = await hc([
-        "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json",
-        "--cwd", paths.dir, "--",
-        "nvim", "--listen", sock, "-u", luaPath, ...fileOrder,
-      ]);
-    } catch (_) {
-      hcRes = null;
-    }
-    if (!this.alive) return null;
-    const spawned = safeJson(hcRes?.stdout);
-    const tid = spawned?.address ? String(spawned.address) : null;
-    if (!tid) {
-      this.statusMsg = { err: true, text: "Failed to launch embedded Neovim (is nvim installed?)" };
-      this.notifyAll(cx);
-      return null;
-    }
+      if (this.textEdit) this.cancelActiveTextEdit(cx, true);
+      this.closeQuickAdd(cx, true);
+      await this.closeNvimEditorAwait(cx, { save: false, quiet: true });
 
-    const ed = {
-      key: isNew ? `new:${paths.node_type}` : (node.id != null ? `node:${node.id}` : `pal:${paths.node_type}`),
-      isNew,
-      nodeId: (!isNew && node?.id != null) ? node.id : null,
-      nodeType: paths.node_type,
-      name: isNew ? paths.node_type : (node.name || paths.node_type),
-      family: isNew ? newFamily : (node.family || "yours"),
-      tab,
-      split: wantSplit,
-      fullscreen: Boolean(opts.fullscreen),
-      isTogglingFullscreen: false,
-      overlayId: null,
-      tid,
-      sock,
-      paths,
-      error: opts.error || null,
-      closed: false,
-    };
-    this.nvimEd = ed;
-    this.syncNvimState();
-    try {
-      ed.overlayId = this.openNvimOverlayWindow(ed);
-    } catch (_) {}
-    this.notifyAll(cx);
-    this.startNvimEditorPoll(ed, cx);
-    return ed;
+      const newFamily = String(opts.family || "yours");
+      const nodeType = isNew ? this.pickUniqueNewNodeSlug() : String(node.node_type || "custom");
+      let draftKdl = null;
+      let draftSh = null;
+      let draftMd = null;
+      if (isNew) {
+        draftKdl = String(this.graph?.starter_kdl || "")
+          .replace(/node\s+"[^"]*"/, `node "${nodeType}"`)
+          .replace(/family="[^"]*"/, `family="${newFamily}"`);
+        draftSh = String(this.graph?.starter_run_sh || "#!/usr/bin/env bash\nset -euo pipefail\ncat\n");
+        draftMd = String(this.graph?.starter_readme_md || `# ${nodeType}\n`);
+      }
+
+      const view = await this.dispatchCmdAwait({
+        op: "materialize_node_bundle",
+        node_type: nodeType,
+        kdl_source: draftKdl,
+        run_sh: draftSh,
+        readme_md: draftMd,
+      }, cx);
+      if (!this.alive) return null;
+      const paths = view?.materialized_bundle;
+      if (!paths || !paths.dir) {
+        this.statusMsg = { err: true, text: "Could not materialize node bundle for Neovim" };
+        this.notifyAll(cx);
+        return null;
+      }
+
+      const stamp = Date.now();
+      const sock = `/tmp/mx_nvim_${paths.node_type}_${stamp}.sock`;
+      const stateFile = `/tmp/mx_nvim_${paths.node_type}_${stamp}.state`;
+      const luaPath = `${home()}/.config/matrix/nvim_embed.lua`;
+      const wantSplit = Boolean(opts.split);
+      const fileOrder = wantSplit
+        ? ["-O", paths.run_sh, paths.node_kdl]
+        : tab === "kdl"
+          ? [paths.node_kdl, paths.run_sh, paths.readme_md]
+          : tab === "help"
+            ? [paths.readme_md, paths.run_sh, paths.node_kdl]
+            : [paths.run_sh, paths.node_kdl, paths.readme_md];
+
+      let hcRes = null;
+      try {
+        hcRes = await hc([
+          "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json",
+          "--cwd", paths.dir, "--",
+          "env", `MATRIX_NVIM_STATE_FILE=${stateFile}`,
+          "nvim", "-n", "--listen", sock, "-u", luaPath, ...fileOrder,
+        ]);
+      } catch (_) {
+        hcRes = null;
+      }
+      if (!this.alive) return null;
+      const spawned = safeJson(hcRes?.stdout);
+      const tid = spawned?.address ? String(spawned.address) : null;
+      if (!tid) {
+        this.statusMsg = { err: true, text: "Failed to launch embedded Neovim (is nvim installed?)" };
+        this.notifyAll(cx);
+        return null;
+      }
+
+      const ownerTab = String(this.openReq?.tab || this.activeHerdrTabId() || "");
+      const ed = {
+        key: isNew ? `new:${paths.node_type}` : (node.id != null ? `node:${node.id}` : `pal:${paths.node_type}`),
+        isNew,
+        everSaved: false,
+        nodeId: (!isNew && node?.id != null) ? node.id : null,
+        nodeType: paths.node_type,
+        name: isNew ? paths.node_type : (node.name || paths.node_type),
+        family: isNew ? newFamily : (node.family || "yours"),
+        tab,
+        split: wantSplit,
+        fullscreen: Boolean(opts.fullscreen),
+        userResized: false,
+        width: wantSplit ? 1040 : 740,
+        height: wantSplit ? 620 : 490,
+        dirty: false,
+        confirmClose: false,
+        ownerTab,
+        hiddenByTab: false,
+        isTogglingFullscreen: false,
+        overlayId: null,
+        tid,
+        sock,
+        stateFile,
+        paths,
+        error: opts.error || null,
+        closed: false,
+      };
+      this.nvimEd = ed;
+      try {
+        ed.overlayId = this.openNvimOverlayWindow(ed);
+      } catch (_) {}
+      this.syncNvimState();
+      this.notifyAll(cx);
+      this.startNvimEditorPoll(ed, cx);
+      return ed;
+    } finally {
+      this.nvimLaunching = false;
+    }
   }
 
   async switchNvimTabAwait(tab, cx) {
@@ -1639,15 +1730,20 @@ export default class MatrixView extends View {
     const wasSplit = Boolean(ed.split);
     ed.tab = nextTab;
     ed.split = false;
-    if (wasSplit && !ed.fullscreen) {
-      this.reattachNvimOverlay(ed);
+    ed.confirmClose = false;
+    if (wasSplit && !ed.fullscreen && !ed.userResized) {
+      ed.width = 740;
+      ed.height = 490;
+      await this.reattachNvimOverlayAwait(ed, cx);
+    } else {
+      this.syncNvimState();
     }
-    this.syncNvimState();
-    const escPath = targetFile.replace(/ /g, "\\ ");
+    const luaStr = s => JSON.stringify(String(s || ""));
+    // Explicit-save-only (`set hidden`): switch buffers WITHOUT `:wa` (safe even when clicking active modified tab)!
     try {
       await exec("nvim", [
         "--server", ed.sock,
-        "--remote-send", `<C-\\><C-n>:silent! wa<CR>:silent! only<CR>:edit ${escPath}<CR>`,
+        "--remote-send", `<C-\\><C-n>:lua _G.MatrixSwitchTab(${luaStr(targetFile)})<CR>`,
       ], { timeout: 1500 });
     } catch (_) {}
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
@@ -1658,17 +1754,21 @@ export default class MatrixView extends View {
     if (!ed || ed.closed || ed.isTogglingFullscreen) return;
     const nextSplit = !Boolean(ed.split);
     ed.split = nextSplit;
+    ed.confirmClose = false;
     if (nextSplit && ed.tab === "help") ed.tab = "bash";
-    if (!ed.fullscreen) {
-      this.reattachNvimOverlay(ed);
+    if (!ed.fullscreen && !ed.userResized) {
+      ed.width = nextSplit ? 1040 : 740;
+      ed.height = nextSplit ? 620 : 490;
+      await this.reattachNvimOverlayAwait(ed, cx);
+    } else {
+      this.syncNvimState();
     }
-    this.syncNvimState();
-    const escSh = ed.paths.run_sh.replace(/ /g, "\\ ");
-    const escKdl = ed.paths.node_kdl.replace(/ /g, "\\ ");
-    const activeFile = ed.tab === "kdl" ? escKdl : escSh;
+    const luaStr = s => JSON.stringify(String(s || ""));
+    const activeFile = ed.tab === "kdl" ? ed.paths.node_kdl : ed.paths.run_sh;
+    // Explicit-save-only (`set hidden`): toggle split WITHOUT `:wa`!
     const cmd = nextSplit
-      ? `<C-\\><C-n>:silent! wa<CR>:silent! only<CR>:edit ${escSh}<CR>:rightbelow vsplit ${escKdl}<CR>:wincmd =<CR>:wincmd h<CR>`
-      : `<C-\\><C-n>:silent! wa<CR>:silent! only<CR>:edit ${activeFile}<CR>`;
+      ? `<C-\\><C-n>:lua _G.MatrixOpenSplit(${luaStr(ed.paths.run_sh)},${luaStr(ed.paths.node_kdl)})<CR>`
+      : `<C-\\><C-n>:lua _G.MatrixSwitchTab(${luaStr(activeFile)})<CR>`;
     try {
       await exec("nvim", ["--server", ed.sock, "--remote-send", cmd], { timeout: 1500 });
     } catch (_) {}
@@ -1679,8 +1779,7 @@ export default class MatrixView extends View {
     const ed = this.nvimEd;
     if (!ed || ed.closed || ed.isTogglingFullscreen) return;
     ed.fullscreen = !ed.fullscreen;
-    this.reattachNvimOverlay(ed);
-    this.syncNvimState();
+    await this.reattachNvimOverlayAwait(ed, cx);
     if (ed.split) {
       try {
         await exec("nvim", ["--server", ed.sock, "--remote-send", "<C-\\><C-n>:wincmd =<CR>"], { timeout: 1000 });
@@ -1689,11 +1788,87 @@ export default class MatrixView extends View {
     cx?.notify?.();
   }
 
+  async resizeNvimOverlayAwait(width, height, done, cx) {
+    const ed = this.nvimEd;
+    if (!ed || ed.closed || ed.hiddenByTab || !Number.isFinite(width) || !Number.isFinite(height)) return;
+    const nextW = clamp(Math.round(width), 460, 1680);
+    const nextH = clamp(Math.round(height), 300, 980);
+    if (nextW === ed.width && nextH === ed.height && !done) return;
+    ed.width = nextW;
+    ed.height = nextH;
+    ed.fullscreen = false;
+    ed.userResized = true;
+    await this.reattachNvimOverlayAwait(ed, cx);
+    if (done && ed.split) {
+      try {
+        await exec("nvim", ["--server", ed.sock, "--remote-send", "<C-\\><C-n>:wincmd =<CR>"], { timeout: 1000 });
+      } catch (_) {}
+    }
+  }
+
+  async requestCloseNvimEditorAwait(cx) {
+    const ed = this.nvimEd;
+    if (!ed || ed.closed) return;
+    const isDirty = await this.refreshNvimDirtyStateAwait(ed);
+    if (isDirty) {
+      ed.confirmClose = true;
+      this.syncNvimState();
+      return;
+    }
+    await this.closeNvimEditorAwait(cx, { save: false, discardNew: Boolean(ed.isNew && !ed.everSaved), quiet: false });
+  }
+
+  herdrTabExists(tabId) {
+    if (!tabId) return true;
+    try {
+      const spList = spaces() || [];
+      if (spList.length === 0) return true;
+      return spList.some(sp => (sp?.tabs || []).some(t => String(t.id) === String(tabId)));
+    } catch (_) {
+      return true;
+    }
+  }
+
+  syncNvimTabVisibility(cx = null) {
+    const ed = this.nvimEd;
+    if (!ed || ed.closed) return;
+    // If the owner tab itself was closed, cleanly terminate the hidden Neovim & temp files!
+    if (ed.ownerTab && !this.herdrTabExists(ed.ownerTab)) {
+      if (cx?.spawn) {
+        cx.spawn(async c => {
+          await this.closeNvimEditorAwait(c, { save: false, discardNew: Boolean(ed.isNew && !ed.everSaved), quiet: true });
+        });
+      } else {
+        this.closeAllFloatingEditors(null, true);
+      }
+      return;
+    }
+    const curTab = this.activeHerdrTabId();
+    const mOpen = shared(MATRIX_OPEN_KEY);
+    const matrixVisibleOnOwner = Boolean(
+      mOpen && typeof mOpen === "object"
+      && (!ed.ownerTab || !curTab || (curTab === ed.ownerTab && (!mOpen.tab || mOpen.tab === ed.ownerTab)))
+    );
+    if (!matrixVisibleOnOwner) {
+      if (!ed.hiddenByTab) {
+        ed.hiddenByTab = true;
+        const ov = ed.overlayId;
+        ed.overlayId = null;
+        try { if (ov) closeOverlay(ov); } catch (_) {}
+        this.syncNvimState();
+      }
+    } else if (ed.hiddenByTab) {
+      ed.hiddenByTab = false;
+      try { ed.overlayId = this.openNvimOverlayWindow(ed); } catch (_) {}
+      this.syncNvimState();
+    }
+  }
+
   closeAllFloatingEditors(cx = null, quiet = false) {
     if (!this.nvimEd) return;
     if (cx?.spawn) {
       cx.spawn(async c => {
-        await this.closeNvimEditorAwait(c, quiet);
+        await this.closeNvimEditorAwait(c, { save: false, quiet });
       });
     } else {
       const ed = this.nvimEd;
@@ -1702,39 +1877,64 @@ export default class MatrixView extends View {
       try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
       try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
       try { hc(["kill", ed.tid]); } catch (_) {}
+      try { exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 400 }); } catch (_) {}
     }
   }
 
-  async closeNvimEditorAwait(cx, quiet = false) {
+  async closeNvimEditorAwait(cx, opts = {}) {
+    const save = typeof opts === "boolean" ? false : Boolean(opts.save);
+    const discardNew = typeof opts === "boolean" ? false : Boolean(opts.discardNew);
+    const quiet = typeof opts === "boolean" ? opts : Boolean(opts.quiet);
     const ed = this.nvimEd;
     if (!ed || ed.closed) return;
     ed.closed = true;
     this.nvimEd = null;
     try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
-    // Flush any unsaved Insert-mode edits cleanly before quitting Neovim!
+
+    // Explicit-save-only: ONLY write (`:wa`) when user explicitly chose "Save & Close"!
+    const quitCmd = save ? "<C-\\><C-n>:silent! wa<CR>:qa!<CR>" : "<C-\\><C-n>:qa!<CR>";
     try {
-      await exec("nvim", ["--server", ed.sock, "--remote-send", "<C-\\><C-n>:silent! wa<CR>:qa!<CR>"], { timeout: 900 });
+      await exec("nvim", ["--server", ed.sock, "--remote-send", quitCmd], { timeout: 900 });
     } catch (_) {}
-    if (cx?.sleep) await cx.sleep(100);
+    if (cx?.sleep) await cx.sleep(save ? 140 : 80);
     try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
     try { await hc(["kill", ed.tid]); } catch (_) {}
-    try { await exec("rm", ["-f", ed.sock], { timeout: 500 }); } catch (_) {}
+    try { await exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 500 }); } catch (_) {}
+
+    // If discarding a brand-new `+ New Node` draft that was never explicitly saved, clean up the draft folder!
+    if (discardNew && ed.isNew && !ed.everSaved && ed.paths?.dir) {
+      const userRoot = `${home()}/.config/matrix/nodes/`;
+      if (ed.paths.dir.startsWith(userRoot) && ed.paths.dir.length > userRoot.length) {
+        try { await exec("rm", ["-rf", ed.paths.dir], { timeout: 800 }); } catch (_) {}
+      }
+    }
+
     if (this.alive && !quiet) {
       await this.reloadOpenBundlesAwait(cx);
-      this.focusSelf(cx);
+      const curTab = this.activeHerdrTabId();
+      if (!ed.ownerTab || !curTab || curTab === ed.ownerTab) {
+        this.focusSelf(cx);
+      }
       this.notifyAll(cx);
     }
   }
 
   startNvimEditorPoll(ed, cx) {
     cx.spawn(async c => {
-      let lastStamp = "";
+      let lastSaveSeq = 0;
       let seenLive = false;
       let missCount = 0;
       let ticks = 0;
       try {
         while (this.alive && this.nvimEd === ed && !ed.closed) {
           ticks += 1;
+
+          // 1. Tab-scoped visibility: hide overlay immediately when switching tabs (keeping live `tid`!),
+          //    auto-cleanup if the owner tab was closed, and restore exact same live `tid` on return!
+          this.syncNvimTabVisibility(c);
+          if (!this.alive || this.nvimEd !== ed || ed.closed) break;
+
+          // 2. Check if user exited Neovim directly via `:q` / `:wq`
           if (!ed.isTogglingFullscreen) {
             const liveTerms = terminals() || [];
             const inTerms = liveTerms.some(t => (t.id === ed.tid || t.address === ed.tid) && t.state !== "exited");
@@ -1744,7 +1944,6 @@ export default class MatrixView extends View {
             } else if (seenLive || ticks >= 8) {
               missCount += 1;
               if (missCount >= 2) {
-                // Double-check directly against herdr-core so transient UI snapshot lag never false-closes Neovim!
                 let reallyLive = false;
                 try {
                   const res = await hc(["ls", "--json"]);
@@ -1759,29 +1958,43 @@ export default class MatrixView extends View {
                   seenLive = true;
                   missCount = 0;
                 } else {
-                  // User exited Neovim directly via `:q` / `:wq` -> auto-clean & reload!
                   ed.closed = true;
                   this.nvimEd = null;
                   try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
                   try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
-                  try { await exec("rm", ["-f", ed.sock], { timeout: 500 }); } catch (_) {}
+                  try { await exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 500 }); } catch (_) {}
                   await this.reloadOpenBundlesAwait(c);
-                  this.focusSelf(c);
+                  const nowTab = this.activeHerdrTabId();
+                  if (!ed.ownerTab || !nowTab || nowTab === ed.ownerTab) {
+                    this.focusSelf(c);
+                  }
                   this.notifyAll(c);
                   break;
                 }
               }
             }
           }
-          const st = await exec("stat", ["-c", "%Y:%s", ed.paths.run_sh, ed.paths.node_kdl, ed.paths.readme_md], { timeout: 1000 });
-          if (!this.alive || this.nvimEd !== ed || ed.closed) break;
-          const stamp = String(st?.stdout || "").trim();
-          if (stamp && lastStamp && stamp !== lastStamp) {
-            await c.sleep(85);
+
+          // 3. Event-driven dirty (`● unsaved`) & explicit `:w` save detection via tiny state file!
+          if (!ed.hiddenByTab) {
+            const st = await this.readNvimStateFileAwait(ed);
             if (!this.alive || this.nvimEd !== ed || ed.closed) break;
-            await this.reloadOpenBundlesAwait(c);
+            if (st) {
+              if (st.dirty !== Boolean(ed.dirty)) {
+                ed.dirty = st.dirty;
+                if (!st.dirty && ed.confirmClose) ed.confirmClose = false;
+                this.syncNvimState();
+              }
+              if (st.saveSeq > lastSaveSeq) {
+                lastSaveSeq = st.saveSeq;
+                ed.everSaved = true;
+                ed.confirmClose = false;
+                await c.sleep(60);
+                if (!this.alive || this.nvimEd !== ed || ed.closed) break;
+                await this.reloadOpenBundlesAwait(c);
+              }
+            }
           }
-          if (stamp) lastStamp = stamp;
           await c.sleep(360);
         }
       } catch (_) {}

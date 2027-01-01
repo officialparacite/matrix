@@ -2044,6 +2044,7 @@ local function apply_matrix_chrome()
   vim.opt.mouse = "a"
   vim.opt.wrap = false
   vim.opt.hidden = true
+  vim.opt.swapfile = false
   vim.opt.autoread = true
   vim.opt.winbar = ""
   vim.opt.equalalways = true
@@ -2070,6 +2071,70 @@ vim.api.nvim_create_autocmd("User", {
     vim.defer_fn(apply_matrix_chrome, 80)
   end,
 })
+
+local state_file = vim.env.MATRIX_NVIM_STATE_FILE
+local function write_matrix_state(did_save) end
+if state_file and state_file ~= "" then
+  local save_seq = 0
+  write_matrix_state = function(did_save)
+    if did_save then
+      save_seq = save_seq + 1
+    end
+    local dirty = 0
+    for _, b in ipairs(vim.fn.getbufinfo({ buflisted = 1 })) do
+      if b.changed == 1 then
+        dirty = 1
+        break
+      end
+    end
+    local f = io.open(state_file, "w")
+    if f then
+      f:write(tostring(dirty) .. " " .. tostring(save_seq) .. "\n")
+      f:close()
+    end
+  end
+  vim.api.nvim_create_autocmd(
+    { "VimEnter", "BufEnter", "BufModifiedSet", "TextChanged", "TextChangedI", "TextChangedP" },
+    {
+      group = grp,
+      callback = function()
+        write_matrix_state(false)
+      end,
+    }
+  )
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = grp,
+    callback = function()
+      write_matrix_state(true)
+    end,
+  })
+end
+
+function _G.MatrixSwitchTab(path)
+  vim.opt.hidden = true
+  pcall(vim.cmd, "silent! only")
+  local cur = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p")
+  local tgt = vim.fn.fnamemodify(path, ":p")
+  if cur ~= tgt then
+    pcall(vim.cmd, "silent! hide edit " .. vim.fn.fnameescape(tgt))
+  end
+  write_matrix_state(false)
+end
+
+function _G.MatrixOpenSplit(sh_path, kdl_path)
+  vim.opt.hidden = true
+  pcall(vim.cmd, "silent! only")
+  local sh = vim.fn.fnamemodify(sh_path, ":p")
+  local kdl = vim.fn.fnamemodify(kdl_path, ":p")
+  local cur = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p")
+  if cur ~= sh then
+    pcall(vim.cmd, "silent! hide edit " .. vim.fn.fnameescape(sh))
+  end
+  pcall(vim.cmd, "silent! rightbelow vsplit " .. vim.fn.fnameescape(kdl))
+  pcall(vim.cmd, "wincmd =")
+  pcall(vim.cmd, "wincmd h")
+  write_matrix_state(false)
+end
 "#;
     let target = base.join("nvim_embed.lua");
     if std::fs::read_to_string(&target).ok().as_deref() != Some(LUA) {
@@ -2335,5 +2400,16 @@ node "rg-demo" category="text" effect="pure" {
             reg.load_problems
         );
         let _ = std::fs::remove_dir_all(&tmp);
+
+        // Verify ensure_nvim_embed_lua writes explicit-save state hooks + safe tab/split helpers (no auto-save).
+        let lua_path = ensure_nvim_embed_lua().expect("ensure_nvim_embed_lua");
+        let lua_src = std::fs::read_to_string(&lua_path).expect("read nvim_embed.lua");
+        assert!(lua_src.contains("MATRIX_NVIM_STATE_FILE"));
+        assert!(lua_src.contains("BufWritePost"));
+        assert!(lua_src.contains("MatrixSwitchTab"));
+        assert!(lua_src.contains("MatrixOpenSplit"));
+        assert!(lua_src.contains("vim.opt.hidden = true"));
+        assert!(lua_src.contains("vim.opt.swapfile = false"));
+        assert!(!lua_src.contains(":wa"), "nvim_embed.lua must never auto-save");
     }
 }
