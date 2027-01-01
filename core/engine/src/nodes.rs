@@ -2305,6 +2305,7 @@ pub fn materialize_node_bundle(
         let env_stub = render_matrix_env_stub(sp);
         let _ = write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false);
     }
+    let _ = ensure_nvim_embed_lua();
 
     Ok(BundlePathsView {
         node_type: slug,
@@ -2313,6 +2314,85 @@ pub fn materialize_node_bundle(
         node_kdl: bdir.join("node.kdl").to_string_lossy().to_string(),
         readme_md: bdir.join("README.md").to_string_lossy().to_string(),
     })
+}
+
+/// Write/update `~/.config/matrix/nvim_embed.lua` so Matrix's embedded chromeless Neovim
+/// keeps the user's real Neovim/LazyVim config + LSP while stripping outer chrome and
+/// auto-saving edits to trigger live canvas preview.
+pub fn ensure_nvim_embed_lua() -> Result<PathBuf, String> {
+    let base = user_nodes_dir()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .ok_or("cannot locate ~/.config/matrix")?;
+    std::fs::create_dir_all(&base).map_err(|e| format!("mkdir failed: {e}"))?;
+    const LUA: &str = r#"-- Auto-managed by Matrix for embedded chromeless Neovim editing.
+-- Loads your real Neovim config (LazyVim, Tree-sitter, LSP, keybinds) while letting
+-- Matrix's floating window chrome act as the tabbar & live micro-output bar.
+local user_init = vim.fn.stdpath("config") .. "/init.lua"
+if vim.fn.filereadable(user_init) == 1 then
+  pcall(dofile, user_init)
+end
+
+local function apply_matrix_chrome()
+  vim.opt.laststatus = 0
+  vim.opt.showtabline = 0
+  vim.opt.cmdheight = 0
+  vim.opt.statusline = ""
+  vim.opt.tabline = ""
+  vim.opt.ruler = false
+  vim.opt.showcmd = false
+  vim.opt.number = true
+  vim.opt.relativenumber = false
+  vim.opt.signcolumn = "yes:1"
+  vim.opt.mouse = "a"
+  vim.opt.wrap = false
+  vim.opt.updatetime = 200
+  vim.opt.autoread = true
+  vim.opt.winbar = ""
+  pcall(function()
+    require("lualine").hide({ unhide = false })
+  end)
+end
+
+apply_matrix_chrome()
+local grp = vim.api.nvim_create_augroup("MatrixEmbedChrome", { clear = true })
+vim.api.nvim_create_autocmd({ "VimEnter", "UIEnter", "BufEnter" }, {
+  group = grp,
+  callback = function()
+    vim.schedule(apply_matrix_chrome)
+  end,
+})
+vim.api.nvim_create_autocmd("User", {
+  group = grp,
+  pattern = { "VeryLazy", "LazyLoad", "LazyDone" },
+  callback = function()
+    vim.schedule(apply_matrix_chrome)
+    vim.defer_fn(apply_matrix_chrome, 80)
+  end,
+})
+
+-- Auto-write bundle files on InsertLeave / CursorHold so Matrix live preview updates immediately
+vim.api.nvim_create_autocmd({ "InsertLeave", "CursorHold" }, {
+  group = grp,
+  pattern = { "run.sh", "node.kdl", "README.md" },
+  callback = function()
+    if vim.bo.modified and not vim.bo.readonly and vim.bo.buftype == "" then
+      pcall(vim.cmd, "silent! write")
+    end
+  end,
+})
+
+-- Ready for Pillar 4 live execution trace sign highlight
+pcall(vim.fn.sign_define, "MatrixActiveLine", {
+  text = "▶",
+  texthl = "DiagnosticInfo",
+  linehl = "CursorLine",
+})
+"#;
+    let target = base.join("nvim_embed.lua");
+    if std::fs::read_to_string(&target).ok().as_deref() != Some(LUA) {
+        write_atomic_file(&base, "nvim_embed.lua", LUA, false)?;
+    }
+    Ok(target)
 }
 
 /// Import an external directory containing `node.kdl` + `run.sh` (optional `README.md`) into user nodes.

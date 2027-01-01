@@ -96,6 +96,7 @@ export const MATRIX_DRAG_KEY = "ram.matrix.drag";
 export const FILES_DRAG_KEY = "ram.files.drag";
 export const HINT_KEY = "ram.hint";
 export const MATRIX_BAR_KEY = "matrix.bar";
+export const MATRIX_NVIM_STATE_KEY = "matrix.nvim.state";
 export const MATRIX_TERM_BLOCKS_KEY = "comet.term.blocks";
 export const KB_TOOK_KEY = "ram.kb.took";
 export const KEY_CONTEXT = "MatrixCanvas";

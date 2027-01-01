@@ -278,7 +278,7 @@ export function renderUnifiedNodeCard({
       );
     }
     if (!isStartNode && !isOutNode && !isContainerNode && z >= 0.42) {
-      const edOpen = Boolean(h.floatingEditors?.some(fe => fe.nodeId === node.id));
+      const edOpen = Boolean(h.nvimEd && !h.nvimEd.closed && h.nvimEd.nodeId === node.id);
       headerRight.child(
         div()
           .id(`mx-card-edit-${node.id}`)
@@ -292,15 +292,15 @@ export function renderUnifiedNodeCard({
           .font_weight(700)
           .text_color(edOpen ? WHITE : MUTED)
           .cursor_pointer()
-          .on_mouse_down("left", (ev, cx) => {
+          .on_mouse_down("left", (_ev, cx) => {
             cx.stop_propagation();
-            h.openFloatingEditor(node, { tab: "bash", keepOthers: Boolean(ev?.modifiers?.shift) }, cx);
+            h.openFloatingEditor(node, { tab: "bash" }, cx);
           })
           .child("✎")
       );
     }
     if (z >= 0.42) {
-      const helpOpen = Boolean(h.floatingEditors?.some(fe => fe.nodeId === node.id && fe.tab === "help"));
+      const helpOpen = Boolean(h.nvimEd && !h.nvimEd.closed && h.nvimEd.nodeId === node.id && h.nvimEd.tab === "help");
       headerRight.child(
         div()
           .id(`mx-card-help-${node.id}`)
@@ -314,9 +314,9 @@ export function renderUnifiedNodeCard({
           .font_weight(700)
           .text_color(helpOpen ? AMBER : MUTED)
           .cursor_pointer()
-          .on_mouse_down("left", (ev, cx) => {
+          .on_mouse_down("left", (_ev, cx) => {
             cx.stop_propagation();
-            h.openFloatingEditor(node, { tab: "help", keepOthers: Boolean(ev?.modifiers?.shift) }, cx);
+            h.openFloatingEditor(node, { tab: "help" }, cx);
           })
           .child("?")
       );
