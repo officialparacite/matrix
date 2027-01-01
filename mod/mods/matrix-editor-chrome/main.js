@@ -5,6 +5,7 @@ import { h_flex, v_flex } from "gpui-base";
 import { props, shared, run } from "herdr";
 
 const NVIM_STATE_KEY = "matrix.nvim.state";
+const ICON_SPLIT = "mods/matrix-editor-chrome/icons/split.svg";
 const ICON_FULL = "mods/matrix-editor-chrome/icons/fullscreen.svg";
 const ICON_RESTORE = "mods/matrix-editor-chrome/icons/restore.svg";
 const ICON_CLOSE = "mods/matrix-editor-chrome/icons/close.svg";
@@ -74,12 +75,13 @@ export default class MatrixEditorChrome extends View {
 
   renderTitlebar(st, accent) {
     const activeTab = st.tab || "bash";
+    const isSplit = Boolean(st.split);
     const isFull = Boolean(st.fullscreen);
     const hasErr = Boolean(st.error);
     const name = String(st.name || st.nodeType || "Node");
 
     const tabBtn = (tid, label) => {
-      const active = activeTab === tid;
+      const active = isSplit ? (tid === "bash" || tid === "kdl") : (activeTab === tid);
       return div()
         .id(`mx-nv-tab-${tid}`)
         .flex_none()
@@ -88,9 +90,9 @@ export default class MatrixEditorChrome extends View {
         .rounded(4)
         .flex()
         .items_center()
-        .bg(active ? alpha(accent, 0.22) : "#00000000")
+        .bg(active ? alpha(accent, isSplit ? 0.16 : 0.22) : "#00000000")
         .border(1)
-        .border_color(active ? accent : BORDER_SUB)
+        .border_color(active ? (isSplit ? alpha(accent, 0.72) : accent) : BORDER_SUB)
         .text_size(11)
         .font_weight(active ? 700 : 500)
         .text_color(active ? WHITE : MUTED)
@@ -102,7 +104,7 @@ export default class MatrixEditorChrome extends View {
         .child(label);
     };
 
-    const iconBtn = (id, iconPath, col, onClick) =>
+    const iconBtn = (id, iconPath, col, active, onClick) =>
       div()
         .id(id)
         .w(24)
@@ -112,9 +114,9 @@ export default class MatrixEditorChrome extends View {
         .flex()
         .items_center()
         .justify_center()
-        .bg(INPUT_BG)
+        .bg(active ? alpha(CYAN, 0.2) : INPUT_BG)
         .border(1)
-        .border_color(BORDER_SUB)
+        .border_color(active ? CYAN : BORDER_SUB)
         .cursor_pointer()
         .on_mouse_down("left", (_e, cx) => {
           cx.stop_propagation();
@@ -179,9 +181,19 @@ export default class MatrixEditorChrome extends View {
           )
           .child(
             iconBtn(
+              "mx-nv-split",
+              ICON_SPLIT,
+              isSplit ? CYAN : MUTED,
+              isSplit,
+              () => sendMatrixAction({ action: "nvim_editor", op: "toggle_split" })
+            )
+          )
+          .child(
+            iconBtn(
               "mx-nv-full",
               isFull ? ICON_RESTORE : ICON_FULL,
               isFull ? CYAN : MUTED,
+              isFull,
               () => sendMatrixAction({ action: "nvim_editor", op: "toggle_fullscreen" })
             )
           )
@@ -190,6 +202,7 @@ export default class MatrixEditorChrome extends View {
               "mx-nv-close",
               ICON_CLOSE,
               WHITE,
+              false,
               () => sendMatrixAction({ action: "nvim_editor", op: "close" })
             )
           )

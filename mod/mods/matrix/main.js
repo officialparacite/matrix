@@ -548,18 +548,20 @@ export default class MatrixView extends View {
     if (msg.action === "nvim_editor") {
       if (msg.op === "tab" && msg.tab) {
         await this.switchNvimTabAwait(String(msg.tab), cx);
+      } else if (msg.op === "toggle_split") {
+        await this.toggleNvimSplitAwait(cx);
       } else if (msg.op === "toggle_fullscreen") {
-        this.toggleNvimFullscreen(cx);
+        await this.toggleNvimFullscreenAwait(cx);
       } else if (msg.op === "close") {
         await this.closeNvimEditorAwait(cx, false);
       } else if (msg.op === "open") {
         if (msg.newNode === true) {
           const cats = this.graph?.palette || [];
           const customCat = cats.find(c => c.id === (msg.family || this.activeCat) && c.is_custom) || cats.find(c => c.is_custom);
-          await this.openNvimEditorAwait(null, { isNew: true, family: customCat?.id || "yours", tab: msg.tab || "bash", fullscreen: Boolean(msg.fullscreen) }, cx);
+          await this.openNvimEditorAwait(null, { isNew: true, family: customCat?.id || "yours", tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
         } else if (msg.nodeId != null) {
           const node = (this.graph?.nodes || []).find(n => n.id === Number(msg.nodeId));
-          if (node) await this.openNvimEditorAwait(node, { tab: msg.tab || "bash", fullscreen: Boolean(msg.fullscreen) }, cx);
+          if (node) await this.openNvimEditorAwait(node, { tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
         }
       }
       if (typeof msg.dumpTo === "string" && msg.dumpTo.startsWith("/tmp/")) {
@@ -569,7 +571,8 @@ export default class MatrixView extends View {
           nodeId: ed.nodeId,
           nodeType: ed.nodeType,
           tab: ed.tab,
-          fullscreen: ed.fullscreen,
+          split: Boolean(ed.split),
+          fullscreen: Boolean(ed.fullscreen),
           tid: ed.tid,
           overlayId: ed.overlayId,
           dir: ed.paths?.dir || null,
@@ -1272,11 +1275,12 @@ export default class MatrixView extends View {
 
   openNvimOverlayWindow(ed) {
     const isFull = Boolean(ed.fullscreen);
+    const isSplit = Boolean(ed.split);
     return openOverlay({
       kind: "window",
-      key: isFull ? "matrix-nvim-full" : "matrix-nvim-float",
-      width: isFull ? 0.96 : 740,
-      height: isFull ? 0.94 : 490,
+      key: isFull ? "matrix-nvim-full" : isSplit ? "matrix-nvim-split" : "matrix-nvim-float",
+      width: isFull ? 0.96 : isSplit ? 0.84 : 740,
+      height: isFull ? 0.94 : isSplit ? 0.72 : 490,
       layout: {
         type: "column",
         children: [
@@ -1286,6 +1290,19 @@ export default class MatrixView extends View {
         ],
       },
     });
+  }
+
+  reattachNvimOverlay(ed) {
+    if (!ed || ed.closed) return;
+    ed.isTogglingFullscreen = true;
+    const oldOv = ed.overlayId;
+    try {
+      if (oldOv) closeOverlay(oldOv);
+    } catch (_) {}
+    try {
+      ed.overlayId = this.openNvimOverlayWindow(ed);
+    } catch (_) {}
+    ed.isTogglingFullscreen = false;
   }
 
   syncNvimState() {
@@ -1310,6 +1327,7 @@ export default class MatrixView extends View {
         name: liveNode?.name || ed.name || ed.nodeType,
         accent: familyColor(liveNode?.family || ed.family || "yours"),
         tab: ed.tab || "bash",
+        split: Boolean(ed.split),
         fullscreen: Boolean(ed.fullscreen),
         error: errText,
         exitCode: scope?.exit_code ?? null,
@@ -1376,11 +1394,14 @@ export default class MatrixView extends View {
 
     const sock = `/tmp/mx_nvim_${paths.node_type}_${Date.now()}.sock`;
     const luaPath = `${home()}/.config/matrix/nvim_embed.lua`;
-    const fileOrder = tab === "kdl"
-      ? [paths.node_kdl, paths.run_sh, paths.readme_md]
-      : tab === "help"
-        ? [paths.readme_md, paths.run_sh, paths.node_kdl]
-        : [paths.run_sh, paths.node_kdl, paths.readme_md];
+    const wantSplit = Boolean(opts.split);
+    const fileOrder = wantSplit
+      ? ["-O", paths.run_sh, paths.node_kdl]
+      : tab === "kdl"
+        ? [paths.node_kdl, paths.run_sh, paths.readme_md]
+        : tab === "help"
+          ? [paths.readme_md, paths.run_sh, paths.node_kdl]
+          : [paths.run_sh, paths.node_kdl, paths.readme_md];
 
     let hcRes = null;
     try {
@@ -1409,6 +1430,7 @@ export default class MatrixView extends View {
       name: isNew ? paths.node_type : (node.name || paths.node_type),
       family: isNew ? newFamily : (node.family || "yours"),
       tab,
+      split: wantSplit,
       fullscreen: Boolean(opts.fullscreen),
       isTogglingFullscreen: false,
       overlayId: null,
@@ -1437,31 +1459,56 @@ export default class MatrixView extends View {
       : nextTab === "help"
         ? ed.paths.readme_md
         : ed.paths.run_sh;
+    const wasSplit = Boolean(ed.split);
     ed.tab = nextTab;
+    ed.split = false;
+    if (wasSplit && !ed.fullscreen) {
+      this.reattachNvimOverlay(ed);
+    }
     this.syncNvimState();
+    const escPath = targetFile.replace(/ /g, "\\ ");
     try {
       await exec("nvim", [
         "--server", ed.sock,
-        "--remote-send", `<C-\\><C-n>:silent! wa<CR>:edit ${targetFile.replace(/ /g, "\\ ")}<CR>`,
+        "--remote-send", `<C-\\><C-n>:silent! wa<CR>:silent! only<CR>:edit ${escPath}<CR>`,
       ], { timeout: 1500 });
     } catch (_) {}
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
   }
 
-  toggleNvimFullscreen(cx) {
+  async toggleNvimSplitAwait(cx) {
     const ed = this.nvimEd;
     if (!ed || ed.closed || ed.isTogglingFullscreen) return;
-    ed.isTogglingFullscreen = true;
-    const oldOv = ed.overlayId;
-    ed.fullscreen = !ed.fullscreen;
-    try {
-      if (oldOv) closeOverlay(oldOv);
-    } catch (_) {}
-    try {
-      ed.overlayId = this.openNvimOverlayWindow(ed);
-    } catch (_) {}
+    const nextSplit = !Boolean(ed.split);
+    ed.split = nextSplit;
+    if (nextSplit && ed.tab === "help") ed.tab = "bash";
+    if (!ed.fullscreen) {
+      this.reattachNvimOverlay(ed);
+    }
     this.syncNvimState();
-    ed.isTogglingFullscreen = false;
+    const escSh = ed.paths.run_sh.replace(/ /g, "\\ ");
+    const escKdl = ed.paths.node_kdl.replace(/ /g, "\\ ");
+    const activeFile = ed.tab === "kdl" ? escKdl : escSh;
+    const cmd = nextSplit
+      ? `<C-\\><C-n>:silent! wa<CR>:silent! only<CR>:edit ${escSh}<CR>:rightbelow vsplit ${escKdl}<CR>:wincmd =<CR>:wincmd h<CR>`
+      : `<C-\\><C-n>:silent! wa<CR>:silent! only<CR>:edit ${activeFile}<CR>`;
+    try {
+      await exec("nvim", ["--server", ed.sock, "--remote-send", cmd], { timeout: 1500 });
+    } catch (_) {}
+    cx?.notify?.();
+  }
+
+  async toggleNvimFullscreenAwait(cx) {
+    const ed = this.nvimEd;
+    if (!ed || ed.closed || ed.isTogglingFullscreen) return;
+    ed.fullscreen = !ed.fullscreen;
+    this.reattachNvimOverlay(ed);
+    this.syncNvimState();
+    if (ed.split) {
+      try {
+        await exec("nvim", ["--server", ed.sock, "--remote-send", "<C-\\><C-n>:wincmd =<CR>"], { timeout: 1000 });
+      } catch (_) {}
+    }
     cx?.notify?.();
   }
 

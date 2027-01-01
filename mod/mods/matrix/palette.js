@@ -18,7 +18,7 @@ const CARD_W = 212;
 const NEW_CARD_W = 148;
 const CARD_MAX_H = 128;
 const CARD_GAP = 10;
-const CAT_SIDEBAR_W = 160;
+const CAT_SIDEBAR_W = 236;
 
 export class PaletteView extends View {
   init(p) {
@@ -204,58 +204,15 @@ export class PaletteView extends View {
 
     const catEdit = h.catEdit || null;
     const catListItems = [];
-    const renderCatRow = item => {
+    const renderCatCell = item => {
       const selected = !query && activeCat === item.id;
-      const isRenaming = Boolean(catEdit && catEdit.mode === "rename" && catEdit.catId === item.id && catEdit.state);
-      if (isRenaming) {
-        return h_flex()
-          .id(`mx-cat-rename-${item.id}`)
-          .w_full()
-          .h(26)
-          .flex_none()
-          .px(5)
-          .gap(4)
-          .rounded(5)
-          .items_center()
-          .bg(INPUT_BG)
-          .border(1)
-          .border_color(CYAN)
-          .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-          .on_key_down((ev, cx) => {
-            if (String(ev?.key || "").toLowerCase() === "escape") {
-              cx.stop_propagation();
-              h.cancelCatEdit(cx);
-            }
-          })
-          .child(Input.new(catEdit.state).flex_1().min_w(0).h_full().text_size(11.5).text_color(WHITE))
-          .child(
-            div()
-              .id(`mx-cat-del-${item.id}`)
-              .flex_none()
-              .px(4)
-              .py(1)
-              .rounded(3)
-              .bg(alpha(RED, 0.22))
-              .text_size(11)
-              .font_weight(700)
-              .text_color(RED)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                cx.stop_propagation();
-                h.cancelCatEdit(cx, true);
-                h.requestDeleteCategory(item.id, item.label, item.count, cx);
-              })
-              .child("×")
-          );
-      }
-
-      let rowEl = h_flex()
+      let cell = h_flex()
         .id(`mx-cat-${item.id}`)
-        .w_full()
+        .flex_1()
+        .min_w(0)
         .h(26)
-        .flex_none()
         .px(7)
-        .gap(5)
+        .gap(4)
         .rounded(5)
         .items_center()
         .justify_between()
@@ -280,8 +237,8 @@ export class PaletteView extends View {
         .child(
           div()
             .flex_none()
-            .min_w(20)
-            .px(4.5)
+            .min_w(18)
+            .px(4)
             .py(0.5)
             .rounded(4)
             .bg(selected ? alpha(item.color, 0.25) : INPUT_BG)
@@ -295,8 +252,8 @@ export class PaletteView extends View {
         );
 
       if (item.isCustom) {
-        rowEl = rowEl
-          .on_mouse_down("right", (ev, cx) => {
+        cell = cell
+          .on_mouse_down("right", (_ev, cx) => {
             cx.stop_propagation();
             h.beginRenameCategory(item.id, item.label, cx);
           })
@@ -305,20 +262,116 @@ export class PaletteView extends View {
             if (entering) cx.notify();
           });
       }
-      return rowEl;
+      return cell;
     };
 
-    for (let i = 0; i < builtinRows.length; i++) {
-      catListItems.push(renderCatRow(builtinRows[i]));
-    }
+    const renderRenameRow = item =>
+      h_flex()
+        .id(`mx-cat-rename-${item.id}`)
+        .w_full()
+        .h(26)
+        .flex_none()
+        .px(5)
+        .gap(4)
+        .rounded(5)
+        .items_center()
+        .bg(INPUT_BG)
+        .border(1)
+        .border_color(CYAN)
+        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+        .on_key_down((ev, cx) => {
+          if (String(ev?.key || "").toLowerCase() === "escape") {
+            cx.stop_propagation();
+            h.cancelCatEdit(cx);
+          }
+        })
+        .child(Input.new(catEdit.state).flex_1().min_w(0).h_full().text_size(11.5).text_color(WHITE))
+        .child(
+          div()
+            .id(`mx-cat-del-${item.id}`)
+            .flex_none()
+            .px(4)
+            .py(1)
+            .rounded(3)
+            .bg(alpha(RED, 0.22))
+            .text_size(11)
+            .font_weight(700)
+            .text_color(RED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              cx.stop_propagation();
+              h.cancelCatEdit(cx, true);
+              h.requestDeleteCategory(item.id, item.label, item.count, cx);
+            })
+            .child("×")
+        );
+
+    const renderAddCatCell = () =>
+      h_flex()
+        .id("mx-cat-add-btn")
+        .flex_1()
+        .min_w(0)
+        .h(26)
+        .px(6)
+        .gap(4)
+        .rounded(5)
+        .items_center()
+        .justify_center()
+        .bg(alpha(PINK, 0.08))
+        .border(1)
+        .border_color(alpha(PINK, 0.42))
+        .cursor_pointer()
+        .on_hover((entering, cx) => {
+          h.setGlobalHint("mx-cat-add", "Add custom node category", "+", entering);
+          if (entering) cx.notify();
+        })
+        .on_mouse_down("left", (_e, cx) => {
+          cx.stop_propagation();
+          h.beginCreateCategory(cx);
+        })
+        .child(div().text_size(12.5).font_weight(700).text_color(PINK).child("+"))
+        .child(div().text_size(11).font_weight(600).text_color(MUTED).child("Category"));
+
+    // Pack items cleanly into equal-width 2-column rows!
+    const pushTwoColCells = cells => {
+      for (let i = 0; i < cells.length; i += 2) {
+        const left = cells[i];
+        const right = i + 1 < cells.length ? cells[i + 1] : div().flex_1().min_w(0).h(26);
+        catListItems.push(
+          h_flex()
+            .w_full()
+            .flex_none()
+            .gap(4)
+            .items_center()
+            .child(left)
+            .child(right)
+        );
+      }
+    };
+
+    pushTwoColCells(builtinRows.map(renderCatCell));
     catListItems.push(
       div().w_full().h(1).flex_none().my(2).bg(BORDER_SUBTLE)
     );
+
+    const customCells = [];
     for (let i = 0; i < customRows.length; i++) {
-      catListItems.push(renderCatRow(customRows[i]));
+      const item = customRows[i];
+      const isRenaming = Boolean(catEdit && catEdit.mode === "rename" && catEdit.catId === item.id && catEdit.state);
+      if (isRenaming) {
+        if (customCells.length > 0) {
+          pushTwoColCells(customCells.splice(0));
+        }
+        catListItems.push(renderRenameRow(item));
+      } else {
+        customCells.push(renderCatCell(item));
+      }
     }
 
     if (catEdit && catEdit.mode === "create" && catEdit.state) {
+      if (customCells.length > 0) {
+        pushTwoColCells(customCells.splice(0));
+      }
       catListItems.push(
         h_flex()
           .id("mx-cat-new-input")
@@ -341,32 +394,8 @@ export class PaletteView extends View {
           .child(Input.new(catEdit.state).w_full().h_full().text_size(11.5).text_color(WHITE))
       );
     } else {
-      catListItems.push(
-        h_flex()
-          .id("mx-cat-add-btn")
-          .w_full()
-          .h(26)
-          .flex_none()
-          .px(7)
-          .gap(5)
-          .rounded(5)
-          .items_center()
-          .justify_center()
-          .bg(alpha(PINK, 0.08))
-          .border(1)
-          .border_color(alpha(PINK, 0.42))
-          .cursor_pointer()
-          .on_hover((entering, cx) => {
-            h.setGlobalHint("mx-cat-add", "Add custom node category", "+", entering);
-            if (entering) cx.notify();
-          })
-          .on_mouse_down("left", (_e, cx) => {
-            cx.stop_propagation();
-            h.beginCreateCategory(cx);
-          })
-          .child(div().text_size(12.5).font_weight(700).text_color(PINK).child("+"))
-          .child(div().text_size(11).font_weight(600).text_color(MUTED).child("Category"))
-      );
+      customCells.push(renderAddCatCell());
+      pushTwoColCells(customCells);
     }
 
     const catSidebar = v_flex()

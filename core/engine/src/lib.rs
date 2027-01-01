@@ -1344,4 +1344,80 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
         crate::session::delete_session(sid);
         let _ = std::fs::remove_file(spool);
     }
+
+    #[test]
+    fn pre_cords_ignore_bash_comments_in_custom_run_sh() {
+        let tmp = format!("/tmp/mx_precord_comment_test_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let sid = format!("test-precord-comments-{}", std::process::id());
+        let _ = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::OpenSession {
+                session_id: sid.clone(),
+                mode: SessionMode::Scratch,
+                cwd: tmp.clone(),
+                cmd: None,
+                file: None,
+                spool_path: None,
+                edited_stage: false,
+                start_collapsed: false,
+                resume: false,
+                block_id: None,
+                stage: 0,
+                exit_code: None,
+                total_lines: None,
+            },
+        )
+        .unwrap();
+
+        let bat_kdl = r#"
+node "bat-test" name="bat" family="yours" effect="reads" summary="Read with style" {
+  ports {
+    out "out" kind="stream"
+    out "status" kind="status"
+  }
+  layout {
+    preview lines=2
+  }
+}
+"#;
+        let bat_sh = r#"#!/usr/bin/env bash
+# shellcheck source=.matrix_env.sh
+# Auto-injected from node.kdl controls:
+#   $pattern     (text-input: Pattern)
+#   $ignore_case (toggle: "-i")
+set -euo pipefail
+echo "${paths}" # trailing comment $comment_only
+"#;
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "bat-test".into(),
+                kdl_source: bat_kdl.into(),
+                run_sh: bat_sh.into(),
+                readme_md: None,
+                project_only: true,
+            },
+        )
+        .unwrap();
+        let v = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "bat-test".into(),
+                gx: 10,
+                gy: 4,
+            },
+        )
+        .unwrap();
+        let bn = v.nodes.iter().find(|n| n.node_type == "bat-test").expect("bat-test node placed");
+        assert_eq!(
+            bn.pre_cords,
+            vec!["$paths".to_string()],
+            "comments (# $pattern, # $ignore_case, # $comment_only) must NEVER appear as pre-cords"
+        );
+
+        crate::session::delete_session(&sid);
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

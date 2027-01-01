@@ -2348,6 +2348,9 @@ local function apply_matrix_chrome()
   vim.opt.updatetime = 200
   vim.opt.autoread = true
   vim.opt.winbar = ""
+  vim.opt.equalalways = true
+  vim.opt.splitright = true
+  vim.opt.fillchars:append({ vert = "│" })
   pcall(function()
     require("lualine").hide({ unhide = false })
   end)

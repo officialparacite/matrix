@@ -36,10 +36,11 @@ node "my-node" name="my-node" family="yours" effect="pure" summary="Custom bash 
     }
     preview lines=2
 
-    // --- UI Widget Cheatsheet (Click +chips above or uncomment!) ---
+    // --- UI Widget Cheatsheet (Uncomment any widget below to add it!) ---
     // row { number "limit" label="Max Lines" default=10 min=1 max=500 step=5 port=#true }
     // row { dropdown "mode" label="Mode" options="lines,words,chars" default="lines" }
     // row { path "target" label="File" default="" placeholder="path…" port=#true flex=1 }
+    // row { glob-input "paths" label="Files" default="*.log" placeholder="*.log or path" port=#true flex=1 }
     // row { code "expr" label="Filter" lang="jq" lines=3 default="." flex=1 }
     // section "Advanced" collapsed=#true {
     //   row { text "extra" label="Extra" default="" visible_when="mode != 'chars'" flex=1 }
@@ -54,10 +55,8 @@ node "my-node" name="my-node" family="yours" effect="pure" summary="Custom bash 
 /// Clean starter `run.sh` paired with `STARTER_KDL_TEMPLATE`.
 pub const STARTER_RUN_SH: &str = r#"#!/usr/bin/env bash
 # shellcheck source=.matrix_env.sh
-# Auto-injected from node.kdl controls & input ports:
-#   $pattern     (text-input: Pattern)
-#   $ignore_case (toggle: "-i" when ON, "" when OFF)
-#   stdin        (stream input)
+# Add `# matrix: inline` on the next line to compile single commands without a wrapper function.
+# Controls declared in node.kdl are auto-injected as shell variables (see .matrix_env.sh).
 
 set -euo pipefail
 
@@ -70,9 +69,9 @@ pub const STARTER_README_MD: &str = r#"# my-node — Custom Bash Node
 
 Edit **`run.sh`** for the Bash logic and **`node.kdl`** for the card UI & ports.
 
-- Click any **`+$var`** chip above `run.sh` to insert that control's variable.
-- Press **`Ctrl+S`** to save and refresh live output immediately.
-- Click **`$EDITOR`** (`e`) to open this folder in Neovim with `.matrix_env.sh` autocomplete.
+- Switch between **`run.sh`**, **`node.kdl`**, and **`?`** in the titlebar, or click the **Split** icon to edit `run.sh` and `node.kdl` side by side.
+- Leaving Insert mode (`Esc`) or saving (`:w`) automatically hot-reloads the node and refreshes live output.
+- Every control declared in `node.kdl` is written to `.matrix_env.sh` for Neovim LSP & ShellCheck autocomplete.
 "#;
 
 /// Auto-generate `.matrix_env.sh` (like `__builtins__.py` in The Farmer Was Replaced)

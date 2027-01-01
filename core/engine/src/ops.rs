@@ -3524,38 +3524,53 @@ pub fn fold_full_bash(sess: &SessionData, reg: &NodeRegistry) -> String {
     cur.emit_bash(reg)
 }
 
-/// Extract up to 3 unwired `$VAR` / `${VAR}` / `$1` references for Bitwig-style Pre-Cord stubs!
+/// Extract up to 3 unwired `$VAR` / `${VAR}` / `$1` references for Bitwig-style Pre-Cord stubs.
+/// Skips `#` Bash comments (outside quotes, at token boundaries) so commented documentation
+/// like `# $pattern` in `run.sh` never generates phantom Pre-Cord pills.
 fn extract_pre_cords(bash: &str, defined: &HashSet<String>) -> Vec<String> {
     let bytes = bash.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
     let mut in_sgl = false;
     let mut in_dbl = false;
+    let mut at_token_start = true;
     while i < bytes.len() && out.len() < 3 {
         if in_sgl {
             if bytes[i] == b'\'' {
                 in_sgl = false;
             }
+            at_token_start = false;
             i += 1;
             continue;
         }
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            at_token_start = false;
             i += 2;
             continue;
         }
         if bytes[i] == b'"' {
             in_dbl = !in_dbl;
+            at_token_start = false;
             i += 1;
             continue;
         }
         if !in_dbl && bytes[i] == b'\'' {
             in_sgl = true;
+            at_token_start = false;
             i += 1;
+            continue;
+        }
+        if !in_dbl && at_token_start && bytes[i] == b'#' {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
+            }
+            at_token_start = true;
             continue;
         }
         if bytes[i] == b'$' && i + 1 < bytes.len() {
             let next = bytes[i + 1];
             if next == b'(' {
+                at_token_start = true;
                 i += 2;
                 continue;
             }
@@ -3581,6 +3596,7 @@ fn extract_pre_cords(bash: &str, defined: &HashSet<String>) -> Vec<String> {
                 ("", i + 1)
             };
             i = end_idx;
+            at_token_start = false;
             if raw_name.is_empty() || defined.contains(raw_name) {
                 continue;
             }
@@ -3597,6 +3613,9 @@ fn extract_pre_cords(bash: &str, defined: &HashSet<String>) -> Vec<String> {
                 out.push(stub);
             }
         } else {
+            let b = bytes[i];
+            at_token_start = !in_dbl
+                && matches!(b, b' ' | b'\t' | b'\r' | b'\n' | b';' | b'&' | b'|' | b'(' | b')');
             i += 1;
         }
     }
