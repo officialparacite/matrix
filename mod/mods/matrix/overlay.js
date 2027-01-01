@@ -4,7 +4,7 @@
 //     wire-only vs node marquee live pills, right-drag red knife wire cutter,
 //     contextual Quick-Add fuzzy popup at cursor, and centered custom-node delete modal!
 import { View, div, PathBuilder } from "gpui-kit";
-import { h_flex, v_flex, Editor } from "gpui-base";
+import { h_flex, v_flex, Editor, TextView, Scrollbar } from "gpui-base";
 import {
   CARD_BG, INPUT_BG, BORDER, BORDER_SUBTLE, WHITE, CYAN, AMBER, GREEN, ORANGE, FG, MUTED, DIM, RED, VIOLET, PINK, SKY,
   GRID_UNIT, CARD_HEADER_H, CARD_PORT_INSET,
@@ -1154,20 +1154,22 @@ export class OverlayView extends View {
             .when(ed.dirty, el => el.child(div().flex_none().text_size(11).font_weight(700).text_color(AMBER).child("●")))
             .child(tabBtn("bash", "run.sh", !ed.split && ed.tab === "bash"))
             .child(tabBtn("kdl", "node.kdl", !ed.split && ed.tab === "kdl"))
-            .child(tabBtn("help", "? Help", ed.tab === "help"))
+            .child(tabBtn("help", "Help", ed.tab === "help"))
         )
         .child(
           h_flex()
             .flex_none()
             .items_center()
             .gap(4)
-            .child(miniAction("split", "⊞", ed.split, CYAN, (_e, cx) => h.toggleFloatingEditorSplit(ed.key, cx)))
-            .child(miniAction("wrap", "↩", ed.wrap, AMBER, (_e, cx) => h.toggleFloatingEditorWrap(ed.key, cx)))
+            .child(miniAction("split", "Split", ed.split, CYAN, (_e, cx) => h.toggleFloatingEditorSplit(ed.key, cx)))
+            .when(ed.tab !== "help", el =>
+              el.child(miniAction("wrap", "Wrap", ed.wrap, AMBER, (_e, cx) => h.toggleFloatingEditorWrap(ed.key, cx)))
+            )
             .child(miniAction("ext", "$EDITOR", false, VIOLET, (_e, cx) => h.openFloatingEditorInExternalEditor(ed.key, cx)))
             .when(ed.isFactoryOverride, el =>
-              el.child(miniAction("reset", "↺", false, ORANGE, (_e, cx) => h.resetFactoryNode(ed.nodeType, cx)))
+              el.child(miniAction("reset", "Reset", false, ORANGE, (_e, cx) => h.resetFactoryNode(ed.nodeType, cx)))
             )
-            .child(miniAction("save", ed.saving ? "…" : "Save ^S", ed.dirty, GREEN, (_e, cx) => h.saveFloatingEditor(ed.key, cx, true)))
+            .child(miniAction("save", ed.saving ? "…" : "Save", ed.dirty, GREEN, (_e, cx) => h.saveFloatingEditor(ed.key, cx, true)))
             .child(miniAction("close", "×", false, MUTED, (_e, cx) => h.closeFloatingEditor(ed.key, cx)))
         );
 
@@ -1231,66 +1233,39 @@ export class OverlayView extends View {
           })()
         : null;
 
-      // Main body: `run.sh`, `node.kdl`, Split (`run.sh | node.kdl`), or rendered Markdown `? Help`
+      // Main body: `run.sh`, `node.kdl`, Split (`run.sh | node.kdl`), or Herdr native Markdown `? Help`
       let mainBody;
       if (showHelp) {
-        const mdLines = String(ed.readmeText || "# Help\nNo README.md provided.").split("\n");
-        const helpCol = v_flex()
-          .id(`mx-fe-help-${fi}`)
+        const mdText = String(ed.readmeText || "# Help\n\nNo `README.md` provided for this node.");
+        mainBody = v_flex()
+          .relative()
           .flex_1()
           .w_full()
           .min_h(0)
-          .p(12)
-          .gap(4)
-          .overflow_hidden()
           .bg("#07100c")
-          .on_scroll_wheel((ev, cx) => {
-            cx.stop_propagation();
-            const dy = Number(ev?.delta_y ?? ev?.delta?.y ?? 0);
-            const maxS = Math.max(0, mdLines.length - 10);
-            ed.helpScroll = clamp((ed.helpScroll || 0) + (dy < 0 ? 2 : -2), 0, maxS);
-            h.notifyOverlayOnly(cx);
-          });
-        const cleanMd = s => s.replace(/\*\*([^*]+)\*\*/g, "$1").replace(/`([^`]+)`/g, "$1");
-        const startL = clamp(ed.helpScroll || 0, 0, Math.max(0, mdLines.length - 1));
-        for (let li = startL; li < Math.min(mdLines.length, startL + 18); li++) {
-          const rawL = mdLines[li];
-          const t = rawL.trim();
-          if (!t) {
-            helpCol.child(div().h(4).flex_none());
-          } else if (t.startsWith("# ")) {
-            helpCol.child(div().w_full().text_size(15).font_weight(700).text_color(WHITE).child(safeText(cleanMd(t.slice(2)))));
-          } else if (t.startsWith("### ") || t.startsWith("## ")) {
-            helpCol.child(div().w_full().pt(4).text_size(12.5).font_weight(700).text_color(CYAN).child(safeText(cleanMd(t.replace(/^#+\s*/, "")))));
-          } else if (t.startsWith("- ")) {
-            const bodyRaw = t.slice(2);
-            const boldLead = bodyRaw.match(/^\*\*([^*]+)\*\*\s*(.*)$/);
-            helpCol.child(
-              h_flex()
-                .w_full()
-                .gap(6)
-                .items_start()
-                .child(div().flex_none().text_size(12).text_color(accent).child("•"))
-                .when(Boolean(boldLead), el =>
-                  el.child(
-                    h_flex()
-                      .flex_1()
-                      .min_w(0)
-                      .flex_wrap()
-                      .gap(4)
-                      .child(div().flex_none().text_size(12).font_weight(700).text_color(WHITE).child(safeText(cleanMd(boldLead[1]))))
-                      .child(div().flex_1().min_w(0).text_size(12).text_color(FG).child(safeText(cleanMd(boldLead[2]))))
-                  )
-                )
-                .when(!boldLead, el =>
-                  el.child(div().flex_1().min_w(0).text_size(12).text_color(FG).child(safeText(cleanMd(bodyRaw))))
-                )
-            );
-          } else {
-            helpCol.child(div().w_full().text_size(12).text_color(MUTED).child(safeText(cleanMd(t))));
-          }
-        }
-        mainBody = helpCol;
+          .child(
+            div()
+              .id(`mx-fe-help-scroll-${fi}`)
+              .size_full()
+              .min_h(0)
+              .p(14)
+              .pr(18)
+              .overflow_y_scroll()
+              .on_scroll_wheel((_e, cx) => cx.stop_propagation())
+              .child(
+                TextView.markdown(`mx-fe-md-${fi}`, mdText)
+                  .selectable(true)
+                  .raw_html(false)
+                  .text_size(12.5)
+                  .text_color(FG)
+              )
+          )
+          .child(
+            Scrollbar.vertical(`mx-fe-help-scroll-${fi}`)
+              .mode("always")
+              .absolute()
+              .inset_0()
+          );
       } else if (ed.split) {
         mainBody = h_flex()
           .flex_1()
@@ -1496,6 +1471,9 @@ export class OverlayView extends View {
           .on_key_down((ev, cx) => {
             const k = String(ev?.key || "");
             const m = ev?.modifiers || {};
+            // CRITICAL GPUI RULE: NEVER call `cx.stop_propagation()` on normal printable keys!
+            // GPUI's Phase-3 `InputHandler::replace_text_in_range` relies on `KeyDownEvent`
+            // finishing propagation to insert typed characters into `Editor`.
             if (k === "escape") {
               cx.stop_propagation();
               h.closeFloatingEditor(ed.key, cx);
@@ -1509,9 +1487,7 @@ export class OverlayView extends View {
             if (m.alt && k === "z") {
               cx.stop_propagation();
               h.toggleFloatingEditorWrap(ed.key, cx);
-              return;
             }
-            cx.stop_propagation();
           })
           .child(
             v_flex()

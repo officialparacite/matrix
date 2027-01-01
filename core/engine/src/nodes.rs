@@ -1791,38 +1791,77 @@ pub fn write_user_node_bundle(
 
 /// Copy-on-write materialize a node bundle on disk (generating `.matrix_env.sh` for LSP/shellcheck)
 /// so `$EDITOR` (Neovim) can edit real files with zero risk to built-in factory presets.
+/// Optional drafts (`draft_kdl` / `draft_sh` / `draft_md`) are written verbatim even when partially
+/// edited so `$EDITOR` never refuses to open on a typo!
 pub fn materialize_node_bundle(
     node_type: &str,
     project_cwd: Option<&str>,
+    draft_kdl: Option<&str>,
+    draft_sh: Option<&str>,
+    draft_md: Option<&str>,
 ) -> Result<BundlePathsView, String> {
-    if node_type.is_empty()
-        || node_type.len() > 64
-        || has_control_chars(node_type)
-        || sanitize_slug(node_type, "") != node_type
-    {
-        return Err("invalid node id".to_string());
-    }
     let reg = NodeRegistry::load(project_cwd);
-    let item = reg
-        .get(node_type)
-        .ok_or_else(|| format!("node '{node_type}' not found"))?;
-    let bdir = if let Some(ref existing) = item.bundle_dir {
-        let env_stub = render_matrix_env_stub(&item.spec);
-        let _ = write_atomic_file(existing, ".matrix_env.sh", &env_stub, false);
+    let item = reg.get(node_type);
+    let slug = if let Some(it) = item {
+        it.spec.id.clone()
+    } else {
+        // Brand-new unsaved node draft: extract `node "<id>"` from draft_kdl or sanitize node_type
+        let parsed_id = draft_kdl
+            .and_then(|raw| parse_kdl_node_spec(raw).ok())
+            .map(|sp| sp.id)
+            .unwrap_or_else(|| sanitize_slug(node_type, "my-node"));
+        let s = sanitize_slug(&parsed_id, "my-node");
+        if s.is_empty() || s.len() > 64 || has_control_chars(&s) {
+            return Err("invalid node id".to_string());
+        }
+        s
+    };
+
+    let bdir = if let Some(existing) = item.and_then(|it| it.bundle_dir.as_ref()) {
         existing.clone()
     } else {
         let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
-        let dir = root.join(&item.spec.id);
+        let dir = root.join(&slug);
         std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create node folder: {e}"))?;
-        write_atomic_file(&dir, "node.kdl", &item.source, false)?;
-        write_atomic_file(&dir, "run.sh", &item.run_sh, true)?;
-        let env_stub = render_matrix_env_stub(&item.spec);
-        write_atomic_file(&dir, ".matrix_env.sh", &env_stub, false)?;
-        write_atomic_file(&dir, "README.md", &item.readme_md, false)?;
         dir
     };
+
+    let kdl_text = draft_kdl
+        .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
+        .map(|s| s.to_string())
+        .or_else(|| item.map(|it| it.source.clone()))
+        .unwrap_or_else(|| crate::kdl_nodes::STARTER_KDL_TEMPLATE.to_string());
+    let sh_text = draft_sh
+        .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
+        .map(|s| s.to_string())
+        .or_else(|| item.map(|it| it.run_sh.clone()))
+        .unwrap_or_else(|| crate::kdl_nodes::STARTER_RUN_SH.to_string());
+    let md_text = draft_md
+        .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
+        .map(|s| s.to_string())
+        .or_else(|| item.map(|it| it.readme_md.clone()))
+        .unwrap_or_else(|| crate::kdl_nodes::STARTER_README_MD.to_string());
+
+    if draft_kdl.is_some() || !bdir.join("node.kdl").is_file() {
+        write_atomic_file(&bdir, "node.kdl", &kdl_text, false)?;
+    }
+    if draft_sh.is_some() || !bdir.join("run.sh").is_file() {
+        write_atomic_file(&bdir, "run.sh", &sh_text, true)?;
+    }
+    if draft_md.is_some() || !bdir.join("README.md").is_file() {
+        write_atomic_file(&bdir, "README.md", &md_text, false)?;
+    }
+    // Always refresh `.matrix_env.sh` from best-effort parsed KDL (or existing spec)
+    let env_spec = parse_kdl_node_spec(&kdl_text)
+        .ok()
+        .or_else(|| item.map(|it| it.spec.clone()));
+    if let Some(ref sp) = env_spec {
+        let env_stub = render_matrix_env_stub(sp);
+        let _ = write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false);
+    }
+
     Ok(BundlePathsView {
-        node_type: item.spec.id.clone(),
+        node_type: slug,
         dir: bdir.to_string_lossy().to_string(),
         run_sh: bdir.join("run.sh").to_string_lossy().to_string(),
         node_kdl: bdir.join("node.kdl").to_string_lossy().to_string(),

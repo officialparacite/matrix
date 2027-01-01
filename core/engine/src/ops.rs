@@ -265,9 +265,20 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 Err(format!("session '{session_id}' not found"))
             }
         }
-        MatrixCommand::MaterializeNodeBundle { node_type } => {
+        MatrixCommand::MaterializeNodeBundle {
+            node_type,
+            kdl_source,
+            run_sh,
+            readme_md,
+        } => {
             let sess = load_session(session_id)?;
-            let paths = materialize_node_bundle(&node_type, Some(&sess.cwd))?;
+            let paths = materialize_node_bundle(
+                &node_type,
+                Some(&sess.cwd),
+                kdl_source.as_deref(),
+                run_sh.as_deref(),
+                readme_md.as_deref(),
+            )?;
             let reg = NodeRegistry::load(Some(&sess.cwd));
             let mut view = build_view(&sess, &reg, Vec::new());
             view.materialized_bundle = Some(paths);
@@ -1507,10 +1518,18 @@ pub fn apply_in_memory(
                 .iter()
                 .find(|n| n.node_type == node_type)
                 .map(|n| n.id);
+            let existing_readme = if readme_md.is_none() {
+                reg.get(&node_type)
+                    .filter(|r| r.has_custom_readme)
+                    .map(|r| r.readme_md.clone())
+            } else {
+                None
+            };
+            let effective_readme = readme_md.as_deref().or(existing_readme.as_deref());
             match write_user_node_bundle(
                 &kdl_source,
                 &run_sh,
-                readme_md.as_deref(),
+                effective_readme,
                 Some(&sess.cwd),
                 project_only,
             ) {

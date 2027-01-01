@@ -7,7 +7,7 @@
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input, EditorState } from "gpui-base";
 import {
-  shared, setShared, run, exec, nextCommand, home, checking,
+  shared, setShared, run, exec, nextCommand, home, spaces, checking,
 } from "herdr";
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
@@ -407,7 +407,8 @@ export default class MatrixView extends View {
     // Wait briefly if queue is draining so IPC commands never race user clicks
     let waits = 0;
     while (this.cmdRunning && waits < 60) {
-      await new Promise(r => setTimeout(r, 15));
+      if (cx?.sleep) await cx.sleep(15);
+      else break;
       waits++;
     }
     if (!this.alive) return null;
@@ -717,6 +718,30 @@ export default class MatrixView extends View {
               if (fe.save === true) {
                 await this.saveFloatingEditorAwait(cur.key, cx, true);
               }
+              if (fe.openExternal === true) {
+                await this.openFloatingEditorInExternalEditorAwait(cur.key, cx);
+              }
+              if (typeof fe.dumpTo === "string" && fe.dumpTo.startsWith("/tmp/")) {
+                let bVal = cur.bashText;
+                let kVal = cur.kdlText;
+                try { if (cur.bashState) bVal = cur.bashState.value(); } catch (_) {}
+                try { if (cur.kdlState) kVal = cur.kdlState.value(); } catch (_) {}
+                const payload = JSON.stringify({
+                  key: cur.key,
+                  nodeType: cur.nodeType,
+                  tab: cur.tab,
+                  split: cur.split,
+                  wrap: cur.wrap,
+                  dirty: cur.dirty,
+                  error: cur.error,
+                  bundleDir: cur.bundleDir,
+                  bash: bVal,
+                  kdl: kVal,
+                });
+                try {
+                  await exec("sh", ["-c", 'printf "%s" "$2" > "$1"', "--", fe.dumpTo, payload], { timeout: 1000 });
+                } catch (_) {}
+              }
             }
           }
         }
@@ -985,7 +1010,8 @@ export default class MatrixView extends View {
     const makeOne = (kind, val) => {
       try {
         const st = EditorState.new({
-          language: kind === "bash" ? "bash" : "toml",
+          // Herdr ships built-in `bash` and `js` grammars; `js` highlights KDL `//` comments, `{ }`, `"strings"`, numbers & booleans cleanly!
+          language: kind === "bash" ? "bash" : "js",
           value: String(val ?? ""),
           line_numbers: true,
           folding: false,
@@ -1126,10 +1152,15 @@ export default class MatrixView extends View {
 
     this.rebuildFloatingEditorState(ed, "both", cx);
     this.floatingEditors.push(ed);
-    try {
-      if (ed.tab === "kdl" && !ed.split) ed.kdlState?.focus?.();
-      else if (ed.tab === "bash" || ed.split) ed.bashState?.focus?.();
-    } catch (_) {}
+    const focusTarget = () => {
+      if (!this.alive || ed.closed) return;
+      try {
+        if (ed.tab === "kdl" && !ed.split) ed.kdlState?.focus?.();
+        else if (ed.tab === "bash" || ed.split) ed.bashState?.focus?.();
+      } catch (_) {}
+    };
+    focusTarget();
+    try { cx?.timer?.after?.(25, focusTarget); } catch (_) {}
     this.notifyAll(cx);
   }
 
@@ -1205,31 +1236,49 @@ export default class MatrixView extends View {
   toggleFloatingEditorWrap(key, cx) {
     const ed = this.floatingEditors.find(e => e.key === key);
     if (!ed) return;
-    try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
-    try { if (ed.kdlState) ed.kdlText = ed.kdlState.value(); } catch (_) {}
     ed.wrap = !ed.wrap;
-    this.rebuildFloatingEditorState(ed, "both", cx);
+    let usedNative = false;
     try {
-      if (ed.tab === "kdl" && !ed.split) ed.kdlState?.focus?.();
-      else ed.bashState?.focus?.();
-    } catch (_) {}
+      if (ed.bashState?.set_soft_wrap) { ed.bashState.set_soft_wrap(ed.wrap); usedNative = true; }
+      if (ed.kdlState?.set_soft_wrap) { ed.kdlState.set_soft_wrap(ed.wrap); usedNative = true; }
+    } catch (_) {
+      usedNative = false;
+    }
+    if (!usedNative) {
+      try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
+      try { if (ed.kdlState) ed.kdlText = ed.kdlState.value(); } catch (_) {}
+      this.rebuildFloatingEditorState(ed, "both", cx);
+    }
     this.notifyOverlayOnly(cx);
   }
 
   insertVarIntoFloatingEditor(key, varName, isFlagToggle, cx) {
     const ed = this.floatingEditors.find(e => e.key === key);
     if (!ed) return;
-    try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
     const snippet = isFlagToggle ? `\${${varName}}` : `"$${varName}"`;
-    const cur = String(ed.bashText || "");
-    const endsNl = cur.endsWith("\n");
-    const base = endsNl ? cur.slice(0, -1) : cur;
-    const sep = base.length === 0 || /\s$/.test(base) ? "" : " ";
-    ed.bashText = `${base}${sep}${snippet}${endsNl ? "\n" : ""}`;
-    ed.dirty = true;
     if (ed.tab === "help") ed.tab = "bash";
-    this.rebuildFloatingEditorState(ed, "bash", cx);
-    try { ed.bashState?.focus?.(); } catch (_) {}
+    let inserted = false;
+    try {
+      if (ed.bashState?.replace) {
+        ed.bashState.focus?.();
+        ed.bashState.replace(snippet);
+        ed.bashText = ed.bashState.value();
+        inserted = true;
+      }
+    } catch (_) {
+      inserted = false;
+    }
+    if (!inserted) {
+      try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
+      const cur = String(ed.bashText || "");
+      const endsNl = cur.endsWith("\n");
+      const base = endsNl ? cur.slice(0, -1) : cur;
+      const sep = base.length === 0 || /\s$/.test(base) ? "" : " ";
+      ed.bashText = `${base}${sep}${snippet}${endsNl ? "\n" : ""}`;
+      this.rebuildFloatingEditorState(ed, "bash", cx);
+      try { ed.bashState?.focus?.(); } catch (_) {}
+    }
+    ed.dirty = true;
     this.notifyOverlayOnly(cx);
   }
 
@@ -1344,47 +1393,86 @@ export default class MatrixView extends View {
 
   openFloatingEditorInExternalEditor(key, cx) {
     cx.spawn(async c => {
-      const ed = this.floatingEditors.find(e => e.key === key);
-      if (!ed || ed.closed) return;
-      if (ed.isNew || ed.dirty) {
-        await this.saveFloatingEditorAwait(key, c, false);
-        if (ed.error || ed.isNew) return;
-      }
-      const view = await this.dispatchCmdAwait({
-        op: "materialize_node_bundle",
-        node_type: ed.nodeType,
-      }, c);
-      const paths = view?.materialized_bundle;
-      if (!paths || !paths.run_sh || !paths.node_kdl) {
-        ed.error = "Failed to materialize node bundle on disk";
-        this.notifyOverlayOnly(c);
-        return;
-      }
-      ed.bundleDir = paths.dir;
-      ed.bundlePaths = paths;
-      const originTab = this.openReq?.tab || "";
-      const sq = s => `'${String(s).replace(/'/g, "'\\''")}'`;
-      // Base64URL of `{"action":"ui","reloadBundles":true}` (pure constant, zero btoa dependency)
-      const reloadPayload = "eyJhY3Rpb24iOiJ1aSIsInJlbG9hZEJ1bmRsZXMiOnRydWV9";
-      const editorCmd = `\${EDITOR:-nvim}`;
-      const returnCmd = originTab
-        ? `herdr-app do tab.select --id ${sq(originTab)} >/dev/null 2>&1 || true; `
-        : "";
-      const shLine = `cd ${sq(paths.dir)} && ${editorCmd} -O ${sq(paths.run_sh)} ${sq(paths.node_kdl)}; ${returnCmd}herdr-app do matrix.ipc:${reloadPayload} >/dev/null 2>&1 || true`;
-      try {
-        run("tab.new", {
-          name: `edit ${ed.name}`,
-          folder: paths.dir,
-          argv: ["exec", "sh", "-c", shLine],
-        });
-        this.statusMsg = { err: false, text: `Opened ${ed.name} in $EDITOR — save (:w) to hot-reload live!` };
-        this.notifyAll(c);
-        this.startBundleMtimePoll(ed, paths, c);
-      } catch (err) {
-        ed.error = `Could not launch $EDITOR: ${err?.message || err}`;
-        this.notifyOverlayOnly(c);
-      }
+      await this.openFloatingEditorInExternalEditorAwait(key, c);
     });
+  }
+
+  async openFloatingEditorInExternalEditorAwait(key, cx) {
+    const ed = this.floatingEditors.find(e => e.key === key);
+    if (!ed || ed.closed) return false;
+    try { if (ed.bashState) ed.bashText = ed.bashState.value(); } catch (_) {}
+    try { if (ed.kdlState) ed.kdlText = ed.kdlState.value(); } catch (_) {}
+    // Always materialize the live draft on disk (even if dirty or mid-syntax-error!)
+    // so `$EDITOR` is always an instant escape hatch to edit `run.sh` + `node.kdl` in Neovim!
+    const view = await this.dispatchCmdAwait({
+      op: "materialize_node_bundle",
+      node_type: ed.nodeType,
+      kdl_source: ed.dirty || ed.isNew ? ed.kdlText : null,
+      run_sh: ed.dirty || ed.isNew ? ed.bashText : null,
+      readme_md: ed.isNew ? ed.readmeText : null,
+    }, cx);
+    const paths = view?.materialized_bundle;
+    if (!paths || !paths.run_sh || !paths.node_kdl) {
+      ed.error = "Failed to materialize node bundle on disk";
+      this.notifyOverlayOnly(cx);
+      return false;
+    }
+    ed.nodeType = paths.node_type || ed.nodeType;
+    ed.bundleDir = paths.dir;
+    ed.bundlePaths = paths;
+    const originTab = this.openReq?.tab || "";
+    let activeSpace = "";
+    try {
+      const spList = spaces();
+      const act = Array.isArray(spList) ? spList.find(s => s.active) : null;
+      if (act?.id) activeSpace = act.id;
+    } catch (_) {}
+    const sq = s => `'${String(s).replace(/'/g, "'\\''")}'`;
+    // Base64URL of `{"action":"ui","reloadBundles":true}`
+    const reloadPayload = "eyJhY3Rpb24iOiJ1aSIsInJlbG9hZEJ1bmRsZXMiOnRydWV9";
+    const editorCmd = `\${VISUAL:-\${EDITOR:-nvim}}`;
+    const returnCmd = originTab
+      ? `herdr-app do tab.select --id ${sq(originTab)} >/dev/null 2>&1 || true; `
+      : "";
+    const restoreMatrixCmd =
+      `herdr-app do layout.hide --id ram-terminals >/dev/null 2>&1 || true; ` +
+      `herdr-app do layout.hide --id ram-comet-blocks >/dev/null 2>&1 || true; ` +
+      `herdr-app do layout.show --id ram-matrix >/dev/null 2>&1 || true; ` +
+      `herdr-app do layout.resize --id ram-matrix --weight 1 >/dev/null 2>&1 || true; ` +
+      `herdr-app do matrix.focus >/dev/null 2>&1 || true; ` +
+      `herdr-app do matrix.ipc:${reloadPayload} >/dev/null 2>&1 || true`;
+    const shLine = `cd ${sq(paths.dir)} && ${editorCmd} -O ${sq(paths.run_sh)} ${sq(paths.node_kdl)}; ${returnCmd}${restoreMatrixCmd}`;
+    try {
+      const args = [
+        "do", "tab.new",
+        ...(activeSpace ? ["--space", activeSpace] : []),
+        "--name", `edit ${ed.name}`,
+        "--folder", paths.dir,
+        "--argv", JSON.stringify(["exec", "sh", "-c", shLine]),
+      ];
+      const r = await exec("herdr-app", args, { timeout: 5000 });
+      if (r?.code !== 0) {
+        ed.error = `Could not launch $EDITOR: ${(r?.stderr || r?.stdout || "tab.new failed").trim()}`;
+        this.notifyOverlayOnly(cx);
+        return false;
+      }
+      // Explicitly reveal the Ghostty terminal slot for the new Neovim tab (works in both block & scratch modes!)
+      try {
+        run("layout.hide", { id: "ram-matrix" });
+        run("layout.hide", { id: "ram-comet-blocks" });
+        run("layout.show", { id: "ram-terminals" });
+        run("layout.resize", { id: "ram-terminals", weight: 2 });
+      } catch (_) {}
+      ed.error = null;
+      this.statusMsg = { err: false, text: `Opened ${ed.name} in $EDITOR — save (:w) to hot-reload live!` };
+      this.notifyAll(cx);
+      this.startBundleMtimePoll(ed, paths, cx);
+      return true;
+    } catch (err) {
+      ed.error = `Could not launch $EDITOR: ${err?.message || err}`;
+      this.notifyOverlayOnly(cx);
+      return false;
+    }
   }
 
   startBundleMtimePoll(ed, paths, cx) {
@@ -3597,7 +3685,7 @@ export default class MatrixView extends View {
     try {
       if (isMulti) {
         state = EditorState.new({
-          language: spec.kind === "toml" ? "toml" : "bash",
+          language: spec.kind === "toml" ? "js" : "bash",
           value: val,
           line_numbers: true,
           folding: false,

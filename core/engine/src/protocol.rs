@@ -282,8 +282,16 @@ pub enum MatrixCommand {
         project_only: bool,
     },
     /// Copy-on-write materialize a node bundle on disk so `$EDITOR` (Neovim) can edit real files with LSP.
+    /// Optional `kdl_source` / `run_sh` / `readme_md` drafts are written even if incomplete so `$EDITOR`
+    /// can always open the user's exact live buffer to fix syntax errors!
     MaterializeNodeBundle {
         node_type: String,
+        #[serde(default)]
+        kdl_source: Option<String>,
+        #[serde(default)]
+        run_sh: Option<String>,
+        #[serde(default)]
+        readme_md: Option<String>,
     },
     /// Reload disk node bundles (`node.kdl` / `run.sh` / `README.md`) after external `$EDITOR` `:w` saves.
     ReloadNodeBundles,
