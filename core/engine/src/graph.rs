@@ -95,11 +95,17 @@ impl GraphState {
         set
     }
 
-    /// Emit clean standalone Bash for ONLY the subgraph terminating at `target_id` (used for `Solo`!).
+    /// Emit clean standalone Bash for ONLY the subgraph terminating at `target_id` (used for `Gate`).
     pub fn emit_bash_up_to(&self, target_id: u32, reg: &NodeRegistry) -> String {
-        let keep = self.ancestors_of(target_id);
+        let mut keep = self.ancestors_of(target_id);
         if keep.is_empty() {
             return String::new();
+        }
+        // Always include `IN` (`start`) so inherited cwd/env stay intact while gating downstream.
+        for n in &self.nodes {
+            if n.node_type == "start" {
+                keep.insert(n.id);
+            }
         }
         let sub = GraphState {
             next_node_id: self.next_node_id,

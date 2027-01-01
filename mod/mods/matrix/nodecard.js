@@ -189,7 +189,7 @@ export function renderUnifiedNodeCard({
     );
   } else if (isCanvas) {
     if (isSoloed) {
-      headerRight.child(pillBadge("◉ SOLO", CYAN, CYAN, alpha(CYAN, 0.28), tagFs, z, true));
+      headerRight.child(pillBadge("⇥ GATE", CYAN, CYAN, alpha(CYAN, 0.28), tagFs, z, true));
     } else if (isGated) {
       headerRight.child(pillBadge("⊘ gated", alpha(AMBER, 0.85), alpha(AMBER, 0.35), alpha(AMBER, 0.12), tagFs, z, false));
     } else if (isBypassed) {

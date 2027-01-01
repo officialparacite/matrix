@@ -78,9 +78,7 @@ export default class MatrixView extends View {
     this.pulsePhase = 0;
     this.pulseRunning = false;
     this.lastPulseDataRev = 0;
-    this.newKdlDraft = false;
     this.showGrid = true;
-    this.tomlScrollLine = 0;
     this.inspScrollSeq = 0;
     this.inspScrollTarget = null;
     this.liveOutScroll = 0;
@@ -100,7 +98,6 @@ export default class MatrixView extends View {
     this.paletteQuery = "";
     this.paletteScrollX = 0;
     this.inspectorOpen = true;
-    this.inspectorTab = "inspector";
     this.bashBarOpen = false;
     this.activeCat = "all";
     this.lastClickNodeId = null;
@@ -150,7 +147,6 @@ export default class MatrixView extends View {
     this.tapOpts = {};
     this.pulseRunning = false;
     this.pulsePhase = 0;
-    this.newKdlDraft = false;
     this.quickAdd = null;
     this.deleteModal = null;
     this.closeModal = null;
@@ -225,7 +221,7 @@ export default class MatrixView extends View {
         ["^r", "run here"],
         ["escape", "close"],
         ["m", "mute"],
-        ["s", "solo"],
+        ["s", "gate"],
         ["/", "search"],
         ["ctrl+wheel", "zoom"],
         ["^d", "dup"],
@@ -303,7 +299,6 @@ export default class MatrixView extends View {
     if (!node) return;
     this.sel = { nodeIds: [nodeId], wireIds: [] };
     this.inspectorOpen = true;
-    this.inspectorTab = "inspector";
     this.scrollInspectorTo(0);
     const z = this.camera.zoom || 1;
     const vw = this.canvasSize.w || 960;
@@ -562,7 +557,6 @@ export default class MatrixView extends View {
     if (msg.action === "ui") {
       if (typeof msg.palette === "boolean") this.paletteOpen = msg.palette;
       if (typeof msg.inspector === "boolean") this.inspectorOpen = msg.inspector;
-      if (typeof msg.tab === "string") this.inspectorTab = msg.tab;
       if (typeof msg.cat === "string") this.activeCat = msg.cat;
       if (typeof msg.query === "string") {
         this.paletteQuery = msg.query;
@@ -598,7 +592,6 @@ export default class MatrixView extends View {
         await this.dispatchCmdAwait({ op: "run_in_matrix", force: Boolean(msg.force) }, cx);
         this.sel = { nodeIds: [], wireIds: [] };
         this.inspectorOpen = true;
-        this.inspectorTab = "inspector";
         this.scrollInspectorTo(0);
         this.liveOutScroll = 0;
       }
@@ -612,22 +605,8 @@ export default class MatrixView extends View {
           this.camera.panY = Math.round((this.canvasSize.h || 520) / 2 - cyW * z);
         }
       }
-      const editKey = msg.editKdl ?? msg.editToml;
-      if (editKey && typeof editKey === "string") {
-        const node = (this.graph?.nodes || []).find(n => n.node_type === editKey);
-        if (node) {
-          this.newKdlDraft = false;
-          this.inspectorOpen = true;
-          this.inspectorTab = "config";
-          this.beginTextEdit({
-            kind: "toml",
-            nodeType: node.node_type,
-            value: node.kdl_source || node.toml_source || "",
-            multiLine: true,
-          }, cx);
-        }
-      } else if (editKey === false && this.textEdit?.kind === "toml") {
-        this.cancelActiveTextEdit(cx);
+      if (msg.gateNodeId !== undefined) {
+        await this.dispatchCmdAwait({ op: "set_solo", node_id: msg.gateNodeId === null ? null : Number(msg.gateNodeId) }, cx);
       }
       if (msg.newKdl === true) {
         this.openNewKdlMaker(cx);
@@ -1065,14 +1044,6 @@ export default class MatrixView extends View {
   scrollInspectorTo(target) {
     this.inspScrollTarget = target;
     this.inspScrollSeq = (this.inspScrollSeq || 0) + 1;
-  }
-
-  setInspectorTab(tab, cx) {
-    this.inspectorTab = tab;
-    if (tab !== "config") this.newKdlDraft = false;
-    this.cancelActiveTextEdit(cx, true);
-    this.scrollInspectorTo(0);
-    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
   }
 
   openNewKdlMaker(cx) {
@@ -2319,7 +2290,6 @@ export default class MatrixView extends View {
     this.dispatchCmd({ op: "run_in_matrix", force }, cx, () => {
       this.sel = { nodeIds: [], wireIds: [] };
       this.inspectorOpen = true;
-      this.inspectorTab = "inspector";
       this.scrollInspectorTo(0);
       this.liveOutScroll = 0;
       // Refresh run status hint immediately if pointer is hovering Run button
@@ -4629,7 +4599,6 @@ export default class MatrixView extends View {
     this.sel = { nodeIds: [node.id], wireIds: [] };
     if (isMulti) {
       this.inspectorOpen = true;
-      this.inspectorTab = "inspector";
     }
     this.beginTextEdit({
       kind: "field",
@@ -4644,21 +4613,8 @@ export default class MatrixView extends View {
   }
 
   beginTextEdit(spec, cx) {
-    if (this.hasActiveFloatingEditor()) {
-      const top = this.topFloatingEditor();
-      if (key === "escape" && top) {
-        this.closeFloatingEditor(top.key, cx);
-      } else if (ctrl && key === "s" && top) {
-        this.saveFloatingEditor(top.key, cx, true);
-      } else if (mod.alt && key === "z" && top) {
-        this.toggleFloatingEditorWrap(top.key, cx);
-      }
-      return;
-    }
-
     if (this.textEdit) {
-      if (this.textEdit.kind === "toml") this.cancelActiveTextEdit(cx, true);
-      else this.commitActiveTextEdit(cx, true);
+      this.commitActiveTextEdit(cx, true);
     }
     const val = String(spec.value ?? "");
     const isMulti = Boolean(spec.multiLine);
@@ -4666,7 +4622,7 @@ export default class MatrixView extends View {
     try {
       if (isMulti) {
         state = EditorState.new({
-          language: spec.kind === "toml" ? "js" : "bash",
+          language: "bash",
           value: val,
           line_numbers: true,
           folding: false,
@@ -4701,7 +4657,6 @@ export default class MatrixView extends View {
     };
     this.textEdit = ed;
     this.pathSuggestions = [];
-    if (spec.kind === "toml") this.tomlScrollLine = 0;
 
     if (state) {
       state.on("change", (_e, c) => {
@@ -4765,8 +4720,6 @@ export default class MatrixView extends View {
   commitActiveTextEdit(cx, quietFocus = false) {
     const ed = this.textEdit;
     if (!ed) return;
-    // Keep partial .toml edits safe until explicit Save / ^S / ^Enter!
-    if (ed.kind === "toml") return;
     let val = ed.value;
     try {
       if (ed.state) val = ed.state.value();
@@ -4818,44 +4771,7 @@ export default class MatrixView extends View {
     }, cx);
   }
 
-  commitTomlSave(nodeType, fallbackSource, cx) {
-    let source = fallbackSource || "";
-    const isNew = nodeType === "__new__" || this.newKdlDraft;
-    if (this.textEdit?.kind === "toml" && (this.textEdit.nodeType === nodeType || isNew)) {
-      source = this.textEdit.value;
-      try { if (this.textEdit.state) source = this.textEdit.state.value(); } catch (_) {}
-    }
-    if (!source.trim()) return;
-    this.dispatchCmd({
-      op: "save_node_config",
-      node_type: isNew ? "custom" : nodeType,
-      kdl: source,
-      project_only: false,
-    }, cx, view => {
-      if (!view?.problems?.length) {
-        if (this.textEdit?.kind === "toml") {
-          const prev = this.textEdit;
-          this.textEdit = null;
-          this.retireTextEdit(prev, cx);
-        }
-        this.newKdlDraft = false;
-        this.focusSelf(cx);
-        if (isNew) {
-          this.activeCat = "yours";
-          this.statusMsg = { err: false, text: "Saved custom .kdl node → Yours!" };
-        } else {
-          this.statusMsg = { err: false, text: `Saved ${nodeType}.kdl` };
-        }
-      }
-      // On KDL syntax error, keep the editor open so the user sees the exact line:col error and fixes it in place!
-    });
-  }
-
   resetFactoryNode(nodeType, cx) {
-    if (this.textEdit?.kind === "toml" && this.textEdit.nodeType === nodeType) {
-      this.cancelActiveTextEdit(cx, true);
-    }
-    this.tomlScrollLine = 0;
     this.dispatchCmd({ op: "reset_factory_node", node_type: nodeType }, cx, view => {
       if (!view?.problems?.length) {
         this.statusMsg = { err: false, text: `Factory reset restored ${nodeType} bundle` };
@@ -5043,8 +4959,11 @@ export default class MatrixView extends View {
       }
       if (key === "s") {
         if (this.sel.nodeIds.length === 1) {
-          this.toggleNodeSolo(this.sel.nodeIds[0], cx);
-          return;
+          const target = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
+          if (target && target.node_type !== "start") {
+            this.toggleNodeSolo(target.id, cx);
+            return;
+          }
         }
         if (this.graph?.solo_node_id != null) {
           this.toggleNodeSolo(null, cx);
@@ -5729,8 +5648,6 @@ export default class MatrixView extends View {
         if (this.hasActiveFloatingEditor()) {
           const top = this.topFloatingEditor();
           if (top) this.saveFloatingEditor(top.key, cx, true);
-        } else if (this.textEdit?.kind === "toml") {
-          this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
         } else if (this.textEdit) {
           this.commitActiveTextEdit(cx);
         }
@@ -5748,11 +5665,7 @@ export default class MatrixView extends View {
           const top = this.topFloatingEditor();
           if (top) this.saveFloatingEditor(top.key, cx, true);
         } else if (this.textEdit) {
-          if (this.textEdit.kind === "toml") {
-            this.commitTomlSave(this.textEdit.nodeType, this.textEdit.value, cx);
-          } else {
-            this.commitActiveTextEdit(cx);
-          }
+          this.commitActiveTextEdit(cx);
         } else {
           this.finishAndClose(true, cx);
         }

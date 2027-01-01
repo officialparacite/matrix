@@ -986,9 +986,10 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Solo isolation: anything outside the Soloed ancestor subgraph is cleanly gated!
+            // Gate isolation: anything outside the gated ancestor subgraph is paused,
+            // EXCEPT `IN` (`start`) which always stays active (inherited cwd/env for all nodes!).
             if let Some(ref allowed) = solo_allowed {
-                if !allowed.contains(&n.id) {
+                if !allowed.contains(&n.id) && n.node_type != "start" {
                     scopes.insert(
                         n.id,
                         NodeScope {
@@ -1000,7 +1001,7 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
-                            status_text: "paused (solo active)".into(),
+                            status_text: "gated (paused)".into(),
                             pinned: false,
                             lifecycle: "gated".into(),
                             scope_mode: "idle".into(),

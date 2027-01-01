@@ -1,7 +1,8 @@
-// Resizable right-side Inspector & live Node Config (.toml) drawer:
-//   - Clear plain-English explanations for every node tag (pinned, pure, reads, writes, script)
-//   - Self-documenting port descriptions + Live Scopes
-//   - Modal confirmation trigger for deleting custom `.toml` nodes
+// Context-aware Inspector panel:
+//   - Empty canvas clicked -> Patch Overview (OUT output, generated Bash, global effects, IN.cwd)
+//   - 1 node selected      -> Node Controls, Extra Flags, isolated stage output, Gate/Mute/Edit
+//   - 2+ nodes selected    -> Multi-select mini-chips, batch Mute/Delete, Collapse & boundary output
+//   - Wire selected        -> Patch cord inspector & disconnect
 import { View, div } from "gpui-kit";
 import { h_flex, v_flex, Input, Editor, ScrollHandle, Scrollbar } from "gpui-base";
 import {
@@ -25,35 +26,72 @@ export class InspectorView extends View {
   render() {
     const h = this.host;
     const g = h.graph;
-    const tab = h.inspectorTab || "inspector";
     const selNodes = (g?.nodes || []).filter(n => h.sel.nodeIds.includes(n.id));
     const selWires = (g?.wires || []).filter(w => h.sel.wireIds.includes(w.id));
 
-    const tabBar = h_flex()
-      .w_full()
-      .h(46)
-      .flex_none()
-      .px(12)
-      .gap(8)
-      .items_center()
-      .bg("#0b130f")
-      .border_b(1)
-      .border_color(BORDER)
-      .child(this.tabPill("inspector", "Inspector", tab === "inspector"))
-      .child(this.tabPill("config", "Node Config (.kdl)", tab === "config"));
-
+    let modeLabel = "Patch Overview";
+    let modeCol = CYAN;
     let items;
-    if (tab === "config") {
-      items = this.renderConfigTab(selNodes[0] || null);
-    } else if (selWires.length > 0 && selNodes.length === 0) {
+    if (selWires.length > 0 && selNodes.length === 0) {
+      modeLabel = selWires.length === 1 ? "Patch Cord" : `${selWires.length} Wires`;
+      modeCol = AMBER;
       items = this.renderWireInspector(selWires);
     } else if (selNodes.length > 1) {
+      modeLabel = `${selNodes.length} Nodes Selected`;
+      modeCol = VIOLET;
       items = this.renderMultiSelection(selNodes, selWires);
     } else if (selNodes.length === 1) {
+      modeLabel = selNodes[0].name || selNodes[0].node_type;
+      modeCol = familyColor(selNodes[0].family);
       items = this.renderNodeInspector(selNodes[0]);
     } else {
       items = this.renderGraphOverview();
     }
+
+    const headerBar = h_flex()
+      .w_full()
+      .h(40)
+      .flex_none()
+      .px(12)
+      .gap(8)
+      .items_center()
+      .justify_between()
+      .bg("#0b130f")
+      .border_b(1)
+      .border_color(BORDER)
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .items_center()
+          .gap(7)
+          .child(div().w(7).h(7).flex_none().rounded_full().bg(modeCol))
+          .child(div().flex_none().text_size(11.5).font_weight(700).text_color(MUTED).child("INSPECTOR"))
+          .child(div().flex_none().text_size(11.5).text_color(DIM).child("·"))
+          .child(div().flex_1().min_w(0).truncate().text_size(12.5).font_weight(600).text_color(WHITE).child(safeText(modeLabel)))
+      )
+      .when(selNodes.length > 0 || selWires.length > 0, el =>
+        el.child(
+          div()
+            .id("mx-insp-back-patch")
+            .flex_none()
+            .px(7)
+            .py(2.5)
+            .rounded(4)
+            .bg(INPUT_BG)
+            .border(1)
+            .border_color(BORDER_SUBTLE)
+            .text_size(11)
+            .font_weight(600)
+            .text_color(MUTED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.sel = { nodeIds: [], wireIds: [] };
+              h.notifyAll(cx);
+            })
+            .child("Patch")
+        )
+      );
 
     if (h.externalFileDrag?.target?.kind === "inspector") {
       const t = h.externalFileDrag.target;
@@ -114,28 +152,8 @@ export class InspectorView extends View {
       .size_full()
       .min_h(0)
       .bg(PANEL_BG)
-      .child(tabBar)
+      .child(headerBar)
       .child(body);
-  }
-
-  tabPill(id, label, active) {
-    const h = this.host;
-    return div()
-      .id(`mx-itab-${id}`)
-      .px(12)
-      .py(6)
-      .rounded(6)
-      .bg(active ? alpha(CYAN, 0.18) : "#00000000")
-      .border(1)
-      .border_color(active ? CYAN : BORDER_SUBTLE)
-      .text_size(13)
-      .font_weight(active ? 600 : 500)
-      .text_color(active ? WHITE : MUTED)
-      .cursor_pointer()
-      .on_mouse_down("left", (_e, cx) => {
-        h.setInspectorTab(id, cx);
-      })
-      .child(label);
   }
 
   renderWireInspector(wires) {
@@ -1028,27 +1046,29 @@ export class InspectorView extends View {
     }
 
     const actions = h_flex().gap(7).w_full().flex_none();
-    const isSoloed = Boolean(node.soloed);
-    actions.child(
-      div()
-        .id("mx-insp-solo-btn")
-        .flex_1()
-        .px(9)
-        .py(8)
-        .rounded(6)
-        .bg(isSoloed ? alpha(CYAN, 0.26) : CARD_BG)
-        .border(1)
-        .border_color(isSoloed ? CYAN : BORDER)
-        .text_size(12.5)
-        .font_weight(600)
-        .text_color(isSoloed ? CYAN : FG)
-        .cursor_pointer()
-        .on_mouse_down("left", (_e, cx) => {
-          h.toggleNodeSolo(node.id, cx);
-        })
-        .child(isSoloed ? "◉ Soloed [s]" : "◉ Solo [s]")
-    );
-    if (node.node_type !== "probe") {
+    const isGatedHere = Boolean(node.soloed);
+    if (node.node_type !== "start") {
+      actions.child(
+        div()
+          .id("mx-insp-solo-btn")
+          .flex_1()
+          .px(9)
+          .py(8)
+          .rounded(6)
+          .bg(isGatedHere ? alpha(CYAN, 0.26) : CARD_BG)
+          .border(1)
+          .border_color(isGatedHere ? CYAN : BORDER)
+          .text_size(12.5)
+          .font_weight(600)
+          .text_color(isGatedHere ? CYAN : FG)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.toggleNodeSolo(node.id, cx);
+          })
+          .child(isGatedHere ? "⇥ Gated here" : "⇥ Gate")
+      );
+    }
+    if (node.node_type !== "probe" && node.node_type !== "start") {
       actions.child(
         div()
           .id("mx-insp-byp-btn")
@@ -1066,7 +1086,7 @@ export class InspectorView extends View {
           .on_mouse_down("left", (_e, cx) => {
             h.setNodesBypass([node.id], !byp, cx);
           })
-          .child(byp ? "⏻ Unmute [m]" : "⏻ Mute [m]")
+          .child(byp ? "⏻ Unmute" : "⏻ Mute")
       );
     }
     if (node.can_split) {
@@ -1108,6 +1128,75 @@ export class InspectorView extends View {
         .child("Del")
     );
     items.push(actions);
+
+    // Bundle lifecycle actions (Factory Reset / Fork to Yours / Delete custom bundle)
+    if (node.is_factory_override || node.has_factory_default || node.can_delete) {
+      const bundleRow = h_flex().gap(7).w_full().flex_none();
+      if (node.is_factory_override) {
+        bundleRow.child(
+          div()
+            .id(`mx-insp-reset-${node.id}`)
+            .flex_1()
+            .px(9)
+            .py(6)
+            .rounded(6)
+            .bg(alpha(AMBER, 0.16))
+            .border(1)
+            .border_color(alpha(AMBER, 0.6))
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(AMBER)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.resetFactoryNode(node.node_type, cx);
+            })
+            .child("↺ Reset to Factory")
+        );
+      }
+      if (node.has_factory_default && node.node_type !== "start" && node.node_type !== "out") {
+        bundleRow.child(
+          div()
+            .id(`mx-insp-fork-${node.id}`)
+            .flex_1()
+            .px(9)
+            .py(6)
+            .rounded(6)
+            .bg(CARD_BG)
+            .border(1)
+            .border_color(BORDER)
+            .text_size(11.5)
+            .font_weight(500)
+            .text_color(MUTED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.dispatchCmd({ op: "duplicate_factory_node", node_type: node.node_type }, cx);
+            })
+            .child("Fork to Yours…")
+        );
+      }
+      if (node.can_delete) {
+        bundleRow.child(
+          div()
+            .id(`mx-insp-del-bundle-${node.id}`)
+            .flex_1()
+            .px(9)
+            .py(6)
+            .rounded(6)
+            .bg(alpha(RED, 0.14))
+            .border(1)
+            .border_color(alpha(RED, 0.55))
+            .text_size(11.5)
+            .font_weight(600)
+            .text_color(RED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.openDeleteModal(node.node_type, node.name, cx);
+            })
+            .child("Delete from Yours")
+        );
+      }
+      items.push(bundleRow);
+    }
 
     if (Array.isArray(node.pre_cords) && node.pre_cords.length > 0) {
       const pcRow = h_flex().gap(6).flex_wrap();
@@ -1909,7 +1998,7 @@ export class InspectorView extends View {
     const items = [];
 
     // Strict Bitwig Audio-Out rule for Inspector LIVE OUTPUT:
-    //   1. If Solo (`s`) is active -> inspect Soloed node.
+    //   1. If Gate (`s`) is active -> inspect Gated node.
     //   2. If >= 1 `OUT` node exists on canvas -> ONLY show output routed into `OUT`
     //      (combining multiple `OUT` nodes top-to-bottom; NEVER leak unrouted nodes!).
     //   3. Otherwise (no `OUT` node) -> fall back to Tap or rightmost active node.
@@ -2091,7 +2180,7 @@ export class InspectorView extends View {
               .text_size(11.5)
               .font_weight(600)
               .text_color(CYAN)
-              .child(safeText(`◉ SOLO: ${soloNode.name} (downstream paused)`))
+              .child(safeText(`⇥ GATE: ${soloNode.name} (downstream paused)`))
           )
           .child(
             div()
@@ -2110,7 +2199,7 @@ export class InspectorView extends View {
               .on_mouse_down("left", (_e, cx) => {
                 h.toggleNodeSolo(null, cx);
               })
-              .child("Clear [s]")
+              .child("Clear")
           )
       );
     }
@@ -2341,394 +2430,6 @@ export class InspectorView extends View {
         .child(div().text_size(12).text_color(FG).child("• Right-drag wires = knife cutter ✂"))
         .child(div().text_size(12).text_color(FG).child("• Select group + m = mute · Ctrl+D = dup"))
         .child(div().text_size(12).text_color(FG).child("• Wheel / Alt+Wheel / Ctrl+Wheel = pan & zoom"))
-    );
-
-    return items;
-  }
-
-  renderConfigTab(selectedNode) {
-    const h = this.host;
-    const g = h.graph;
-    const isNewDraft = Boolean(h.newKdlDraft || h.textEdit?.nodeType === "__new__");
-    let target = selectedNode;
-    if (isNewDraft) {
-      target = {
-        node_type: "__new__",
-        name: "New Custom Node",
-        is_user_node: true,
-        can_delete: false,
-        has_factory_default: false,
-        is_factory_override: false,
-        kdl_source: h.textEdit?.value || g?.starter_kdl || "",
-      };
-    } else if (!target) {
-      const cats = g?.palette || [];
-      for (let i = 0; i < cats.length; i++) {
-        const hit = (cats[i].nodes || [])[0];
-        if (hit) {
-          target = {
-            node_type: hit.node_type,
-            name: hit.name,
-            is_user_node: hit.is_user_node,
-            can_delete: hit.can_delete,
-            has_factory_default: hit.has_factory_default,
-            is_factory_override: hit.is_factory_override,
-            kdl_source: hit.kdl_source || hit.toml_source,
-          };
-          break;
-        }
-      }
-    }
-    if (!target) {
-      return [div().w_full().flex_none().text_size(12).text_color(DIM).child("Select any node on the canvas to view or edit its .kdl UI & bash config.")];
-    }
-
-    const editing = Boolean(h.textEdit && h.textEdit.kind === "toml" && h.textEdit.nodeType === target.node_type && h.textEdit.state);
-    const raw = target.kdl_source || target.toml_source || "";
-    const lines = raw.split("\n");
-    const VISIBLE_LINES = 18;
-    const maxScroll = Math.max(0, lines.length - VISIBLE_LINES);
-    const curScroll = Math.max(0, Math.min(maxScroll, h.tomlScrollLine || 0));
-
-    const badgeText = isNewDraft
-      ? "new (.kdl)"
-      : target.can_delete
-        ? "custom (.kdl)"
-        : target.is_factory_override
-          ? "factory (edited)"
-          : target.has_factory_default
-            ? "factory (.kdl)"
-            : "custom (.kdl)";
-    const badgeCol = isNewDraft || target.can_delete
-      ? PINK
-      : target.is_factory_override
-        ? AMBER
-        : target.has_factory_default
-          ? CYAN
-          : PINK;
-
-    let codeBox;
-    if (editing) {
-      codeBox = div()
-        .id("mx-toml-editor")
-        .w_full()
-        .h(340)
-        .p(4)
-        .rounded(7)
-        .bg(INPUT_BG)
-        .border(1.5)
-        .border_color(CYAN)
-        .overflow_hidden()
-        .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
-        .child(Editor.new(h.textEdit.state).size_full().text_size(12.5));
-    } else {
-      codeBox = v_flex()
-        .id("mx-toml-editor")
-        .w_full()
-        .h(340)
-        .p(9)
-        .gap(1)
-        .rounded(7)
-        .bg(INPUT_BG)
-        .border(1.5)
-        .border_color(BORDER)
-        .overflow_hidden()
-        .cursor_text()
-        .on_mouse_down("left", (_e, cx) => {
-          h.beginTextEdit({
-            kind: "toml",
-            nodeType: target.node_type,
-            value: raw,
-            multiLine: true,
-          }, cx);
-        })
-        .on_scroll_wheel((ev, cx) => {
-          const dy = Number(ev?.delta?.y ?? 0);
-          if (dy === 0 || maxScroll <= 0) return;
-          const step = dy < 0 ? 2 : -2;
-          const next = Math.max(0, Math.min(maxScroll, curScroll + step));
-          if (next !== curScroll) {
-            cx.stop_propagation();
-            h.tomlScrollLine = next;
-            cx.notify();
-          }
-        });
-
-      const endLine = Math.min(lines.length, curScroll + VISIBLE_LINES);
-      for (let li = curScroll; li < endLine; li++) {
-        codeBox.child(
-          h_flex()
-            .w_full()
-            .h(18)
-            .gap(8)
-            .items_center()
-            .child(
-              div()
-                .w(24)
-                .flex_none()
-                .text_size(11.5)
-                .text_color(DIM)
-                .child(String(li + 1).padStart(2, " "))
-            )
-            .child(
-              div()
-                .flex_1()
-                .min_w(0)
-                .truncate()
-                .text_size(12.5)
-                .text_color(MUTED)
-                .child(safeText(lines[li] || " "))
-            )
-        );
-      }
-    }
-
-    const pathHint = isNewDraft
-      ? "Saves to ~/.config/matrix/nodes/<id>.kdl and adds to Yours"
-      : target.can_delete || target.is_factory_override
-        ? `~/.config/matrix/nodes/${target.node_type}.kdl`
-        : `built-in .kdl · edits save override to ~/.config/matrix/nodes/${target.node_type}.kdl`;
-
-    const probs = (g?.problems || []).filter(p => p.severity === "error");
-
-    const items = [
-      h_flex()
-        .w_full()
-        .flex_none()
-        .justify_between()
-        .items_center()
-        .gap(6)
-        .child(
-          div()
-            .flex_1()
-            .min_w(0)
-            .truncate()
-            .text_size(14.5)
-            .font_weight(700)
-            .text_color(WHITE)
-            .child(safeText(isNewDraft ? "KDL UI Maker — New Node" : `${target.name} (${target.node_type}.kdl)`))
-        )
-        .child(
-          h_flex()
-            .flex_none()
-            .items_center()
-            .gap(5)
-            .when(!isNewDraft, el =>
-              el.child(
-                div()
-                  .id("mx-kdl-new-btn")
-                  .px(7)
-                  .py(2.5)
-                  .rounded(4)
-                  .bg(alpha(PINK, 0.16))
-                  .border(1)
-                  .border_color(alpha(PINK, 0.65))
-                  .text_size(11)
-                  .font_weight(700)
-                  .text_color(PINK)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_e, cx) => {
-                    h.openNewKdlMaker(cx);
-                  })
-                  .child("+ New")
-              )
-            )
-            .child(
-              div()
-                .flex_none()
-                .px(7)
-                .py(2.5)
-                .rounded(4)
-                .bg(alpha(badgeCol, 0.18))
-                .text_size(11)
-                .font_weight(600)
-                .text_color(badgeCol)
-                .child(badgeText)
-            )
-        ),
-      h_flex()
-        .w_full()
-        .flex_none()
-        .justify_between()
-        .items_center()
-        .gap(6)
-        .child(
-          div()
-            .flex_1()
-            .min_w(0)
-            .truncate()
-            .text_size(11.5)
-            .text_color(DIM)
-            .child(safeText(pathHint))
-        )
-        .when(editing, el =>
-          el.child(
-            div()
-              .flex_none()
-              .px(6)
-              .py(1.5)
-              .rounded(4)
-              .bg(alpha(CYAN, 0.16))
-              .text_size(11)
-              .font_weight(600)
-              .text_color(CYAN)
-              .child("EDITING · ^S save · Esc")
-          )
-        ),
-      codeBox.flex_none(),
-    ];
-
-    if (probs.length > 0) {
-      items.push(
-        v_flex()
-          .w_full()
-          .flex_none()
-          .p(9)
-          .rounded(7)
-          .bg(alpha(RED, 0.16))
-          .border(1)
-          .border_color(RED)
-          .gap(3)
-          .child(div().text_size(11.5).font_weight(700).text_color(RED).child("KDL / BASH DIAGNOSTIC"))
-          .child(div().text_size(12).text_color(WHITE).child(safeText(probs[0].message)))
-      );
-    }
-
-    if (!editing) {
-      items.push(
-        div()
-          .w_full()
-          .flex_none()
-          .text_size(11.5)
-          .text_color(DIM)
-          .child("Click inside the .kdl box to edit UI layout & bash directly (^S save · Esc cancel).")
-      );
-    }
-
-    items.push(
-      h_flex()
-        .gap(8)
-        .w_full()
-        .flex_none()
-        .child(
-          div()
-            .id("mx-toml-save-btn")
-            .flex_1()
-            .px(11)
-            .py(8)
-            .rounded(6)
-            .bg(alpha(editing ? GREEN : CYAN, 0.22))
-            .border(1)
-            .border_color(editing ? GREEN : CYAN)
-            .text_size(13)
-            .font_weight(600)
-            .text_color(WHITE)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.commitTomlSave(target.node_type, raw, cx);
-            })
-            .child("Validate & Save (.kdl)")
-        )
-        .when(isNewDraft, el =>
-          el.child(
-            div()
-              .id("mx-kdl-cancel-new")
-              .px(11)
-              .py(8)
-              .rounded(6)
-              .bg(INPUT_BG)
-              .border(1)
-              .border_color(BORDER)
-              .text_size(13)
-              .text_color(MUTED)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                h.newKdlDraft = false;
-                h.cancelActiveTextEdit(cx);
-              })
-              .child("Cancel")
-          )
-        )
-        .when(!isNewDraft && Boolean(target.is_factory_override), el =>
-          el.child(
-            div()
-              .id("mx-toml-reset-btn")
-              .px(11)
-              .py(8)
-              .rounded(6)
-              .bg(alpha(AMBER, 0.22))
-              .border(1)
-              .border_color(AMBER)
-              .text_size(13)
-              .font_weight(600)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                h.resetFactoryNode(target.node_type, cx);
-              })
-              .child("↺ Factory Reset")
-          )
-        )
-        .when(!isNewDraft && Boolean(target.can_delete), el =>
-          el.child(
-            div()
-              .id("mx-toml-del-btn")
-              .px(11)
-              .py(8)
-              .rounded(6)
-              .bg(alpha(RED, 0.2))
-              .border(1)
-              .border_color(RED)
-              .text_size(13)
-              .font_weight(600)
-              .text_color(WHITE)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                h.openDeleteModal(target.node_type, target.name, cx);
-              })
-              .child("Delete node")
-          )
-        )
-    );
-
-    if (!isNewDraft && target.has_factory_default) {
-      items.push(
-        div()
-          .id("mx-toml-dup-btn")
-          .w_full()
-          .flex_none()
-          .px(11)
-          .py(7)
-          .rounded(6)
-          .bg(CARD_BG)
-          .border(1)
-          .border_color(BORDER)
-          .text_size(12.5)
-          .font_weight(500)
-          .text_color(MUTED)
-          .cursor_pointer()
-          .on_mouse_down("left", (_e, cx) => {
-            h.dispatchCmd({ op: "duplicate_factory_node", node_type: target.node_type }, cx);
-          })
-          .child("Fork as separate custom .kdl node in Yours…")
-      );
-    }
-
-    items.push(
-      v_flex()
-        .w_full()
-        .flex_none()
-        .p(10)
-        .rounded(8)
-        .bg(CARD_BG)
-        .border(1)
-        .border_color(BORDER_SUBTLE)
-        .gap(4)
-        .child(div().text_size(11).font_weight(700).text_color(CYAN).child("KDL LAYOUT WIDGETS"))
-        .child(div().text_size(11).text_color(MUTED).child("Containers: row { ... } · column { ... }"))
-        .child(div().text_size(11).text_color(MUTED).child("Inputs: text-input · glob-input · file-input · code-input"))
-        .child(div().text_size(11).text_color(MUTED).child("Controls: toggle (width=\"half\") · stepper · select"))
-        .child(div().text_size(11).text_color(MUTED).child("Display: preview lines=1 · tap · label \"...\" · divider"))
     );
 
     return items;

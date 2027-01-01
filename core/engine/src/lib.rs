@@ -1177,6 +1177,24 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
         assert!(v_imp.nodes.iter().any(|n| n.node_type == "ext-hello"), "imported node must spawn on canvas");
         let _ = crate::nodes::delete_user_node("ext-hello", Some(&tmp));
 
+        // Gate isolation MUST pause downstream/other nodes while keeping `IN` (`start`) active!
+        let start_id = v_imp.nodes.iter().find(|n| n.node_type == "start").unwrap().id;
+        let v_gate = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetSolo { node_id: Some(cat_id) },
+        )
+        .unwrap();
+        let start_sc = v_gate.scopes.get(&start_id).expect("IN scope exists");
+        assert_ne!(start_sc.lifecycle, "gated", "IN (start) must NEVER be gated out when Gate is active!");
+        let out_sc_g = v_gate.scopes.get(&out_id).expect("OUT scope exists");
+        assert_eq!(out_sc_g.lifecycle, "gated", "downstream OUT must be gated when upstream node is gated");
+        let v_gate_start = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetSolo { node_id: Some(start_id) },
+        )
+        .unwrap();
+        assert_eq!(v_gate_start.solo_node_id, None, "IN (start) cannot itself be set as Gate target");
+
         crate::session::delete_session(&sid);
         let _ = std::fs::remove_dir_all(&tmp);
     }

@@ -1063,7 +1063,15 @@ pub fn apply_in_memory(
         MatrixCommand::SetSolo { node_id } => {
             let next = match node_id {
                 Some(nid) if sess.graph.solo_node_id == Some(nid) => None,
-                Some(nid) if sess.graph.node(nid).is_some() => Some(nid),
+                Some(nid)
+                    if sess
+                        .graph
+                        .node(nid)
+                        .map(|n| n.node_type != "start")
+                        .unwrap_or(false) =>
+                {
+                    Some(nid)
+                }
                 _ => None,
             };
             if sess.graph.solo_node_id != next {
