@@ -13,7 +13,7 @@ import {
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET, SKY,
-  ICON_MATRIX, ICON_MODS, ICON_BASH, ICON_INSPECTOR, ICON_CLOSE, ICON_PLAY,
+  ICON_MATRIX, ICON_MODS, ICON_BASH, ICON_INSPECTOR, ICON_CLOSE, ICON_PLAY, ICON_LOCK, ICON_UNLOCK,
   GRID_UNIT, WIRE_SNAP_RADIUS, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
   MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, MATRIX_NVIM_STATE_KEY,
   FILES_DRAG_KEY, HINT_KEY, KB_TOOK_KEY,
@@ -83,11 +83,14 @@ export default class MatrixView extends View {
     this.inspScrollTarget = null;
     this.liveOutScroll = 0;
     this.stdinScroll = 0;
+    this.stderrScroll = 0;
     this.liveOutTab = "output";
     this.scopeScroll = {};
     this.runHereConfirm = false;
     this.quickAdd = null;
     this.catEdit = null;
+    this.catMenu = null;
+    this.dragHoverCat = null;
     this.lastEmptyClickAt = 0;
     this.lastEmptyClickPt = null;
     this.deleteModal = null;
@@ -330,8 +333,10 @@ export default class MatrixView extends View {
     this.sessionId = sid;
     this.sel = { nodeIds: [], wireIds: [] };
     this.drag = null;
-    this.quickAdd = null;
-    this.catEdit = null;
+    this.closeQuickAdd(cx, true);
+    this.cancelCatEdit(cx, true);
+    this.catMenu = null;
+    this.dragHoverCat = null;
     this.deleteModal = null;
     this.closeModal = null;
     this.openedRev = 0;
@@ -341,6 +346,7 @@ export default class MatrixView extends View {
     this.scrollInspectorTo(0);
     this.liveOutScroll = 0;
     this.stdinScroll = 0;
+    this.stderrScroll = 0;
     this.liveOutTab = "output";
     this.scopeScroll = {};
     this.tapOpts = {};
@@ -516,8 +522,9 @@ export default class MatrixView extends View {
       }
     }
 
-    if (view.problems && view.problems.length > 0) {
-      this.statusMsg = { err: true, text: view.problems[0].message };
+    const firstErr = (view.problems || []).find(p => p.severity === "error");
+    if (firstErr) {
+      this.statusMsg = { err: true, text: firstErr.message };
     } else if (this.statusMsg?.err) {
       this.statusMsg = null;
     }
@@ -620,7 +627,17 @@ export default class MatrixView extends View {
         if (typeof msg.pan.dx === "number") this.camera.panX += msg.pan.dx;
         if (typeof msg.pan.dy === "number") this.camera.panY += msg.pan.dy;
       }
-      if (typeof msg.inspectorWidth === "number") this.inspectorWidth = clamp(msg.inspectorWidth, MIN_INSP_W, MAX_INSP_W);
+      if (typeof msg.inspectorWidth === "number") {
+        const nextW = clamp(Math.round(msg.inspectorWidth), MIN_INSP_W, MAX_INSP_W);
+        if (nextW !== this.inspectorWidth) {
+          const deltaW = nextW - this.inspectorWidth;
+          this.inspectorWidth = nextW;
+          if (this.inspectorOpen) {
+            this.camera.panX = Math.round(this.camera.panX - deltaW);
+            this.stageWinOrigin = { x: this.stageWinOrigin.x + deltaW, y: this.stageWinOrigin.y };
+          }
+        }
+      }
       if (typeof msg.bashBar === "boolean") this.bashBarOpen = msg.bashBar;
       if (typeof msg.showGrid === "boolean") this.showGrid = msg.showGrid;
       if (typeof msg.liveOutTab === "string") {
@@ -657,6 +674,43 @@ export default class MatrixView extends View {
       }
       if (msg.gateNodeId !== undefined) {
         await this.dispatchCmdAwait({ op: "set_gate", node_id: msg.gateNodeId === null ? null : Number(msg.gateNodeId) }, cx);
+      }
+      if (msg.toggleCategoryLock && typeof msg.toggleCategoryLock === "object") {
+        await this.dispatchCmdAwait({
+          op: "toggle_category_lock",
+          id: String(msg.toggleCategoryLock.id || ""),
+          locked: Boolean(msg.toggleCategoryLock.locked),
+        }, cx);
+      }
+      if (msg.moveNodeToCategory && typeof msg.moveNodeToCategory === "object") {
+        await this.dispatchCmdAwait({
+          op: "move_node_to_category",
+          node_type: String(msg.moveNodeToCategory.nodeType || ""),
+          target_category: String(msg.moveNodeToCategory.targetCategory || ""),
+        }, cx);
+      }
+      if (msg.copyNodeToCategory && typeof msg.copyNodeToCategory === "object") {
+        await this.dispatchCmdAwait({
+          op: "copy_node_to_category",
+          node_id: Number(msg.copyNodeToCategory.nodeId),
+          target_category: String(msg.copyNodeToCategory.targetCategory || ""),
+        }, cx);
+      }
+      if (typeof msg.inspectorOpen === "boolean" && msg.inspectorOpen !== this.inspectorOpen) {
+        this.toggleInspector(cx);
+      }
+      if (typeof msg.dumpCameraTo === "string" && msg.dumpCameraTo.startsWith("/tmp/")) {
+        const payload = JSON.stringify({
+          panX: this.camera.panX,
+          panY: this.camera.panY,
+          zoom: this.camera.zoom,
+          inspectorWidth: this.inspectorWidth,
+          inspectorOpen: this.inspectorOpen,
+          paletteOpen: this.paletteOpen,
+        });
+        try {
+          await exec("sh", ["-c", 'printf "%s" "$1" > "$2"', "--", payload, msg.dumpCameraTo], { timeout: 1000 });
+        } catch (_) {}
       }
       if (msg.newKdl === true) {
         this.openNewKdlMaker(cx);
@@ -1176,14 +1230,85 @@ export default class MatrixView extends View {
     this.inspScrollSeq = (this.inspScrollSeq || 0) + 1;
   }
 
+  openCategoryMenu(item, ev, cx) {
+    if (!item || item.virtual) return;
+    const wp = this.winPt(ev);
+    const rx = Math.round(wp.x - (this.rootWinOrigin?.x || 0));
+    const ry = Math.round(wp.y - (this.rootWinOrigin?.y || 0));
+    this.catMenu = {
+      catId: item.id,
+      label: item.label,
+      isCustom: Boolean(item.isCustom),
+      locked: Boolean(item.locked),
+      count: item.count || 0,
+      x: clamp(rx, 8, 320),
+      y: clamp(ry, 48, 220),
+    };
+    cx.notify();
+  }
+
+  closeCategoryMenu(cx, quiet = false) {
+    if (!this.catMenu) return;
+    this.catMenu = null;
+    if (!quiet) cx.notify();
+  }
+
+  toggleCategoryLock(catId, locked, cx) {
+    this.closeCategoryMenu(cx, true);
+    this.dispatchCmd({ op: "toggle_category_lock", id: catId, locked: Boolean(locked) }, cx);
+  }
+
+  setDragHoverCategory(item, cx) {
+    const nextId = item?.id ?? null;
+    if ((this.dragHoverCat?.id ?? null) === nextId) return;
+    this.dragHoverCat = item || null;
+    if (this.drag && item) {
+      this.drag.dockTarget = null;
+      this.drag.highlight = null;
+      this.drag.wireTarget = null;
+      if (this.drag.livePositions) {
+        this.drag.livePositions = null;
+        this.drag.lastSnapKey = "";
+        try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      }
+      this.notifyOverlayOnly(cx);
+    }
+    try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+  }
+
+  toggleInspector(cx) {
+    const shift = this.inspectorWidth + 6;
+    this.inspectorOpen = !this.inspectorOpen;
+    this.camera.panX = Math.round(this.camera.panX + (this.inspectorOpen ? -shift : shift));
+    this.notifyAll(cx);
+  }
+
+  togglePalette(cx) {
+    const shift = 184;
+    this.paletteOpen = !this.paletteOpen;
+    this.camera.panY = Math.round(this.camera.panY + (this.paletteOpen ? -shift : shift));
+    this.notifyAll(cx);
+  }
+
+  toggleBashBar(cx) {
+    const shift = 46;
+    this.bashBarOpen = !this.bashBarOpen;
+    this.camera.panY = Math.round(this.camera.panY + (this.bashBarOpen ? -shift : shift));
+    if (this.bashBarOpen) {
+      this.beginTextEdit({ kind: "bash", value: this.graph?.bash || "", multiLine: false }, cx);
+    } else {
+      this.notifyAll(cx);
+    }
+  }
+
   openNewKdlMaker(cx, family = null) {
     const cats = this.graph?.palette || [];
-    const customCat = family
-      ? cats.find(c => c.id === family && c.is_custom)
-      : cats.find(c => c.id === this.activeCat && c.is_custom) || cats.find(c => c.is_custom);
+    const targetCat = family
+      ? cats.find(c => c.id === family && !c.locked)
+      : cats.find(c => c.id === this.activeCat && !c.locked) || cats.find(c => !c.locked);
     this.openFloatingEditor(null, {
       isNew: true,
-      family: customCat?.id || "yours",
+      family: targetCat?.id || "yours",
       tab: "bash",
       split: true,
       keepOthers: false,
@@ -1198,10 +1323,6 @@ export default class MatrixView extends View {
 
   hasActiveFloatingEditor() {
     return Boolean(this.nvimEd && !this.nvimEd.closed);
-  }
-
-  hasFocusedFloatingEditor() {
-    return false;
   }
 
   toggleCardSection(secKey, cx) {
@@ -2896,38 +3017,6 @@ export default class MatrixView extends View {
     this.notifyOverlayOnly(cx);
   }
 
-  dropScopeQuick(cx) {
-    const nodes = this.graph?.nodes || [];
-    if (nodes.length > 0) {
-      // Attach Scope directly onto the rightmost node with a stdout port!
-      let target = null;
-      for (let i = 0; i < nodes.length; i++) {
-        const n = nodes[i];
-        if (n.node_type !== "tap" && (n.ports_out || []).some(p => p.id === "out")) {
-          if (!target || n.gx >= target.gx) target = n;
-        }
-      }
-      if (target) {
-        this.dispatchCmd({
-          op: "drop_node_on_port",
-          node_type: "tap",
-          target_node: target.id,
-          target_port: "out",
-          target_side: "out",
-          gx: target.gx + (target.gw || 16) + 4,
-          gy: target.gy,
-        }, cx, () => {
-          this.fitView();
-        });
-        return;
-      }
-    }
-    const c = screenToWorld((this.canvasSize.w || 960) / 2, (this.canvasSize.h || 520) / 2, this.camera);
-    const gx = snapGridUnits((c.x - 11 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
-    const gy = snapGridUnits((c.y - 6.0 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
-    this.dispatchCmd({ op: "drop_node_on_canvas", node_type: "tap", gx, gy }, cx);
-  }
-
   openQuickAdd(sx, sy, pendingWire, cx) {
     this.commitActiveTextEdit(cx);
     this.closeQuickAdd(cx, true);
@@ -3262,15 +3351,20 @@ export default class MatrixView extends View {
 
     if (d.kind === "resize_inspector") {
       // Left-side Inspector: dragging right widens Inspector, dragging left narrows it!
+      // Compensate `camera.panX` by `-deltaW` so the canvas grid stays 100% visually pinned in place!
       const nextW = clamp(Math.round(d.origWidth + wdx), MIN_INSP_W, MAX_INSP_W);
       if (nextW !== this.inspectorWidth) {
+        const deltaW = nextW - this.inspectorWidth;
         this.stageWinOrigin = {
-          x: this.stageWinOrigin.x + (nextW - this.inspectorWidth),
+          x: this.stageWinOrigin.x + deltaW,
           y: this.stageWinOrigin.y,
         };
+        this.camera.panX = Math.round(this.camera.panX - deltaW);
         this.inspectorWidth = nextW;
         cx.notify();
+        try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+        if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
       }
       return;
     }
@@ -3323,9 +3417,14 @@ export default class MatrixView extends View {
 
     if (d.kind === "scroll_insp_out") {
       const next = clamp(Math.round(d.origS + (wdy / d.availPx) * d.maxS), 0, d.maxS);
-      const prev = d.scrollKey === "stdin" ? (this.stdinScroll || 0) : (this.liveOutScroll || 0);
+      const prev = d.scrollKey === "stdin"
+        ? (this.stdinScroll || 0)
+        : d.scrollKey === "stderr"
+          ? (this.stderrScroll || 0)
+          : (this.liveOutScroll || 0);
       if (prev !== next) {
         if (d.scrollKey === "stdin") this.stdinScroll = next;
+        else if (d.scrollKey === "stderr") this.stderrScroll = next;
         else this.liveOutScroll = next;
         try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
       }
@@ -3450,7 +3549,11 @@ export default class MatrixView extends View {
       if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
       d.sx = sp.x;
       d.sy = sp.y;
-      if (d.moved && sp.y >= 0 && sp.x >= 0) {
+      if (this.dragHoverCat && sp.y >= 0) {
+        this.dragHoverCat = null;
+        try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+      }
+      if (d.moved && !this.dragHoverCat && sp.y >= 0 && sp.x >= 0) {
         this.autoPanNearEdge(sp, cx);
         const gwU = d.paletteNode.default_gw || (d.paletteNode.node_type === "tap" ? 22 : d.paletteNode.node_type === "script" ? 18 : 16);
         const ghU = d.paletteNode.default_gh || (d.paletteNode.node_type === "tap" ? 12 : d.paletteNode.node_type === "script" ? 10 : 8);
@@ -3550,6 +3653,22 @@ export default class MatrixView extends View {
       const sp = this.winToStage(wp);
       d.sx = sp.x;
       d.sy = sp.y;
+      if (this.dragHoverCat && sp.y >= 0) {
+        this.dragHoverCat = null;
+        try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+      }
+      if (d.moved && this.dragHoverCat) {
+        d.dockTarget = null;
+        d.highlight = null;
+        d.wireTarget = null;
+        if (d.livePositions) {
+          d.livePositions = null;
+          d.lastSnapKey = "";
+          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+        }
+        this.notifyOverlayOnly(cx);
+        return;
+      }
       if (d.moved) {
         this.autoPanNearEdge(sp, cx);
         // Zoom-matched snapping: snap strictly onto the VISIBLE blueprint grid lines at the current zoom!
@@ -3701,9 +3820,14 @@ export default class MatrixView extends View {
   onStageWindowUp(_ev, cx) {
     const d = this.drag;
     if (!d) return;
+    const dropCat = this.dragHoverCat;
+    this.dragHoverCat = null;
+    if (dropCat) {
+      try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+    }
     // Optimistically apply final dragged/pushed positions BEFORE clearing `this.drag`
-    // so nodes & wires NEVER flash back to their old position while `matrix-core` saves!
-    if ((d.kind === "node" || d.kind === "resize_node" || (d.kind === "palette" && d.dockTarget)) && d.moved && d.livePositions && this.graph?.nodes) {
+    // (skip when dropping onto a Category tile so the grid node stays untouched!)
+    if (!dropCat && (d.kind === "node" || d.kind === "resize_node" || (d.kind === "palette" && d.dockTarget)) && d.moved && d.livePositions && this.graph?.nodes) {
       for (let i = 0; i < this.graph.nodes.length; i++) {
         const gn = this.graph.nodes[i];
         const lp = d.livePositions.get(gn.id);
@@ -3790,6 +3914,19 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "palette") {
+      if (d.moved && dropCat) {
+        this.dispatchCmd({
+          op: "move_node_to_category",
+          node_type: d.paletteNode.node_type,
+          target_category: dropCat.id,
+        }, cx, view => {
+          const movedCat = (view?.palette || []).find(c => c.id === dropCat.id && !c.locked);
+          if (movedCat && (movedCat.nodes || []).some(n => n.node_type === d.paletteNode.node_type)) {
+            this.activeCat = dropCat.id;
+          }
+        });
+        return;
+      }
       if (d.moved && d.dockTarget) {
         this.dispatchCmd({
           op: "dock_module",
@@ -3855,6 +3992,17 @@ export default class MatrixView extends View {
 
     if (d.kind === "node") {
       if (!d.moved) return;
+      if (dropCat && (!d.draggedNodes || d.draggedNodes.length <= 1)) {
+        this.dispatchCmd({
+          op: "copy_node_to_category",
+          node_id: d.node.id,
+          target_category: dropCat.id,
+        }, cx, view => {
+          const dst = (view?.palette || []).find(c => c.id === dropCat.id && !c.locked);
+          if (dst) this.activeCat = dropCat.id;
+        });
+        return;
+      }
       if (d.draggedNodes && d.draggedNodes.length > 1) {
         if (d.dgx !== 0 || d.dgy !== 0) {
           this.dispatchCmd({
@@ -3898,23 +4046,14 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "wire") {
-      if (d.dockTarget) {
-        this.dispatchCmd({
-          op: "dock_module",
-          node_id: d.node.id,
-          node_type: null,
-          target_node: d.dockTarget.targetNode.id,
-          side: d.dockTarget.side,
-          auto_wire: Boolean(d.dockTarget.autoWire),
-        }, cx);
-      } else if (d.highlight) {
+      if (d.highlight) {
         const from_node = d.fromSide === "out" ? d.fromNodeId : d.highlight.node.id;
         const from_port = d.fromSide === "out" ? d.fromPortId : d.highlight.port.id;
         const to_node = d.fromSide === "out" ? d.highlight.node.id : d.fromNodeId;
         const to_port = d.fromSide === "out" ? d.highlight.port.id : d.fromPortId;
         this.dispatchCmd({ op: "connect", from_node, from_port, to_node, to_port }, cx);
       } else if (Math.hypot(d.sx - d.originX, d.sy - d.originY) >= 28) {
-        // Bitwig gesture: releasing a dragged wire in empty space opens Quick-Add & auto-wires!
+        // Releasing a dragged wire in empty space opens Quick-Add & auto-wires!
         this.openQuickAdd(d.sx, d.sy, {
           fromNodeId: d.fromNodeId,
           fromPortId: d.fromPortId,
@@ -3926,16 +4065,7 @@ export default class MatrixView extends View {
     }
 
     if (d.kind === "unplug") {
-      if (d.dockTarget) {
-        this.dispatchCmd({
-          op: "dock_module",
-          node_id: d.node.id,
-          node_type: null,
-          target_node: d.dockTarget.targetNode.id,
-          side: d.dockTarget.side,
-          auto_wire: Boolean(d.dockTarget.autoWire),
-        }, cx);
-      } else if (d.highlight) {
+      if (d.highlight) {
         this.dispatchCmd({
           op: "move_wire",
           wire_id: d.wireId,
@@ -3963,6 +4093,10 @@ export default class MatrixView extends View {
 
   cancelDrag(cx) {
     if (!this.drag) return;
+    if (this.dragHoverCat) {
+      this.dragHoverCat = null;
+      try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+    }
     const needCanvas =
       this.drag.kind === "unplug" ||
       this.drag.kind === "pan" ||
@@ -4312,13 +4446,11 @@ export default class MatrixView extends View {
         }
       }
       if (key === "p") {
-        this.paletteOpen = !this.paletteOpen;
-        this.notifyAll(cx);
+        this.togglePalette(cx);
         return;
       }
       if (key === "i") {
-        this.inspectorOpen = !this.inspectorOpen;
-        this.notifyAll(cx);
+        this.toggleInspector(cx);
         return;
       }
       if (key === "f") {
@@ -4471,24 +4603,17 @@ export default class MatrixView extends View {
           .child(vSep())
           .child(
             iconToggleBtn("mx-btn-pal", ICON_MODS, this.paletteOpen, "Toggle Mods browser", "Tab", (_e, cx) => {
-              this.paletteOpen = !this.paletteOpen;
-              this.notifyAll(cx);
+              this.togglePalette(cx);
             })
           )
           .child(
             iconToggleBtn("mx-btn-bash", ICON_BASH, this.bashBarOpen, "Toggle Bash input bar", "a", (_e, cx) => {
-              this.bashBarOpen = !this.bashBarOpen;
-              if (this.bashBarOpen) {
-                this.beginTextEdit({ kind: "bash", value: this.graph?.bash || "", multiLine: false }, cx);
-              } else {
-                this.notifyAll(cx);
-              }
+              this.toggleBashBar(cx);
             })
           )
           .child(
             iconToggleBtn("mx-btn-insp", ICON_INSPECTOR, this.inspectorOpen, "Toggle Inspector panel", "i", (_e, cx) => {
-              this.inspectorOpen = !this.inspectorOpen;
-              this.notifyAll(cx);
+              this.toggleInspector(cx);
             })
           )
           .when(Boolean(this.statusMsg), el =>
@@ -4872,144 +4997,6 @@ export default class MatrixView extends View {
         );
       }
 
-      const rightControls = h_flex().flex_none().items_center().gap(6);
-      if (Array.isArray(sg.available_lanes) && sg.available_lanes.length > 1) {
-        const laneGroup = h_flex().flex_none().items_center().gap(4);
-        for (let i = 0; i < sg.available_lanes.length; i++) {
-          const ln = sg.available_lanes[i];
-          const active = sg.lane === ln;
-          const taken = sg.taken_lane === ln;
-          const lnCol = ln === "then" ? GREEN : AMBER;
-          laneGroup.child(
-            div()
-              .id(`mx-sg-lane-${ln}`)
-              .flex_none()
-              .px(9)
-              .py(3.5)
-              .rounded(5)
-              .bg(active ? alpha(lnCol, 0.24) : INPUT_BG)
-              .border(1)
-              .border_color(active ? lnCol : taken ? alpha(lnCol, 0.55) : BORDER)
-              .text_size(11.5)
-              .font_weight(active ? 700 : 600)
-              .text_color(active ? WHITE : taken ? lnCol : MUTED)
-              .cursor_pointer()
-              .on_mouse_down("left", (_e, cx) => {
-                if (!active) this.switchSubGridLane(ln, cx);
-              })
-              .child(taken ? `● ${ln.toUpperCase()}` : ln.toUpperCase())
-          );
-        }
-        rightControls.child(laneGroup);
-      }
-
-      if (sg.iter_var) {
-        const items = Array.isArray(sg.iter_items) ? sg.iter_items : [];
-        if (items.length > 0) {
-          const idx = clamp(sg.iter_index || 0, 0, items.length - 1);
-          const curVal = items[idx] ?? "";
-          rightControls.child(
-            h_flex()
-              .id("mx-sg-scrubber")
-              .flex_none()
-              .items_center()
-              .gap(4)
-              .px(6)
-              .py(2.5)
-              .rounded(5)
-              .bg(INPUT_BG)
-              .border(1)
-              .border_color(alpha(CYAN, 0.6))
-              .child(
-                div()
-                  .id("mx-sg-iter-prev")
-                  .px(5)
-                  .py(1)
-                  .rounded(3)
-                  .bg(idx > 0 ? alpha(CYAN, 0.16) : "#00000000")
-                  .text_size(11.5)
-                  .font_weight(700)
-                  .text_color(idx > 0 ? CYAN : DIM)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_e, cx) => {
-                    if (idx > 0) this.setSubGridIter(idx - 1, cx);
-                  })
-                  .child("◀")
-              )
-              .child(
-                div()
-                  .px(4)
-                  .text_size(11.5)
-                  .font_weight(700)
-                  .text_color(AMBER)
-                  .child(safeText(`$${sg.iter_var}`))
-              )
-              .child(div().text_size(11.5).text_color(DIM).child("="))
-              .child(
-                div()
-                  .px(5)
-                  .py(1)
-                  .rounded(3)
-                  .bg(alpha(CYAN, 0.12))
-                  .text_size(11.5)
-                  .font_weight(600)
-                  .text_color(WHITE)
-                  .child(safeText(`"${truncate(curVal, 22)}"`))
-              )
-              .child(
-                div()
-                  .px(4)
-                  .text_size(11)
-                  .text_color(MUTED)
-                  .child(`(${idx + 1} / ${items.length})`)
-              )
-              .child(
-                div()
-                  .id("mx-sg-iter-next")
-                  .px(5)
-                  .py(1)
-                  .rounded(3)
-                  .bg(idx + 1 < items.length ? alpha(CYAN, 0.16) : "#00000000")
-                  .text_size(11.5)
-                  .font_weight(700)
-                  .text_color(idx + 1 < items.length ? CYAN : DIM)
-                  .cursor_pointer()
-                  .on_mouse_down("left", (_e, cx) => {
-                    if (idx + 1 < items.length) this.setSubGridIter(idx + 1, cx);
-                  })
-                  .child("▶")
-              )
-          );
-        } else {
-          rightControls.child(
-            div()
-              .px(8)
-              .py(3)
-              .rounded(4)
-              .bg(INPUT_BG)
-              .border(1)
-              .border_color(BORDER_SUBTLE)
-              .text_size(11.5)
-              .text_color(DIM)
-              .child(safeText(`$${sg.iter_var} · no sample items in cwd`))
-          );
-        }
-      } else if (sg.node_type === "func-def") {
-        rightControls.child(
-          div()
-            .px(8)
-            .py(3)
-            .rounded(4)
-            .bg(alpha(VIOLET, 0.16))
-            .border(1)
-            .border_color(alpha(VIOLET, 0.45))
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(VIOLET)
-            .child(safeText(`fn body · folds into ${sg.label}`))
-        );
-      }
-
       subgridBar = h_flex()
         .id("mx-subgrid-bar")
         .w_full()
@@ -5022,12 +5009,119 @@ export default class MatrixView extends View {
         .bg("#130f22")
         .border_b(1)
         .border_color(alpha(VIOLET, 0.55))
-        .child(crumbsRow)
-        .child(rightControls);
+        .child(crumbsRow);
     }
+
+    const cm = this.catMenu;
+    const catMenuOverlay = cm
+      ? div()
+          .id("mx-cat-menu-backdrop")
+          .absolute()
+          .inset_0()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            this.closeCategoryMenu(cx);
+          })
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            this.closeCategoryMenu(cx);
+          })
+          .child(
+            v_flex()
+              .id("mx-cat-menu")
+              .absolute()
+              .left(cm.x)
+              .top(cm.y)
+              .w(176)
+              .p(5)
+              .gap(3)
+              .rounded(7)
+              .bg("#0e1913")
+              .border(1)
+              .border_color(BORDER_HI)
+              .shadow_lg()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                div()
+                  .px(7)
+                  .py(3)
+                  .text_size(10.5)
+                  .font_weight(700)
+                  .text_color(MUTED)
+                  .truncate()
+                  .child(safeText(cm.label))
+              )
+              .child(
+                h_flex()
+                  .id("mx-cat-menu-lock")
+                  .w_full()
+                  .px(7)
+                  .py(5)
+                  .gap(6)
+                  .rounded(4)
+                  .items_center()
+                  .cursor_pointer()
+                  .hover(st => st.bg(alpha(CYAN, 0.16)))
+                  .on_mouse_down("left", (_e, cx) => {
+                    cx.stop_propagation();
+                    this.toggleCategoryLock(cm.catId, !cm.locked, cx);
+                  })
+                  .child(svg(cm.locked ? ICON_UNLOCK : ICON_LOCK).size(12).text_color(cm.locked ? GREEN : AMBER))
+                  .child(
+                    div()
+                      .text_size(12)
+                      .font_weight(600)
+                      .text_color(WHITE)
+                      .child(cm.locked ? "Unlock Category" : "Lock Category")
+                  )
+              )
+              .when(cm.isCustom && !cm.locked, el =>
+                el
+                  .child(
+                    div()
+                      .id("mx-cat-menu-rename")
+                      .w_full()
+                      .px(7)
+                      .py(5)
+                      .rounded(4)
+                      .text_size(12)
+                      .text_color(FG)
+                      .cursor_pointer()
+                      .hover(st => st.bg(alpha(CYAN, 0.16)))
+                      .on_mouse_down("left", (_e, cx) => {
+                        cx.stop_propagation();
+                        this.closeCategoryMenu(cx, true);
+                        this.beginRenameCategory(cm.catId, cm.label, cx);
+                      })
+                      .child("Rename Category")
+                  )
+                  .child(
+                    div()
+                      .id("mx-cat-menu-delete")
+                      .w_full()
+                      .px(7)
+                      .py(5)
+                      .rounded(4)
+                      .text_size(12)
+                      .text_color(RED)
+                      .cursor_pointer()
+                      .hover(st => st.bg(alpha(RED, 0.18)))
+                      .on_mouse_down("left", (_e, cx) => {
+                        cx.stop_propagation();
+                        this.closeCategoryMenu(cx, true);
+                        this.requestDeleteCategory(cm.catId, cm.label, cm.count, cx);
+                      })
+                      .child("Delete Category")
+                  )
+              )
+          )
+      : null;
+
+    const hasExtDrag = Boolean(shared(FILES_DRAG_KEY));
 
     let root = v_flex()
       .id("matrix-root")
+      .relative()
       .size_full()
       .bg(BG)
       .border(1)
@@ -5039,7 +5133,9 @@ export default class MatrixView extends View {
       .on_modifiers_changed((ev, cx) => this.onModifiersChanged(ev, cx))
       .on_action("matrix.escape", (_e, cx) => {
         const activeSearch = this.activePinnedWireSearch();
-        if (this.closeModal) {
+        if (this.catMenu) {
+          this.closeCategoryMenu(cx);
+        } else if (this.closeModal) {
           this.closeCloseModal(cx);
         } else if (this.deleteModal) {
           this.closeDeleteModal(cx);
@@ -5122,8 +5218,7 @@ export default class MatrixView extends View {
       })
       .on_action("matrix.toggle_palette", (_e, cx) => {
         if (this.deleteModal || this.closeModal || this.isTextEditing()) return;
-        this.paletteOpen = !this.paletteOpen;
-        this.notifyAll(cx);
+        this.togglePalette(cx);
       })
       .on_key_down((ev, cx) => this.onKeyDown(ev, cx))
       .child(header)
@@ -5132,29 +5227,32 @@ export default class MatrixView extends View {
         el.child(div().w_full().h(184).flex_none().child(this.palette))
       )
       .when(Boolean(subgridBar), el => el.child(subgridBar))
-      .child(workspace);
+      .child(workspace)
+      .when(Boolean(catMenuOverlay), el => el.child(catMenuOverlay));
 
-    // Always attach lightweight window drag listeners at `matrix-root` (0 idle work when `!this.drag`)
-    // so drags initiated from ANY child view (Palette, Inspector, Canvas, Splitter) NEVER lose capture,
-    // AND Herdr Files drags (`ram.files.drag`) drop cleanly onto `cat` nodes, Inspector, or Canvas!
+    // Attach global window drag listeners ONLY while a Matrix drag or Files sidebar drag is active!
+    // (0 idle overhead across Herdr when not dragging!)
     root = root
       .on_mouse_move((ev, _cx) => {
         this.recordRootOrigin(ev);
       })
-      .on_window_mouse_move((ev, cx) => {
-        if (this.drag) this.onStageWindowMove(ev, cx);
-        else this.onExternalFilesMove(ev, cx);
-      })
-      .on_window_mouse_up("left", (ev, cx) => {
-        if (this.drag) this.onStageWindowUp(ev, cx);
-        else this.onExternalFilesUp(ev, cx);
-      })
-      .on_window_mouse_up("middle", (ev, cx) => {
-        if (this.drag) this.onStageWindowUp(ev, cx);
-      })
-      .on_window_mouse_up("right", (ev, cx) => {
-        if (this.drag) this.onStageWindowUp(ev, cx);
-      });
+      .when(Boolean(this.drag || hasExtDrag), el =>
+        el
+          .on_window_mouse_move((ev, cx) => {
+            if (this.drag) this.onStageWindowMove(ev, cx);
+            else this.onExternalFilesMove(ev, cx);
+          })
+          .on_window_mouse_up("left", (ev, cx) => {
+            if (this.drag) this.onStageWindowUp(ev, cx);
+            else this.onExternalFilesUp(ev, cx);
+          })
+          .on_window_mouse_up("middle", (ev, cx) => {
+            if (this.drag) this.onStageWindowUp(ev, cx);
+          })
+          .on_window_mouse_up("right", (ev, cx) => {
+            if (this.drag) this.onStageWindowUp(ev, cx);
+          })
+      );
 
     if (this.drag) {
       const dk = this.drag.kind;

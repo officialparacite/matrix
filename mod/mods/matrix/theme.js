@@ -109,6 +109,8 @@ export const ICON_BASH = "mods/matrix/icons/bash.svg";
 export const ICON_INSPECTOR = "mods/matrix/icons/inspector.svg";
 export const ICON_CLOSE = "mods/matrix/icons/close.svg";
 export const ICON_PLAY = "mods/matrix/icons/play.svg";
+export const ICON_LOCK = "mods/matrix/icons/lock.svg";
+export const ICON_UNLOCK = "mods/matrix/icons/unlock.svg";
 
 // Global CATALYST UI scale factor (matches `herdr-ram/mods/ram/ui.js` U = 1.25)
 export const U = 1.25;

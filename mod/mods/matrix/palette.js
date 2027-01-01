@@ -3,13 +3,13 @@
 //   - Left-side fixed-width vertically scrollable Category Sidebar (built-ins + custom categories + `+` add, right-click custom to rename/delete)
 //   - Right-side horizontally wheel-scrollable WYSIWYG node shelf
 //   - Minimal `+ New Node` card at the RIGHT end of custom categories only
-import { View, div } from "gpui-kit";
+import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, Input, ScrollHandle, Scrollbar } from "gpui-base";
 import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED, PINK,
-  GRID_UNIT, MATRIX_TERM_BLOCKS_KEY,
+  GRID_UNIT, MATRIX_TERM_BLOCKS_KEY, ICON_LOCK,
   familyColor, alpha, clamp, uiZoom, safeText, truncate,
 } from "./theme.js";
 import { renderUnifiedNodeCard, paletteNodeToCardModel } from "./nodecard.js";
@@ -43,7 +43,7 @@ export class PaletteView extends View {
     const termBlocks = Array.isArray(termBlocksPkg?.blocks) ? termBlocksPkg.blocks : [];
 
     const activeCatObj = cats.find(c => c.id === activeCat) || null;
-    const isCustomActive = Boolean(activeCatObj?.is_custom);
+    const canAddNodes = Boolean(activeCatObj && !activeCatObj.locked);
 
     let cards = [];
     let blockCards = [];
@@ -66,11 +66,11 @@ export class PaletteView extends View {
       }
     }
 
-    // Only show minimal `+ New Node` card at the RIGHT end of custom categories!
-    const showNewKdlCard = !query && isCustomActive;
+    // Show minimal `+ New Node` card at the RIGHT end of any unlocked category!
+    const showNewKdlCard = !query && canAddNodes;
     const cardScaleFor = n => {
       const gw = Math.max(14, n.default_gw || 16);
-      const gh = Math.max(8, n.default_gh || 9);
+      const gh = Math.max(8, n.default_gh || 8);
       const z = Math.min(0.66, CARD_MAX_H / (gh * GRID_UNIT));
       const w = Math.max(168, Math.min(256, Math.round(gw * GRID_UNIT * z)));
       const ht = Math.max(96, Math.round(gh * GRID_UNIT * z));
@@ -85,7 +85,6 @@ export class PaletteView extends View {
     }
     const maxScrollX = Math.max(0, totalContentW - Math.max(200, this.shelfW));
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
-    if (scrollX !== (h.paletteScrollX || 0)) h.paletteScrollX = scrollX;
 
     // Slim top search bar ("Search nodes") + signal legend
     const searchDisplay = h.paletteQuery || "Search nodes";
@@ -171,41 +170,65 @@ export class PaletteView extends View {
           .child(legendDot(AMBER, "arg"))
           .child(legendDot(VIOLET, "list"))
           .child(legendDot(GREEN, "exit"))
-          .when(maxScrollX > 0, el =>
-            el.child(
-              div()
-                .pl(2)
-                .text_size(10.5)
-                .text_color(DIM)
-                .child("wheel ↔")
-            )
-          )
       );
 
-    // Left-side fixed-width vertically scrollable Category Sidebar
+    // Left-side fixed-width vertically scrollable 2-column Category Sidebar
     const builtinRows = [
-      { id: "all", label: "All", count: countAllNodes(cats), color: CYAN, isCustom: false },
-      { id: "blocks", label: "Blocks", count: termBlocks.length, color: AMBER, isCustom: false },
+      { id: "all", label: "All", count: countAllNodes(cats), color: CYAN, isCustom: false, locked: false, virtual: true },
+      { id: "blocks", label: "Blocks", count: termBlocks.length, color: AMBER, isCustom: false, locked: false, virtual: true },
     ];
     const customRows = [];
     for (let i = 0; i < cats.length; i++) {
       const c = cats[i];
-      const shortLbl = c.id === "variables" ? "Vars" : c.id === "conditions" ? "Logic" : c.label;
       const row = {
         id: c.id,
-        label: shortLbl,
+        label: c.label,
         count: (c.nodes || []).length,
         color: familyColor(c.id),
         isCustom: Boolean(c.is_custom),
+        locked: Boolean(c.locked),
+        virtual: false,
       };
       if (row.isCustom) customRows.push(row);
       else builtinRows.push(row);
     }
 
     const catEdit = h.catEdit || null;
+    const isCatDropDrag = Boolean(
+      h.drag &&
+      h.drag.moved &&
+      (h.drag.kind === "palette" || (h.drag.kind === "node" && (!h.drag.draggedNodes || h.drag.draggedNodes.length <= 1)))
+    );
+    const dragSrcLocked = h.drag?.kind === "palette"
+      ? Boolean(cats.find(c => c.id === h.drag.paletteNode?.family)?.locked)
+      : false;
+
     const catListItems = [];
     const renderCatCell = item => {
       const selected = !query && activeCat === item.id;
+      const isDropHover = isCatDropDrag && !item.virtual && h.dragHoverCat?.id === item.id;
+      const dropBlocked = isDropHover && (item.locked || (h.drag?.kind === "palette" && (dragSrcLocked || h.drag.paletteNode?.family === item.id)));
+      const dropOk = isDropHover && !dropBlocked;
+      const bgCol = dropOk
+        ? alpha(CYAN, 0.30)
+        : dropBlocked
+          ? alpha(AMBER, 0.22)
+          : selected
+            ? alpha(item.color, 0.24)
+            : "#111c16";
+      const bdCol = dropOk
+        ? CYAN
+        : dropBlocked
+          ? AMBER
+          : selected
+            ? item.color
+            : BORDER_SUBTLE;
+      const countText = dropOk
+        ? (h.drag?.kind === "node" ? "+Copy" : "Move")
+        : dropBlocked
+          ? "Locked"
+          : String(item.count);
+
       let cell = h_flex()
         .id(`mx-cat-${item.id}`)
         .flex_1()
@@ -216,9 +239,9 @@ export class PaletteView extends View {
         .rounded(5)
         .items_center()
         .justify_between()
-        .bg(selected ? alpha(item.color, 0.24) : "#111c16")
-        .border(1)
-        .border_color(selected ? item.color : BORDER_SUBTLE)
+        .bg(bgCol)
+        .border(dropOk || dropBlocked ? 1.5 : 1)
+        .border_color(bdCol)
         .overflow_hidden()
         .cursor_pointer()
         .on_mouse_down("left", (_e, cx) => {
@@ -230,9 +253,12 @@ export class PaletteView extends View {
             .min_w(0)
             .truncate()
             .text_size(11.5)
-            .font_weight(selected ? 700 : 500)
-            .text_color(selected ? WHITE : FG)
+            .font_weight(selected || isDropHover ? 700 : 500)
+            .text_color(selected || isDropHover ? WHITE : FG)
             .child(safeText(item.label))
+        )
+        .when(item.locked && !isDropHover, el =>
+          el.child(svg(ICON_LOCK).size(10).flex_none().text_color(selected ? WHITE : DIM))
         )
         .child(
           div()
@@ -241,24 +267,35 @@ export class PaletteView extends View {
             .px(4)
             .py(0.5)
             .rounded(4)
-            .bg(selected ? alpha(item.color, 0.25) : INPUT_BG)
+            .bg(dropOk ? alpha(CYAN, 0.35) : dropBlocked ? alpha(AMBER, 0.28) : selected ? alpha(item.color, 0.25) : INPUT_BG)
             .flex()
             .items_center()
             .justify_center()
             .text_size(10)
             .font_weight(700)
-            .text_color(selected ? WHITE : MUTED)
-            .child(String(item.count))
+            .text_color(dropOk ? WHITE : dropBlocked ? AMBER : selected ? WHITE : MUTED)
+            .child(countText)
         );
 
-      if (item.isCustom) {
+      if (!item.virtual) {
         cell = cell
-          .on_mouse_down("right", (_ev, cx) => {
+          .on_mouse_down("right", (ev, cx) => {
             cx.stop_propagation();
-            h.beginRenameCategory(item.id, item.label, cx);
+            h.openCategoryMenu(item, ev, cx);
+          })
+          .on_mouse_move((_ev, cx) => {
+            if (isCatDropDrag && h.dragHoverCat?.id !== item.id) {
+              h.setDragHoverCategory(item, cx);
+            }
           })
           .on_hover((entering, cx) => {
-            h.setGlobalHint(`mx-cat-hint-${item.id}`, `Right-click "${item.label}" to rename or delete`, "rmb", entering);
+            if (isCatDropDrag) {
+              h.setDragHoverCategory(entering ? item : null, cx);
+            }
+            const actionHint = item.isCustom
+              ? (item.locked ? `Right-click "${item.label}" to unlock` : `Right-click "${item.label}" to lock, rename, or delete`)
+              : (item.locked ? `Locked · Right-click "${item.label}" to unlock` : `Unlocked · Right-click "${item.label}" to lock`);
+            h.setGlobalHint(`mx-cat-hint-${item.id}`, actionHint, "rmb", entering);
             if (entering) cx.notify();
           });
       }

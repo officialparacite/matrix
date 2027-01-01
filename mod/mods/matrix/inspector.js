@@ -533,107 +533,95 @@ export class InspectorView extends View {
         )
     );
 
-    // Sub-Grid Dive Controls (Nested visual graphs for if/else, for, while, fn(), block, script!)
-    if (node.can_dive) {
-      if (node.node_type === "if-cond") {
-        const taken = node.taken_lane || null;
-        items.push(
-          v_flex()
-            .w_full()
-            .flex_none()
-            .p(11)
-            .rounded(9)
-            .bg(CARD_BG)
-            .border(1)
-            .border_color(alpha(VIOLET, 0.55))
-            .gap(7)
+    // Per-node Diagnostics card (full error/warning messages & help live cleanly in the Inspector!)
+    const nodeDiags = (h.graph?.problems || []).filter(p => p.node_id === node.id);
+    if (nodeDiags.length > 0) {
+      const anyErr = nodeDiags.some(d => d.severity === "error");
+      const diagCol = anyErr ? RED : AMBER;
+      const diagBox = v_flex()
+        .w_full()
+        .flex_none()
+        .p(11)
+        .rounded(9)
+        .bg(alpha(diagCol, 0.12))
+        .border(1)
+        .border_color(alpha(diagCol, 0.72))
+        .gap(6)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
             .child(
-              h_flex()
-                .justify_between()
-                .items_center()
-                .child(div().text_size(12).font_weight(700).text_color(VIOLET).child("SUB-GRID BRANCHES"))
-                .when(Boolean(taken), el =>
-                  el.child(
-                    div()
-                      .text_size(11.5)
-                      .font_weight(700)
-                      .text_color(taken === "then" ? GREEN : AMBER)
-                      .child(`● ${taken.toUpperCase()} active`)
-                  )
-                )
+              div()
+                .text_size(11.5)
+                .font_weight(700)
+                .text_color(diagCol)
+                .child(anyErr ? `ERRORS & WARNINGS (${nodeDiags.length})` : `WARNINGS (${nodeDiags.length})`)
             )
-            .child(
-              h_flex()
-                .w_full()
-                .gap(7)
-                .child(
-                  div()
-                    .id(`mx-insp-dive-then-${node.id}`)
-                    .flex_1()
-                    .px(10)
-                    .py(7)
-                    .rounded(6)
-                    .bg(alpha(GREEN, taken === "then" ? 0.24 : 0.14))
-                    .border(1)
-                    .border_color(taken === "then" ? GREEN : alpha(GREEN, 0.55))
-                    .text_size(12.5)
-                    .font_weight(700)
-                    .text_color(WHITE)
-                    .cursor_pointer()
-                    .on_mouse_down("left", (_e, cx) => {
-                      h.diveSubGrid(node.id, "then", cx);
-                    })
-                    .child(taken === "then" ? "↘ ● THEN" : "↘ Dive THEN")
-                )
-                .child(
-                  div()
-                    .id(`mx-insp-dive-else-${node.id}`)
-                    .flex_1()
-                    .px(10)
-                    .py(7)
-                    .rounded(6)
-                    .bg(alpha(AMBER, taken === "else" ? 0.24 : 0.14))
-                    .border(1)
-                    .border_color(taken === "else" ? AMBER : alpha(AMBER, 0.55))
-                    .text_size(12.5)
-                    .font_weight(700)
-                    .text_color(WHITE)
-                    .cursor_pointer()
-                    .on_mouse_down("left", (_e, cx) => {
-                      h.diveSubGrid(node.id, "else", cx);
-                    })
-                    .child(taken === "else" ? "↘ ● ELSE" : "↘ Dive ELSE")
-                )
+            .when(node.node_type !== "in" && node.node_type !== "out" && node.node_type !== "container", el =>
+              el.child(
+                div()
+                  .id(`mx-insp-diag-edit-${node.id}`)
+                  .px(7)
+                  .py(2)
+                  .rounded(4)
+                  .bg(INPUT_BG)
+                  .border(1)
+                  .border_color(alpha(diagCol, 0.55))
+                  .text_size(10.5)
+                  .font_weight(600)
+                  .text_color(WHITE)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.openFloatingEditor(node, { tab: "bash" }, cx);
+                  })
+                  .child("✎ Edit")
+              )
             )
         );
-      } else {
-        items.push(
-          div()
-            .id(`mx-insp-dive-${node.id}`)
+      for (let i = 0; i < nodeDiags.length; i++) {
+        const d = nodeDiags[i];
+        const col = d.severity === "error" ? RED : AMBER;
+        diagBox.child(
+          v_flex()
             .w_full()
-            .flex_none()
-            .px(12)
-            .py(8)
-            .rounded(7)
-            .bg(alpha(VIOLET, 0.2))
+            .p(7)
+            .rounded(5)
+            .bg(alpha(INPUT_BG, 0.85))
             .border(1)
-            .border_color(VIOLET)
-            .text_size(13)
-            .font_weight(700)
-            .text_color(WHITE)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.diveSubGrid(node.id, null, cx);
-            })
-            .child(
-              node.node_type === "for-each" || node.node_type === "while-lines"
-                ? `↘ Dive Into Loop Sub-Grid${node.iter_count > 0 ? ` (${node.iter_count} items)` : ""}`
-                : node.node_type === "func-def"
-                  ? "↘ Dive Into Function Sub-Grid"
-                  : "↘ Dive Into Sub-Grid"
+            .border_color(alpha(col, 0.35))
+            .gap(2.5)
+            .child(div().text_size(12).font_weight(500).text_color(WHITE).child(safeText(d.message)))
+            .when(Boolean(d.help), el =>
+              el.child(div().text_size(11).text_color(MUTED).child(safeText(d.help)))
             )
         );
       }
+      items.push(diagBox);
+    }
+
+    // Sub-Grid Dive Controls (Nested visual graphs for block & script nodes)
+    if (node.can_dive) {
+      items.push(
+        div()
+          .id(`mx-insp-dive-${node.id}`)
+          .w_full()
+          .flex_none()
+          .px(12)
+          .py(8)
+          .rounded(7)
+          .bg(alpha(VIOLET, 0.2))
+          .border(1)
+          .border_color(VIOLET)
+          .text_size(13)
+          .font_weight(700)
+          .text_color(WHITE)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.diveSubGrid(node.id, null, cx);
+          })
+          .child("↘ Dive Into Sub-Grid")
+      );
     }
 
     // Terminal Block Sub-Grid controls: PINNED/LIVE toggle, Scope Mode (subshell vs group), and cwd drift banner!
@@ -789,27 +777,6 @@ export class InspectorView extends View {
       items.push(subBox);
     }
 
-    if (Array.isArray(node.missing_bins) && node.missing_bins.length > 0) {
-      items.push(
-        v_flex()
-          .w_full()
-          .flex_none()
-          .p(10)
-          .rounded(8)
-          .bg(alpha(RED, 0.14))
-          .border(1)
-          .border_color(RED)
-          .gap(4)
-          .child(div().text_size(12).font_weight(700).text_color(RED).child(`MISSING DEPENDENC${node.missing_bins.length === 1 ? "Y" : "IES"}`))
-          .child(
-            div()
-              .text_size(12)
-              .text_color(WHITE)
-              .child(`Required binary not found on PATH: ${node.missing_bins.join(", ")}`)
-          )
-      );
-    }
-
     if (ctrls.length > 0) {
       const fieldValues = new Map(ctrls.map(c => [c.field, c.value]));
       const box = v_flex().w_full().flex_none().gap(9);
@@ -818,90 +785,6 @@ export class InspectorView extends View {
         box.child(this.renderControlEditor(node, ctrls[i], famCol));
       }
       items.push(box);
-    }
-
-    // Interactive `fzf` Mock-Selection Picker (keeps entire downstream pipeline live in preview!)
-    if (node.node_type === "fzf" && scope?.in_head?.length > 0) {
-      const choices = scope.in_head;
-      const curPick = Math.min(node.mock_pick || 0, Math.max(0, choices.length - 1));
-      const pickBox = v_flex()
-        .w_full()
-        .flex_none()
-        .p(10)
-        .rounded(8)
-        .bg(CARD_BG)
-        .border(1)
-        .border_color(alpha(VIOLET, 0.55))
-        .gap(5)
-        .child(
-          h_flex()
-            .justify_between()
-            .items_center()
-            .child(div().text_size(12).font_weight(700).text_color(VIOLET).child("MOCK PREVIEW PICK"))
-            .child(div().text_size(11).text_color(DIM).child(`#${curPick + 1} of ${choices.length} · real fzf on ^R`))
-        );
-      for (let i = 0; i < Math.min(8, choices.length); i++) {
-        const active = i === curPick;
-        pickBox.child(
-          h_flex()
-            .id(`mx-fzf-pick-${node.id}-${i}`)
-            .w_full()
-            .px(8)
-            .py(4)
-            .rounded(5)
-            .gap(6)
-            .items_center()
-            .bg(active ? alpha(VIOLET, 0.24) : INPUT_BG)
-            .border(1)
-            .border_color(active ? VIOLET : BORDER_SUBTLE)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.setNodeField(node.id, "mock_pick", i, cx);
-            })
-            .child(div().flex_none().text_size(11).font_weight(700).text_color(active ? VIOLET : DIM).child(active ? "●" : `${i + 1}.`))
-            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(active ? WHITE : FG).child(safeText(choices[i])))
-        );
-      }
-      items.push(pickBox);
-    }
-
-    // Declarative Beginner Quick-Recipes from `[[ui.recipe]]` (e.g. awk & jq presets!)
-    if (Array.isArray(node.recipes) && node.recipes.length > 0) {
-      const recRow = h_flex().w_full().gap(6).flex_wrap();
-      for (let i = 0; i < node.recipes.length; i++) {
-        const rc = node.recipes[i];
-        recRow.child(
-          div()
-            .id(`mx-rcp-${node.id}-${i}`)
-            .px(8)
-            .py(4)
-            .rounded(5)
-            .bg(alpha(famCol, 0.14))
-            .border(1)
-            .border_color(alpha(famCol, 0.5))
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(FG)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.setNodeFields(node.id, rc.fields, cx);
-            })
-            .child(safeText(rc.label))
-        );
-      }
-      items.push(
-        v_flex()
-          .w_full()
-          .flex_none()
-          .p(10)
-          .rounded(8)
-          .bg(CARD_BG)
-          .border(1)
-          .border_color(BORDER_SUBTLE)
-          .gap(6)
-          .child(div().text_size(11.5).font_weight(700).text_color(MUTED).child("QUICK RECIPES"))
-          .child(recRow)
-      );
     }
 
     // Universal Extra Flags escape hatch + on-demand `<cmd> --help` clickable flag chips
@@ -1119,25 +1002,31 @@ export class InspectorView extends View {
             .child("Split ↘")
         );
       }
-      actions.child(
+      const hasRow1 = node.node_type !== "in" || node.can_split;
+      if (hasRow1) items.push(actions);
+      items.push(
         div()
           .id("mx-insp-del-btn")
-          .px(9)
+          .w_full()
+          .flex_none()
+          .px(10)
           .py(8)
           .rounded(6)
-          .bg(alpha(RED, 0.18))
+          .bg(alpha(RED, 0.16))
           .border(1)
-          .border_color(alpha(RED, 0.7))
+          .border_color(alpha(RED, 0.65))
+          .flex()
+          .items_center()
+          .justify_center()
           .text_size(12.5)
-          .font_weight(500)
+          .font_weight(600)
           .text_color(WHITE)
           .cursor_pointer()
           .on_mouse_down("left", (_e, cx) => {
             h.deleteSelection(cx);
           })
-          .child("Del")
+          .child("Delete")
       );
-      items.push(actions);
     }
 
     // Bundle lifecycle actions (Reset to Default / Delete custom bundle)
@@ -1266,7 +1155,7 @@ export class InspectorView extends View {
               .child(div().text_size(12).font_weight(600).text_color(statusCol).child(safeText(metaBits.join(" · ") || scope.status_text || "")))
           )
           .when((scope.stderr_head || []).length > 0, el =>
-            el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6, "stdin"))
+            el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6, "stderr"))
           )
           .when(scope.out_lines > 0, el =>
             el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN, 10, "live"))
@@ -1630,14 +1519,18 @@ export class InspectorView extends View {
     const titleCol = isDiff ? AMBER : col;
     const total = lines.length;
     const maxS = Math.max(0, total - visibleRows);
-    const curS = clamp((scrollKey === "stdin" ? h.stdinScroll : h.liveOutScroll) || 0, 0, maxS);
-    if (scrollKey === "stdin" && curS !== (h.stdinScroll || 0)) h.stdinScroll = curS;
-    if (scrollKey !== "stdin" && curS !== (h.liveOutScroll || 0)) h.liveOutScroll = curS;
+    const rawS = scrollKey === "stdin"
+      ? (h.stdinScroll || 0)
+      : scrollKey === "stderr"
+        ? (h.stderrScroll || 0)
+        : (h.liveOutScroll || 0);
+    const curS = clamp(rawS, 0, maxS);
 
     const bumpScroll = (delta, cx) => {
       const next = clamp(curS + delta, 0, maxS);
       if (next !== curS) {
         if (scrollKey === "stdin") h.stdinScroll = next;
+        else if (scrollKey === "stderr") h.stderrScroll = next;
         else h.liveOutScroll = next;
         cx.notify();
         return true;
@@ -2218,7 +2111,7 @@ export class InspectorView extends View {
       );
     } else {
       if (errLines.length > 0) {
-        liveCard.child(this.renderScopeBlock("stderr", errLines, RED, 5, "stdin"));
+        liveCard.child(this.renderScopeBlock("stderr", errLines, RED, 5, "stderr"));
       }
       if (outLines.length > 0) {
         const hdr = `${totalOut} lines · ${formatBytes(totalBytes)}${exitCode != null ? ` · exit ${exitCode}` : ""}${durMs != null ? ` · ${durMs}ms` : ""}`;
@@ -2286,38 +2179,50 @@ export class InspectorView extends View {
     }
 
     if (probs.length > 0) {
+      const anyErr = probs.some(p => p.severity === "error");
+      const boxCol = anyErr ? RED : AMBER;
       const pbox = v_flex()
         .w_full()
         .flex_none()
         .p(12)
         .rounded(9)
-        .bg(alpha(RED, 0.14))
+        .bg(alpha(boxCol, 0.12))
         .border(1)
-        .border_color(RED)
-        .gap(5)
-        .child(div().text_size(13).font_weight(700).text_color(RED).child(`Diagnostics (${probs.length})`));
-      for (let i = 0; i < Math.min(4, probs.length); i++) {
+        .border_color(alpha(boxCol, 0.72))
+        .gap(6)
+        .child(div().text_size(12.5).font_weight(700).text_color(boxCol).child(`Diagnostics (${probs.length})`));
+      for (let i = 0; i < Math.min(6, probs.length); i++) {
         const pr = probs[i];
+        const col = pr.severity === "error" ? RED : AMBER;
         const canJump = pr.node_id != null;
         pbox.child(
-          h_flex()
+          v_flex()
             .id(`mx-diag-${i}`)
             .w_full()
-            .px(6)
-            .py(3)
-            .rounded(4)
-            .items_center()
-            .justify_between()
-            .gap(6)
-            .bg(canJump ? alpha(RED, 0.14) : "#00000000")
+            .p(7)
+            .rounded(5)
+            .gap(2.5)
+            .bg(alpha(INPUT_BG, 0.85))
+            .border(1)
+            .border_color(alpha(col, 0.35))
             .when(canJump, el =>
               el.cursor_pointer().on_mouse_down("left", (_e, cx) => {
-                h.jumpToNodeError(pr, cx);
+                h.focusNodeById(pr.node_id, cx);
               })
             )
-            .child(div().flex_1().min_w(0).truncate().text_size(12).text_color(FG).child(truncate(pr.message, 84)))
-            .when(canJump, el =>
-              el.child(div().flex_none().text_size(10.5).font_weight(700).text_color(AMBER).child("Jump ✎"))
+            .child(
+              h_flex()
+                .w_full()
+                .items_start()
+                .justify_between()
+                .gap(6)
+                .child(div().flex_1().min_w(0).text_size(12).text_color(FG).child(safeText(pr.message)))
+                .when(canJump, el =>
+                  el.child(div().flex_none().text_size(10.5).font_weight(700).text_color(col).child("Inspect →"))
+                )
+            )
+            .when(Boolean(pr.help), el =>
+              el.child(div().text_size(11).text_color(MUTED).child(safeText(pr.help)))
             )
         );
       }

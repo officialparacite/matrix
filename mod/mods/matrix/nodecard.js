@@ -128,24 +128,35 @@ export function renderUnifiedNodeCard({
   const hasMissingBin = missingBins.length > 0;
   const lifecycle = scope?.lifecycle || (isBypassed ? "muted" : "idle");
   const isGated = isCanvas && !isBypassed && !isSoloed && lifecycle === "gated";
+  const isGrepNoMatch = node.node_type === "grep" && scope?.exit_code === 1;
+  const hasError = isCanvas && !isBypassed && !isGated && (
+    Boolean(node.has_error)
+    || lifecycle === "done_err"
+    || (scope?.exit_code != null && scope.exit_code !== 0 && !isGrepNoMatch)
+  );
+  const hasWarning = isCanvas && !hasError && !isBypassed && !isGated && (
+    Boolean(node.has_warning) || isDetachedOut || hasMissingBin
+  );
 
   const famCol = isSoloed
     ? CYAN
     : isBypassed
       ? MUTE_ACCENT
-      : isContainerNode
-        ? CYAN
-        : isStartNode
-          ? GREEN
-          : isDetachedOut
-            ? AMBER
-            : isOutNode
-              ? CYAN
-              : isGated
-                ? "#3c4b44"
-                : isUnrouted
-                  ? alpha(rawFamCol, 0.52)
-                  : rawFamCol;
+      : hasError
+        ? RED
+        : hasWarning
+          ? AMBER
+          : isContainerNode
+            ? CYAN
+            : isStartNode
+              ? GREEN
+              : isOutNode
+                ? CYAN
+                : isGated
+                  ? "#3c4b44"
+                  : isUnrouted
+                    ? alpha(rawFamCol, 0.52)
+                    : rawFamCol;
 
   const { borderW, padOuter, dotSize, headerH, footerH } = cardPortMetrics(cam);
   const cardRadius = Math.max(4, Math.round(11 * z));
@@ -162,21 +173,24 @@ export function renderUnifiedNodeCard({
     .items_center()
     .gap(Math.max(1.5, 4.5 * z));
 
-  if (hasMissingBin) {
-    headerRight.child(
-      div()
-        .px(Math.max(2, 6 * z))
-        .py(Math.max(0.5, 1.5 * z))
-        .rounded(Math.max(1.5, 4 * z))
-        .bg(alpha(RED, 0.24))
-        .border(Math.max(0.5, 1 * z))
-        .border_color(RED)
-        .text_size(tagFs)
-        .font_weight(700)
-        .text_color(RED)
-        .child(`missing: ${truncate(missingBins[0], 10)}`)
-    );
-  } else if (isCanvas) {
+  if (isCanvas) {
+    if (hasError || hasWarning) {
+      const hintCol = hasError ? RED : AMBER;
+      headerRight.child(
+        div()
+          .id(`mx-card-diag-${node.id}`)
+          .px(Math.max(2.5, 5.5 * z))
+          .py(Math.max(0.5, 1.5 * z))
+          .rounded(Math.max(1.5, 4 * z))
+          .bg(alpha(hintCol, 0.24))
+          .border(Math.max(0.5, 1 * z))
+          .border_color(hintCol)
+          .text_size(tagFs)
+          .font_weight(700)
+          .text_color(hintCol)
+          .child("!")
+      );
+    }
     if (isSoloed) {
       headerRight.child(pillBadge("⇥ GATE", CYAN, CYAN, alpha(CYAN, 0.28), tagFs, z, true));
     } else if (isGated) {
@@ -200,10 +214,9 @@ export function renderUnifiedNodeCard({
       headerRight.child(pillBadge("unrouted", MUTED, BORDER, alpha(DIM, 0.22), tagFs, z, false));
     } else if (isStartNode) {
       headerRight.child(pillBadge("▶ IN", GREEN, alpha(GREEN, 0.7), alpha(GREEN, 0.22), tagFs, z, true));
-    } else if (isDetachedOut) {
-      headerRight.child(pillBadge("detached", AMBER, alpha(AMBER, 0.65), alpha(AMBER, 0.16), tagFs, z, false));
     } else if (isOutNode) {
-      headerRight.child(pillBadge("⇥ OUT", CYAN, alpha(CYAN, 0.75), alpha(CYAN, 0.24), tagFs, z, true));
+      const outCol = isDetachedOut ? AMBER : CYAN;
+      headerRight.child(pillBadge("⇥ OUT", outCol, alpha(outCol, 0.75), alpha(outCol, 0.22), tagFs, z, true));
     } else if (!node.can_dive && !node.can_split) {
       headerRight.child(
         div()
@@ -305,7 +318,10 @@ export function renderUnifiedNodeCard({
       );
     }
   } else {
-    // Palette preview header actions: edited/effect badge + quick-edit `✎` + delete `×` for custom nodes
+    // Palette preview header actions: missing-bin `!`, edited/effect badge + quick-edit `✎` + delete `×`
+    if (hasMissingBin) {
+      headerRight.child(pillBadge("!", AMBER, AMBER, alpha(AMBER, 0.22), tagFs, z, true));
+    }
     if (node.is_factory_override) {
       headerRight.child(pillBadge("edited", AMBER, alpha(AMBER, 0.5), alpha(AMBER, 0.18), tagFs, z, false));
     } else if (isStartNode) {
@@ -527,9 +543,7 @@ export function renderUnifiedNodeCard({
       ? renderContainerFaceplate(node, cam, scope)
       : isStartNode
         ? renderInFaceplate(h, cam, scope, isCanvas)
-        : isDetachedOut
-          ? renderDetachedOutFaceplate(h, cam)
-          : renderKdlFaceplate(h, node, cam, famCol, scope, isBypassed, isCanvas);
+        : renderKdlFaceplate(h, node, cam, famCol, scope, isBypassed, isCanvas);
 
   const bodyRow = h_flex()
     .w_full()
@@ -542,9 +556,9 @@ export function renderUnifiedNodeCard({
     .when(Boolean(rightRail), el => el.child(rightRail));
 
   // ---- Footer Strip ---------------------------------------------------------
-  const hasErr = isCanvas && !isBypassed && !isGated && (lifecycle === "done_err" || Boolean(scope?.stderr_head?.length) || (scope?.exit_code != null && scope.exit_code !== 0));
+  const hasErr = hasError;
   const ledCol = !isCanvas
-    ? (hasMissingBin ? RED : alpha(famCol, 0.75))
+    ? (hasMissingBin ? AMBER : alpha(famCol, 0.75))
     : isBypassed
       ? MUTE_ACCENT
       : isGated
@@ -557,12 +571,14 @@ export function renderUnifiedNodeCard({
               ? ORANGE
               : hasErr
                 ? RED
-                : lifecycle === "done_ok" || scope?.exit_code === 0
-                  ? GREEN
-                  : DIM;
+                : hasWarning
+                  ? AMBER
+                  : lifecycle === "done_ok" || scope?.exit_code === 0
+                    ? GREEN
+                    : DIM;
   const msText = isCanvas && !isBypassed && !isGated && scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
   const statusText = !isCanvas
-    ? (hasMissingBin ? `missing: ${missingBins.join(", ")}` : (node.bash || node.summary || node.node_type))
+    ? (node.bash || node.summary || node.node_type)
     : isBypassed
       ? "muted · pass-through"
       : isGated
@@ -571,20 +587,22 @@ export function renderUnifiedNodeCard({
           ? "Press Run to execute"
           : (scope?.status_text || node.badge || truncate(node.bash, 30));
   const statusCol = !isCanvas
-    ? (hasMissingBin ? RED : DIM)
+    ? DIM
     : isBypassed
       ? "#5c6862"
       : isGated
         ? alpha(AMBER, 0.72)
         : hasErr
           ? RED
-          : needsTrigger
+          : hasWarning
             ? AMBER
-            : node.effect === "changes"
-              ? ORANGE
-              : lifecycle === "done_ok" || scope?.out_lines > 0
-                ? GREEN
-                : DIM;
+            : needsTrigger
+              ? AMBER
+              : node.effect === "changes"
+                ? ORANGE
+                : lifecycle === "done_ok" || scope?.out_lines > 0
+                  ? GREEN
+                  : DIM;
   const ledSz = Math.max(3, Math.round(7 * z));
 
   const footer = h_flex()
@@ -1188,33 +1206,6 @@ function renderContainerFaceplate(node, cam, scope) {
   return box;
 }
 
-function renderDetachedOutFaceplate(h, cam) {
-  const z = cam.zoom;
-  const isCont = h?.graph?.mode === "container";
-  return v_flex()
-    .flex_1()
-    .min_w(0)
-    .h_full()
-    .px(Math.max(3, 8 * z))
-    .py(Math.max(2, 6 * z))
-    .items_center()
-    .justify_center()
-    .gap(Math.max(1.5, 3 * z))
-    .child(
-      div()
-        .w_full()
-        .px(Math.max(3, 7 * z))
-        .py(Math.max(2, 5 * z))
-        .rounded(Math.max(2, 5 * z))
-        .bg(alpha(AMBER, 0.08))
-        .border(Math.max(0.5, 1 * z))
-        .border_color(alpha(AMBER, 0.5))
-        .text_size(Math.max(5.5, 10.5 * z))
-        .text_color(AMBER)
-        .child(isCont ? "Wire a stream to OUT to push stage" : "Wire a stream to OUT to emit output")
-    );
-}
-
 /**
  * Shared Recursive KDL Declarative Layout Renderer:
  * Identical visual tree on BOTH the live Grid AND the Mods Browser preview!
@@ -1227,22 +1218,6 @@ function renderKdlFaceplate(h, node, cam, famCol, scope, isBypassed, isCanvas) {
   for (let i = 0; i < ctrls.length; i++) {
     ctrlByField.set(ctrls[i].field, ctrls[i]);
     fieldValues.set(ctrls[i].field, ctrls[i].value);
-  }
-
-  if (node.hero_value != null) {
-    return v_flex()
-      .flex_1()
-      .min_w(0)
-      .h_full()
-      .items_center()
-      .justify_center()
-      .child(
-        div()
-          .text_size(Math.max(7, (isBypassed ? 18 : 34) * z))
-          .font_weight(700)
-          .text_color(isBypassed ? MUTE_GRAY : famCol)
-          .child(isBypassed ? "—" : truncate(node.hero_value, 10))
-      );
   }
 
   const inner = v_flex()
