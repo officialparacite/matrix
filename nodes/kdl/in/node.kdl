@@ -1,5 +1,5 @@
 // Matrix primitive node: IN (inherited environment, cwd, stdin & $@ args)
-node "start" name="IN" family="io" effect="pure" summary="Env · stdin · args" gw=16 gh=9 {
+node "IN" family="io" effect="pure" summary="Env · stdin · args" gw=16 gh=8 {
   words "in" "env" "start" "entry" "begin" "stdin" "args" "cwd" "input" "io" "root"
 
   ports {

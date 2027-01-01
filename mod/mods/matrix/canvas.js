@@ -74,41 +74,7 @@ export class CanvasView extends View {
       const card = this.renderNodeCard(n, r, cam, dragRole, spotlight);
       if (dragRole === "drag" || dragRole === "resize") liftedCards.push(card);
       else layers.push(card);
-
-      if (!n.bypassed && !dragRole && cam.zoom >= 0.30 && Array.isArray(n.pre_cords) && n.pre_cords.length > 0 && r.y > 16) {
-        const pcH = Math.max(12, Math.round(18 * cam.zoom));
-        const pcRow = h_flex()
-          .absolute()
-          .left(Math.round(r.x + Math.max(4, 8 * cam.zoom)))
-          .top(Math.round(r.y - pcH - 2))
-          .gap(Math.max(3, 5 * cam.zoom))
-          .items_center();
-        for (let j = 0; j < n.pre_cords.length; j++) {
-          const v = n.pre_cords[j];
-          pcRow.child(
-            div()
-              .id(`mx-pc-${n.id}-${j}`)
-              .px(Math.max(3.5, 6 * cam.zoom))
-              .py(Math.max(0.5, 1.5 * cam.zoom))
-              .rounded(Math.max(2.5, 4 * cam.zoom))
-              .bg(alpha("#16140c", 0.94))
-              .border(1)
-              .border_color(alpha(AMBER, 0.62))
-              .text_size(Math.max(7, 10.5 * cam.zoom))
-              .font_weight(600)
-              .text_color(AMBER)
-              .cursor_pointer()
-              .on_mouse_down("left", (_ev, cx) => {
-                cx.stop_propagation();
-                h.promotePreCord(n.id, v, cx);
-              })
-              .child(safeText(`╌ ${v}`))
-          );
-        }
-        preCordStubs.push(pcRow);
-      }
     }
-    for (let i = 0; i < preCordStubs.length; i++) layers.push(preCordStubs[i]);
     for (let i = 0; i < liftedCards.length; i++) layers.push(liftedCards[i]);
 
     // 3. Patch cords rendered ABOVE module bodies (Bitwig Z-Order, 100% click-through GPU paths!)

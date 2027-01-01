@@ -1,5 +1,5 @@
 // Matrix primitive node: cat (read files)
-node "read-file" name="cat" family="io" effect="reads" summary="Read files" {
+node "cat" family="io" effect="reads" summary="Read files" {
   words "cat" "read" "file" "open" "log" "input" "io"
 
   ports {

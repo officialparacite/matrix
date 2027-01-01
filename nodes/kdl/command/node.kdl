@@ -1,5 +1,5 @@
 // Internal Law-1 fallback node: arbitrary CLI command
-node "command" name="cmd" family="shell" effect="unknown" summary="CLI command" visible=#false {
+node "command" family="shell" effect="unknown" summary="CLI command" visible=#false {
   words "command" "cmd" "cli" "exec" "run" "raw"
 
   ports {

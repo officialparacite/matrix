@@ -19,7 +19,7 @@ use std::io::Read;
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("usage: matrix-core <cmd|open|parse-line|nodes|doctor> [...]");
+        eprintln!("usage: matrix-core <cmd|open|parse-line|nodes|flags|paths|doctor> [...]");
         std::process::exit(2);
     }
     let res = match args[0].as_str() {

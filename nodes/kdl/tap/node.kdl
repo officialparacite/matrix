@@ -1,5 +1,5 @@
 // Matrix primitive node: Tap (zero-overhead live stream / value / status inspector)
-node "probe" name="Tap" family="io" effect="pure" summary="Live stream tap" resizable=#true gw=22 gh=13 {
+node "Tap" family="io" effect="pure" summary="Live stream tap" resizable=#true gw=22 gh=12 {
   words "tap" "scope" "probe" "inspect" "output" "debug" "watch" "preview" "view" "monitor" "io" "signal" "status"
 
   ports {

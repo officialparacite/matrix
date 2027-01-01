@@ -238,7 +238,7 @@ export class InspectorView extends View {
 
   renderMultiSelection(selNodes, selWires) {
     const h = this.host;
-    const mutableNodes = selNodes.filter(n => n.node_type !== "probe");
+    const mutableNodes = selNodes.filter(n => n.node_type !== "tap");
     const mutableIds = mutableNodes.map(n => n.id);
     const allMuted = mutableNodes.length > 0 && mutableNodes.every(n => Boolean(n.bypassed));
     const mutedCount = mutableNodes.filter(n => Boolean(n.bypassed)).length;
@@ -301,7 +301,7 @@ export class InspectorView extends View {
       if (sc?.duration_ms != null) totalMs += Number(sc.duration_ms) || 0;
       const hasErr = Boolean(sc?.stderr_head?.length || (sc?.exit_code != null && sc.exit_code !== 0));
       if (hasErr) errCount++;
-      if (!hasOutInside.has(n.id) && n.node_type !== "start") leafNode = n;
+      if (!hasOutInside.has(n.id) && n.node_type !== "in") leafNode = n;
       const fc = familyColor(n.family);
       chipRow.child(
         div()
@@ -477,7 +477,7 @@ export class InspectorView extends View {
           h_flex()
             .w_full()
             .gap(6)
-            .when(node.node_type !== "start" && node.node_type !== "out" && node.node_type !== "container", el =>
+            .when(node.node_type !== "in" && node.node_type !== "out" && node.node_type !== "container", el =>
               el.child(
                 div()
                   .id(`mx-insp-workbench-${node.id}`)
@@ -1056,8 +1056,8 @@ export class InspectorView extends View {
       );
     } else {
       const actions = h_flex().gap(7).w_full().flex_none();
-      const isGatedHere = Boolean(node.soloed);
-      if (node.node_type !== "start") {
+      const isGatedHere = Boolean(node.gated);
+      if (node.node_type !== "in") {
         actions.child(
           div()
             .id("mx-insp-solo-btn")
@@ -1073,12 +1073,12 @@ export class InspectorView extends View {
             .text_color(isGatedHere ? CYAN : FG)
             .cursor_pointer()
             .on_mouse_down("left", (_e, cx) => {
-              h.toggleNodeSolo(node.id, cx);
+              h.toggleNodeGate(node.id, cx);
             })
             .child(isGatedHere ? "⇥ Gated here" : "⇥ Gate")
         );
       }
-      if (node.node_type !== "probe" && node.node_type !== "start") {
+      if (node.node_type !== "tap" && node.node_type !== "in") {
         actions.child(
           div()
             .id("mx-insp-byp-btn")
@@ -1140,8 +1140,8 @@ export class InspectorView extends View {
       items.push(actions);
     }
 
-    // Bundle lifecycle actions (Factory Reset / Fork to Yours / Delete custom bundle)
-    if (node.is_factory_override || node.has_factory_default || node.can_delete) {
+    // Bundle lifecycle actions (Reset to Default / Delete custom bundle)
+    if (node.is_factory_override || node.can_delete) {
       const bundleRow = h_flex().gap(7).w_full().flex_none();
       if (node.is_factory_override) {
         bundleRow.child(
@@ -1161,28 +1161,7 @@ export class InspectorView extends View {
             .on_mouse_down("left", (_e, cx) => {
               h.resetFactoryNode(node.node_type, cx);
             })
-            .child("↺ Reset to Factory")
-        );
-      }
-      if (node.has_factory_default && node.node_type !== "start" && node.node_type !== "out") {
-        bundleRow.child(
-          div()
-            .id(`mx-insp-fork-${node.id}`)
-            .flex_1()
-            .px(9)
-            .py(6)
-            .rounded(6)
-            .bg(CARD_BG)
-            .border(1)
-            .border_color(BORDER)
-            .text_size(11.5)
-            .font_weight(500)
-            .text_color(MUTED)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.dispatchCmd({ op: "duplicate_factory_node", node_type: node.node_type }, cx);
-            })
-            .child("Fork to Yours…")
+            .child("↺ Reset to Default")
         );
       }
       if (node.can_delete) {
@@ -1203,48 +1182,10 @@ export class InspectorView extends View {
             .on_mouse_down("left", (_e, cx) => {
               h.openDeleteModal(node.node_type, node.name, cx);
             })
-            .child("Delete from Yours")
+            .child("Delete Node Bundle")
         );
       }
       items.push(bundleRow);
-    }
-
-    if (Array.isArray(node.pre_cords) && node.pre_cords.length > 0) {
-      const pcRow = h_flex().gap(6).flex_wrap();
-      for (let i = 0; i < node.pre_cords.length; i++) {
-        const v = node.pre_cords[i];
-        pcRow.child(
-          div()
-            .id(`mx-insp-pc-${node.id}-${i}`)
-            .px(9)
-            .py(4)
-            .rounded(5)
-            .bg(alpha(AMBER, 0.16))
-            .border(1)
-            .border_color(alpha(AMBER, 0.6))
-            .text_size(12)
-            .font_weight(600)
-            .text_color(AMBER)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.promotePreCord(node.id, v, cx);
-            })
-            .child(safeText(`+ ${v}`))
-        );
-      }
-      items.push(
-        v_flex()
-          .w_full()
-          .flex_none()
-          .p(11)
-          .rounded(9)
-          .bg(CARD_BG)
-          .border(1)
-          .border_color(alpha(AMBER, 0.42))
-          .gap(6)
-          .child(div().text_size(11.5).font_weight(700).text_color(AMBER).child("PRE-CORDS (PROMOTE TO VAR NODE)"))
-          .child(pcRow)
-      );
     }
 
     if (node.node_type === "script" || node.node_type === "command" || node.node_type === "block") {
@@ -1330,7 +1271,7 @@ export class InspectorView extends View {
           .when(scope.out_lines > 0, el =>
             el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN, 10, "live"))
           )
-          .when(scope.in_lines > 0 && node.node_type !== "probe", el =>
+          .when(scope.in_lines > 0 && node.node_type !== "tap", el =>
             el.child(this.renderScopeBlock(`stdin (${scope.in_lines} lines)`, scope.in_head || [], CYAN, 4, "stdin"))
           )
       );
@@ -2013,17 +1954,17 @@ export class InspectorView extends View {
     //   2. If >= 1 `OUT` node exists on canvas -> ONLY show output routed into `OUT`
     //      (combining multiple `OUT` nodes top-to-bottom; NEVER leak unrouted nodes!).
     //   3. Otherwise (no `OUT` node) -> fall back to Tap or rightmost active node.
-    const soloNode = g?.solo_node_id != null ? nodes.find(n => n.id === g.solo_node_id) : null;
+    const gateNode = g?.gate_node_id != null ? nodes.find(n => n.id === g.gate_node_id) : null;
     const outNodes = nodes
       .filter(n => n.node_type === "out")
       .sort((a, b) => (a.gy - b.gy) || (a.gx - b.gx) || (a.id - b.id));
     const hasOut = outNodes.length > 0;
     const anyOutWired = hasOut && outNodes.some(o => wires.some(w => w.to_node === o.id));
 
-    let monitorNode = soloNode;
-    let monScope = soloNode ? (scopes[soloNode.id] || scopes[String(soloNode.id)]) : null;
+    let monitorNode = gateNode;
+    let monScope = gateNode ? (scopes[gateNode.id] || scopes[String(gateNode.id)]) : null;
 
-    if (!soloNode && hasOut) {
+    if (!gateNode && hasOut) {
       monitorNode = outNodes[0];
       if (anyOutWired) {
         const combOut = [];
@@ -2062,8 +2003,8 @@ export class InspectorView extends View {
           status_text: "Nothing wired to OUT — connect a stream to emit container output.",
         };
       }
-    } else if (!soloNode) {
-      monitorNode = nodes.find(n => n.node_type === "probe" && (scopes[n.id] || scopes[String(n.id)]));
+    } else if (!gateNode) {
+      monitorNode = nodes.find(n => n.node_type === "tap" && (scopes[n.id] || scopes[String(n.id)]));
       if (!monitorNode) {
         let bestX = -Infinity;
         for (let i = 0; i < nodes.length; i++) {
@@ -2084,7 +2025,7 @@ export class InspectorView extends View {
     // (disconnecting `OUT` or editing any node immediately clears stale Run Output!)
     const curDataRev = g?.data_rev ?? g?.rev ?? 0;
     const runDataRev = lastRun ? (lastRun.data_rev || lastRun.rev || 0) : 0;
-    const useRun = Boolean(lastRun && !soloNode && runDataRev >= curDataRev);
+    const useRun = Boolean(lastRun && !gateNode && runDataRev >= curDataRev);
     const effects = g?.effects || [];
     const outTab = h.liveOutTab || "output";
     const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
@@ -2129,7 +2070,7 @@ export class InspectorView extends View {
           )
       );
 
-    if (soloNode) {
+    if (gateNode) {
       liveCard.child(
         h_flex()
           .justify_between()
@@ -2149,11 +2090,11 @@ export class InspectorView extends View {
               .text_size(11.5)
               .font_weight(600)
               .text_color(CYAN)
-              .child(safeText(`⇥ GATE: ${soloNode.name} (downstream paused)`))
+              .child(safeText(`⇥ GATE: ${gateNode.name} (downstream paused)`))
           )
           .child(
             div()
-              .id("mx-insp-clear-solo")
+              .id("mx-insp-clear-gate")
               .flex_none()
               .px(7)
               .py(2)
@@ -2166,7 +2107,7 @@ export class InspectorView extends View {
               .text_color(WHITE)
               .cursor_pointer()
               .on_mouse_down("left", (_e, cx) => {
-                h.toggleNodeSolo(null, cx);
+                h.toggleNodeGate(null, cx);
               })
               .child("Clear")
           )

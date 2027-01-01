@@ -11,7 +11,7 @@
 //!   - Enforces a 2 s timeout with full process-group (`SIGKILL`) cleanup.
 use crate::graph::GraphState;
 use crate::nodes::NodeRegistry;
-use crate::protocol::{EffectReceipt, FlagHint, NodeEffect, NodeScope, PortMode, RunResult, WireRole};
+use crate::protocol::{EffectReceipt, FlagHint, NodeEffect, NodeScope, PortKind, PortMode, RunResult, WireRole};
 use crate::quoting::{is_valid_ident, list_glob_matches};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
@@ -22,12 +22,10 @@ use std::time::{Duration, Instant};
 
 pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 pub const MAX_STDERR_BYTES: usize = 32 * 1024;
-pub const MAX_PREVIEW_LINES: usize = 1000;
 pub const MAX_SCOPE_HEAD_LINES: usize = 250;
 pub const MAX_STDERR_HEAD_LINES: usize = 80;
 pub const PREVIEW_TIMEOUT_MS: u64 = 2000;
 pub const RUN_IN_MATRIX_TIMEOUT_MS: u64 = 10_000;
-pub const MAX_DRY_RUN_DIFF_BYTES: u64 = 512 * 1024;
 pub const MAX_HELP_BYTES: u64 = 64 * 1024;
 
 /// On-demand bounded `<bin> --help` flag hint parser for the `Extra flags` escape hatch.
@@ -152,56 +150,6 @@ pub fn suggest_cli_flags(bin: &str, query: &str) -> Vec<FlagHint> {
     hints
 }
 
-enum ExistingFileState {
-    Missing,
-    RegularText(Vec<String>),
-    SpecialFile(&'static str),
-    TooLarge(u64),
-    Binary(u64),
-}
-
-/// Symlink & special-file guarded text reader for dry-run file diffs:
-/// NEVER opens FIFOs, sockets, device nodes, directories, or >512 KB / binary files!
-fn read_existing_regular_text_file(path: &Path) -> ExistingFileState {
-    match std::fs::symlink_metadata(path) {
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return ExistingFileState::Missing,
-        Err(_) => return ExistingFileState::SpecialFile("unreadable path"),
-        Ok(_) => {}
-    }
-    let meta = match std::fs::metadata(path) {
-        Ok(m) => m,
-        Err(_) => return ExistingFileState::SpecialFile("broken symlink"),
-    };
-    let ft = meta.file_type();
-    if !ft.is_file() {
-        return ExistingFileState::SpecialFile(if ft.is_dir() {
-            "directory"
-        } else {
-            "special file (FIFO/device)"
-        });
-    }
-    let len = meta.len();
-    if len > MAX_DRY_RUN_DIFF_BYTES {
-        return ExistingFileState::TooLarge(len);
-    }
-    let Ok(mut f) = std::fs::File::open(path) else {
-        return ExistingFileState::SpecialFile("unreadable file");
-    };
-    let mut buf = Vec::with_capacity(len.min(64 * 1024) as usize);
-    if (&mut f).take(MAX_DRY_RUN_DIFF_BYTES + 1).read_to_end(&mut buf).is_err() {
-        return ExistingFileState::SpecialFile("read error");
-    }
-    if buf.len() as u64 > MAX_DRY_RUN_DIFF_BYTES {
-        return ExistingFileState::TooLarge(buf.len() as u64);
-    }
-    if buf.contains(&0) {
-        return ExistingFileState::Binary(len);
-    }
-    let text = String::from_utf8_lossy(&buf);
-    let lines: Vec<String> = text.lines().take(200).map(|s| s.to_string()).collect();
-    ExistingFileState::RegularText(lines)
-}
-
 fn expand_preview_vars(raw: &str, var_env: &[(String, String)]) -> String {
     if !raw.contains('$') || var_env.is_empty() {
         return raw.to_string();
@@ -210,7 +158,6 @@ fn expand_preview_vars(raw: &str, var_env: &[(String, String)]) -> String {
     for (k, v) in var_env {
         if is_valid_ident(k) {
             out = out.replace(&format!("${{{k}}}"), v);
-            // Replace `$KEY` only at identifier boundary
             let needle = format!("${k}");
             let mut next = String::with_capacity(out.len());
             let mut rest = out.as_str();
@@ -236,174 +183,25 @@ fn expand_preview_vars(raw: &str, var_env: &[(String, String)]) -> String {
     out
 }
 
-fn resolve_preview_path(target: &str, cwd: &str) -> std::path::PathBuf {
-    let t = target.trim();
-    let expanded = if let Some(rest) = t.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            format!("{home}/{rest}")
-        } else {
-            t.to_string()
-        }
-    } else {
-        t.to_string()
-    };
-    if Path::new(&expanded).is_absolute() {
-        std::path::PathBuf::from(expanded)
-    } else {
-        Path::new(cwd).join(expanded)
-    }
-}
-
 fn evaluate_effect_receipts(
     graph: &GraphState,
     reg: &NodeRegistry,
     cwd: &str,
-    data_out: &HashMap<u32, Vec<u8>>,
     var_env: &[(String, String)],
     gated_nodes: &HashSet<u32>,
-    scopes: &mut HashMap<u32, NodeScope>,
 ) -> Vec<EffectReceipt> {
     let mut ordered: Vec<&crate::graph::GraphNode> = graph.nodes.iter().collect();
     ordered.sort_by_key(|n| (n.gy, n.gx, n.id));
     let mut receipts = Vec::new();
 
     for n in ordered {
-        if n.bypassed || gated_nodes.contains(&n.id) || n.node_type == "probe" {
+        if n.bypassed || gated_nodes.contains(&n.id) || n.node_type == "tap" {
             continue;
         }
         let spec = reg.get(&n.node_type).map(|r| &r.spec);
         let effect = spec.map(|s| s.effect).unwrap_or(NodeEffect::Unknown);
         let node_name = spec.map(|s| s.name.clone()).unwrap_or_else(|| n.node_type.clone());
 
-        if n.node_type == "save-copy" || n.node_type == "write-file" {
-            let raw_file = n.fields.get("file").and_then(|v| v.as_str()).unwrap_or("out.txt");
-            let target = expand_preview_vars(raw_file, var_env);
-            let append = n.fields.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
-            let in_bytes = graph
-                .wires
-                .iter()
-                .find(|w| w.to_node == n.id && w.role == WireRole::Pipe)
-                .and_then(|w| data_out.get(&w.from_node))
-                .cloned()
-                .unwrap_or_default();
-            let in_lines_cnt = count_lines(&in_bytes);
-            let in_lines = head_lines(&in_bytes, 200);
-            let abs = resolve_preview_path(&target, cwd);
-            let (summary, detail_lines, diff_added, diff_removed) = match read_existing_regular_text_file(&abs) {
-                ExistingFileState::Missing => {
-                    let details: Vec<String> = in_lines.iter().take(60).map(|l| format!("+ {l}")).collect();
-                    (
-                        format!("Would create {target} ({in_lines_cnt} ln · {})", format_bytes(in_bytes.len())),
-                        details,
-                        in_lines_cnt,
-                        0,
-                    )
-                }
-                ExistingFileState::RegularText(old_lines) => {
-                    let next_lines = if append {
-                        let mut combined = old_lines.clone();
-                        combined.extend(in_lines.iter().cloned());
-                        combined
-                    } else {
-                        in_lines.clone()
-                    };
-                    let (add, rem, diff) = compute_line_diff(&old_lines, &next_lines);
-                    let verb = if append { "append to" } else { "overwrite" };
-                    (
-                        format!("Would {verb} {target} (+{add} -{rem} · {})", format_bytes(in_bytes.len())),
-                        diff.into_iter().take(80).collect(),
-                        add,
-                        rem,
-                    )
-                }
-                ExistingFileState::SpecialFile(kind) => (
-                    format!("Target {target} is {kind} — diff skipped"),
-                    Vec::new(),
-                    0,
-                    0,
-                ),
-                ExistingFileState::TooLarge(sz) => (
-                    format!("Existing {target} ({}) > 512 KB — diff skipped", format_bytes(sz as usize)),
-                    Vec::new(),
-                    0,
-                    0,
-                ),
-                ExistingFileState::Binary(sz) => (
-                    format!("Existing {target} is binary ({}) — diff skipped", format_bytes(sz as usize)),
-                    Vec::new(),
-                    0,
-                    0,
-                ),
-            };
-            if let Some(sc) = scopes.get_mut(&n.id) {
-                sc.status_text = summary.clone();
-            }
-            receipts.push(EffectReceipt {
-                node_id: n.id,
-                node_name,
-                action: "WRITE".into(),
-                target,
-                summary,
-                detail_lines,
-                diff_added,
-                diff_removed,
-                executed: false,
-            });
-            continue;
-        }
-
-        if n.node_type == "curl" {
-            let method = n.fields.get("method").and_then(|v| v.as_str()).unwrap_or("GET").trim();
-            let raw_url = n.fields.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let url = expand_preview_vars(raw_url, var_env);
-            let raw_cmd = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
-            let expanded_cmd = expand_preview_vars(&raw_cmd, var_env);
-            let summary = format!("Would send HTTP {method} → {url}");
-            if let Some(sc) = scopes.get_mut(&n.id) {
-                sc.status_text = summary.clone();
-            }
-            receipts.push(EffectReceipt {
-                node_id: n.id,
-                node_name,
-                action: "NET".into(),
-                target: url,
-                summary,
-                detail_lines: vec![format!("$ {expanded_cmd}")],
-                diff_added: 0,
-                diff_removed: 0,
-                executed: false,
-            });
-            continue;
-        }
-
-        if n.node_type == "make-dir" {
-            let raw_path = n.fields.get("path").and_then(|v| v.as_str()).unwrap_or("out");
-            let target = expand_preview_vars(raw_path, var_env);
-            let abs = resolve_preview_path(&target, cwd);
-            let exists = abs.exists();
-            let summary = if exists {
-                format!("Already exists: {target}")
-            } else {
-                format!("Would create dir: {target}")
-            };
-            if let Some(sc) = scopes.get_mut(&n.id) {
-                sc.status_text = summary.clone();
-            }
-            receipts.push(EffectReceipt {
-                node_id: n.id,
-                node_name,
-                action: "CREATE".into(),
-                target,
-                summary,
-                detail_lines: Vec::new(),
-                diff_added: 0,
-                diff_removed: 0,
-                executed: false,
-            });
-            continue;
-        }
-
-        // Any other mutating node (`effect == Changes`) or unsafe `command`/`script`
         let cmd = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
         let is_mut = matches!(effect, NodeEffect::Changes)
             || (matches!(n.node_type.as_str(), "command" | "script") && !is_safe_pure_bash(&cmd));
@@ -454,9 +252,6 @@ fn evaluate_effect_receipts(
                 vec![format!("$ {expanded_cmd}")],
             )
         };
-        if let Some(sc) = scopes.get_mut(&n.id) {
-            sc.status_text = summary.clone();
-        }
         receipts.push(EffectReceipt {
             node_id: n.id,
             node_name,
@@ -523,29 +318,152 @@ fn has_shell_redirection(cmd: &str) -> bool {
 }
 
 /// Returns true if a bash snippet is free of destructive or side-effecting directives.
+/// Uses quote-aware command tokenization so quoted arguments like `grep 'add user'` or
+/// `grep 'form data'` NEVER falsely trigger on `"dd "` / `"rm "` substrings!
 pub fn is_safe_pure_bash(cmd: &str) -> bool {
     if has_shell_redirection(cmd) {
         return false;
     }
-    let low = cmd.to_ascii_lowercase();
-    for forbidden in [
-        "rm ", "mv ", "cp ", "tee ", "mkdir ", "rmdir ", "touch ", "chmod ", "chown ",
-        "curl ", "wget ", "ssh ", "scp ", "rsync ", "sudo ", "dd ", "kill ", "pkill ",
-        "git commit", "git push", "git reset", "git checkout",
-    ] {
-        if low.contains(forbidden) {
+    // Split into statement segments on unquoted separators, skipping comments.
+    let bytes = cmd.as_bytes();
+    let len = bytes.len();
+    let mut segments: Vec<Vec<(String, bool)>> = Vec::new();
+    let mut cur_seg: Vec<(String, bool)> = Vec::new();
+    let mut cur_tok = String::new();
+    let mut tok_quoted = false;
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut i = 0;
+
+    let flush_tok = |seg: &mut Vec<(String, bool)>, tok: &mut String, quoted: &mut bool| {
+        if !tok.is_empty() {
+            seg.push((std::mem::take(tok), *quoted));
+            *quoted = false;
+        }
+    };
+
+    while i < len {
+        let b = bytes[i];
+        if in_s {
+            if b == b'\'' {
+                in_s = false;
+            } else {
+                let ch = cmd[i..].chars().next().unwrap();
+                cur_tok.push(ch);
+                i += ch.len_utf8();
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            let ch = cmd[i + 1..].chars().next().unwrap();
+            cur_tok.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if b == b'"' {
+            in_d = !in_d;
+            tok_quoted = true;
+            i += 1;
+            continue;
+        }
+        if !in_d && b == b'\'' {
+            in_s = true;
+            tok_quoted = true;
+            i += 1;
+            continue;
+        }
+        if !in_d && cur_tok.is_empty() && b == b'#' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if !in_d && matches!(b, b'|' | b';' | b'&' | b'\n' | b'(' | b')' | b'{' | b'}') {
+            flush_tok(&mut cur_seg, &mut cur_tok, &mut tok_quoted);
+            if !cur_seg.is_empty() {
+                segments.push(std::mem::take(&mut cur_seg));
+            }
+            i += 1;
+            continue;
+        }
+        if !in_d && b.is_ascii_whitespace() {
+            flush_tok(&mut cur_seg, &mut cur_tok, &mut tok_quoted);
+            i += 1;
+            continue;
+        }
+        let ch = cmd[i..].chars().next().unwrap();
+        cur_tok.push(ch);
+        i += ch.len_utf8();
+    }
+    flush_tok(&mut cur_seg, &mut cur_tok, &mut tok_quoted);
+    if !cur_seg.is_empty() {
+        segments.push(cur_seg);
+    }
+
+    for seg in segments {
+        // Skip leading `VAR=val` env assignments before the command verb
+        let mut idx = 0;
+        while idx < seg.len() {
+            let (ref t, quoted) = seg[idx];
+            if !quoted && t.contains('=') && !t.starts_with('=') && !t.starts_with('-') {
+                let lhs = t.split('=').next().unwrap_or("");
+                if is_valid_ident(lhs) {
+                    idx += 1;
+                    continue;
+                }
+            }
+            break;
+        }
+        if idx >= seg.len() {
+            continue;
+        }
+        let verb = seg[idx].0.rsplit('/').next().unwrap_or(&seg[idx].0).to_ascii_lowercase();
+        if matches!(
+            verb.as_str(),
+            "rm" | "mv" | "cp" | "tee" | "mkdir" | "rmdir" | "touch" | "chmod" | "chown"
+                | "curl" | "wget" | "ssh" | "scp" | "rsync" | "sudo" | "dd" | "kill" | "pkill"
+                | "truncate" | "shred" | "eval"
+        ) {
             return false;
         }
-    }
-    if low.contains("awk") {
-        for bad in ["system(", "getline", "print >", "printf >"] {
-            if low.contains(bad) {
-                return false;
+        if verb == "git" {
+            if let Some((sub, _)) = seg.get(idx + 1) {
+                if matches!(
+                    sub.to_ascii_lowercase().as_str(),
+                    "commit" | "push" | "reset" | "checkout" | "clean" | "rebase" | "merge" | "rm"
+                ) {
+                    return false;
+                }
             }
         }
-    }
-    if low.contains("sed ") && (low.contains(" -i") || low.contains("--in-place")) {
-        return false;
+        if verb == "sed" {
+            for (arg, _) in &seg[idx + 1..] {
+                if arg == "-i" || arg.starts_with("-i") || arg.starts_with("--in-place") {
+                    return false;
+                }
+            }
+        }
+        if verb == "awk" {
+            for (arg, _) in &seg[idx + 1..] {
+                let low = arg.to_ascii_lowercase();
+                if low.contains("system(")
+                    || low.contains("getline")
+                    || low.contains("print >")
+                    || low.contains("printf >")
+                {
+                    return false;
+                }
+            }
+        }
+        if verb == "find" {
+            for (arg, _) in &seg[idx + 1..] {
+                if matches!(arg.as_str(), "-delete" | "-exec" | "-execdir" | "-ok" | "-okdir") {
+                    return false;
+                }
+            }
+        }
     }
     true
 }
@@ -897,38 +815,8 @@ fn build_var_prelude(var_env: &[(String, String)]) -> String {
     prelude
 }
 
-/// Compute up to 64 iteration items for a `for-each` loop (glob matches or space-separated word list).
-pub fn compute_for_each_items(pattern: &str, cwd: &str) -> Vec<String> {
-    let pat = pattern.trim();
-    if pat.is_empty() {
-        return Vec::new();
-    }
-    if pat.contains('*') || pat.contains('?') || pat.contains('[') {
-        list_glob_matches(pat, cwd, 64)
-    } else {
-        pat.split_whitespace().take(64).map(|s| s.to_string()).collect()
-    }
-}
-
-/// Safely evaluate an `if-cond` condition expression to determine which branch (`"then"` vs `"else"`) is active.
-pub fn eval_if_taken_lane(cond: &str, cwd: &str, var_env: &[(String, String)]) -> Option<String> {
-    let c = cond.trim();
-    if c.is_empty() || !is_safe_pure_bash(c) {
-        return None;
-    }
-    let exec_cmd = if c.contains('$') && !var_env.is_empty() {
-        format!("{}{c}", build_var_prelude(var_env))
-    } else {
-        c.to_string()
-    };
-    match run_pure_stage(&exec_cmd, cwd, &[]) {
-        Ok((_, _, code, _)) => Some(if code == 0 { "then" } else { "else" }.to_string()),
-        Err(_) => None,
-    }
-}
-
 /// Evaluate live telemetry scopes + virtual dry-run EffectReceipts across both pinned
-/// terminal-block pipelines AND safe scratch/read graphs (with optional Sub-Grid context vars!).
+/// terminal-block pipelines AND safe scratch/read graphs.
 pub fn evaluate_live_preview(
     graph: &GraphState,
     reg: &NodeRegistry,
@@ -939,20 +827,18 @@ pub fn evaluate_live_preview(
 ) -> (
     HashMap<u32, NodeScope>,
     Vec<EffectReceipt>,
-    HashMap<u32, String>,
     HashMap<u32, Vec<u8>>,
 ) {
     let mut scopes: HashMap<u32, NodeScope> = HashMap::new();
     let mut data_out: HashMap<u32, Vec<u8>> = HashMap::new();
     let mut exit_codes: HashMap<u32, i32> = HashMap::new();
-    let mut taken_lanes: HashMap<u32, String> = HashMap::new();
-    let mut var_env: Vec<(String, String)> = initial_vars.to_vec();
-    let solo_allowed: Option<HashSet<u32>> = graph.solo_node_id.map(|sid| graph.ancestors_of(sid));
+    let var_env: Vec<(String, String)> = initial_vars.to_vec();
+    let gate_allowed: Option<HashSet<u32>> = graph.gate_node_id.map(|gid| graph.ancestors_of(gid));
     let mut gated_nodes: HashSet<u32> = HashSet::new();
 
     // 1. Seed pinned terminal block snapshot if present (instant zero-exec!)
     if let (Some(pid), Some(sp)) = (pinned_node_id, spool_path) {
-        if solo_allowed.as_ref().map(|s| s.contains(&pid)).unwrap_or(true) {
+        if gate_allowed.as_ref().map(|s| s.contains(&pid)).unwrap_or(true) {
             if let Some((bytes, lines)) = read_bounded_spool(sp) {
                 let out_bytes = bytes.len();
                 scopes.insert(
@@ -978,7 +864,6 @@ pub fn evaluate_live_preview(
         }
     }
 
-    // Limit live root spawns on huge imported scripts so open_session stays snappy (<150ms)!
     let max_live_execs: usize = if graph.nodes.len() > 20 { 8 } else { 32 };
     let mut live_execs: usize = 0;
 
@@ -992,9 +877,9 @@ pub fn evaluate_live_preview(
             }
 
             // Gate isolation: anything outside the gated ancestor subgraph is paused,
-            // EXCEPT `IN` (`start`) and locked `container` which always stay active!
-            if let Some(ref allowed) = solo_allowed {
-                if !allowed.contains(&n.id) && !matches!(n.node_type.as_str(), "start" | "container") {
+            // EXCEPT `IN` (`in`) and locked `container` which always stay active!
+            if let Some(ref allowed) = gate_allowed {
+                if !allowed.contains(&n.id) && !matches!(n.node_type.as_str(), "in" | "container") {
                     scopes.insert(
                         n.id,
                         NodeScope {
@@ -1006,7 +891,7 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
-                            status_text: "gated (paused)".into(),
+                            status_text: "gated".into(),
                             pinned: false,
                             lifecycle: "gated".into(),
                             scope_mode: "idle".into(),
@@ -1018,13 +903,14 @@ pub fn evaluate_live_preview(
                 }
             }
 
-            // Check incoming TriggerOk (`&&`) / TriggerFail (`||`) gate directly into this node!
+            // Incoming TriggerOk (`&&`) / TriggerFail (`||`) gate directly into this node
+            // (exempt `out` and `tap` so exit 1 from `grep` 0-matches still displays cleanly on `OUT`!)
             if let Some(tw) = graph
                 .wires
                 .iter()
                 .find(|w| w.to_node == n.id && matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail))
             {
-                if n.node_type != "and-then" && n.node_type != "or-else" && n.node_type != "probe" {
+                if n.node_type != "tap" && n.node_type != "out" {
                     if !evaluated.contains(&tw.from_node) {
                         continue;
                     }
@@ -1047,9 +933,9 @@ pub fn evaluate_live_preview(
                                 exit_code: None,
                                 duration_ms: None,
                                 status_text: if tw.role == WireRole::TriggerFail {
-                                    "skipped (upstream exit 0)".into()
+                                    "skipped (exit 0)".into()
                                 } else {
-                                    format!("halted (upstream exit {up_code})")
+                                    format!("halted (exit {up_code})")
                                 },
                                 pinned: false,
                                 lifecycle: "gated".into(),
@@ -1063,8 +949,8 @@ pub fn evaluate_live_preview(
                 }
             }
 
-            // Special Case 0a: `start` (`IN` — inherited cwd/env/stdin/$@) — ready bookend with zero subprocess overhead!
-            if n.node_type == "start" {
+            // Special Case 0a: `in` (`IN` — inherited cwd/env/stdin/$@)
+            if n.node_type == "in" {
                 let short_cwd = if let Ok(home) = std::env::var("HOME") {
                     if cwd == home {
                         "~".to_string()
@@ -1100,7 +986,7 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case 0a2: locked `container` (Modern Term container anchor) — reads spooled output with 0 exec!
+            // Special Case 0a2: locked `container` (Modern Term container anchor)
             if n.node_type == "container" {
                 let sp = n
                     .fields
@@ -1158,7 +1044,7 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
-                            status_text: "wire stream → container stdout".into(),
+                            status_text: "disconnected".into(),
                             pinned: false,
                             lifecycle: "idle".into(),
                             scope_mode: "stream".into(),
@@ -1185,7 +1071,13 @@ pub fn evaluate_live_preview(
                         total_ms = total_ms.saturating_add(ms);
                     }
                     if iw.to_port == "stderr" {
-                        combined_err.extend(head_lines(&up_bytes, MAX_STDERR_HEAD_LINES));
+                        if iw.from_port == "stderr" {
+                            if let Some(sc) = up_sc {
+                                combined_err.extend(sc.stderr_head.iter().cloned());
+                            }
+                        } else {
+                            combined_err.extend(head_lines(&up_bytes, MAX_STDERR_HEAD_LINES));
+                        }
                     } else if iw.to_port != "exit" {
                         combined_out.extend_from_slice(&up_bytes);
                         if let Some(sc) = up_sc {
@@ -1210,11 +1102,11 @@ pub fn evaluate_live_preview(
                         exit_code: final_code.or(Some(0)),
                         duration_ms: Some(total_ms),
                         status_text: if out_lines > 0 {
-                            format!("stdout · {out_lines} ln · {}", format_bytes(out_bytes))
+                            format!("{out_lines} ln · {}", format_bytes(out_bytes))
                         } else if has_err {
-                            format!("stderr / exit {}", final_code.unwrap_or(1))
+                            format!("exit {}", final_code.unwrap_or(1))
                         } else {
-                            "stdout ready (0 ln)".into()
+                            "0 ln".into()
                         },
                         pinned: false,
                         lifecycle: if has_err { "done_err" } else { "done_ok" }.into(),
@@ -1228,7 +1120,7 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case 0: Bypassed / Muted module (`m`) — bridges stdin -> stdout cleanly without running!
+            // Special Case 0: Bypassed / Muted module (`m`)
             if n.bypassed {
                 let in_wire = graph
                     .wires
@@ -1257,7 +1149,7 @@ pub fn evaluate_live_preview(
                         stderr_head: Vec::new(),
                         exit_code: up_code,
                         duration_ms: Some(0),
-                        status_text: "muted (pass-through)".to_string(),
+                        status_text: "muted".to_string(),
                         pinned: false,
                         lifecycle: "muted".into(),
                         scope_mode: "stream".into(),
@@ -1272,8 +1164,8 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case A: Universal Auto-Morphing `probe` (Oscilloscope) — inspects ANY signal wire!
-            if n.node_type == "probe" {
+            // Special Case A: Universal Auto-Morphing `tap` — inspects ANY signal wire!
+            if n.node_type == "tap" {
                 let in_wire = graph.wires.iter().find(|w| w.to_node == n.id);
                 let Some(iw) = in_wire else {
                     scopes.insert(
@@ -1287,7 +1179,7 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
-                            status_text: "wire any signal here".to_string(),
+                            status_text: "unwired".to_string(),
                             pinned: false,
                             lifecycle: "idle".into(),
                             scope_mode: "idle".into(),
@@ -1306,7 +1198,6 @@ pub fn evaluate_live_preview(
                 let ms = up_scope.as_ref().and_then(|s| s.duration_ms);
                 let err_head = up_scope.as_ref().map(|s| s.stderr_head.clone()).unwrap_or_default();
 
-                // Auto-morph oscilloscope display mode based on incoming signal packet type!
                 if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
                     let ln = err_head.len();
                     let err_bytes: usize = err_head.iter().map(|s| s.len() + 1).sum();
@@ -1335,7 +1226,9 @@ pub fn evaluate_live_preview(
                     } else {
                         format!("✕ FAULT · exit {c}{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
                     };
-                    let src_name = up_node.map(|u| u.node_type.as_str()).unwrap_or("node");
+                    let src_name = up_node
+                        .and_then(|u| reg.get(&u.node_type).map(|r| r.spec.name.as_str()).or(Some(u.node_type.as_str())))
+                        .unwrap_or("node");
                     let head = vec![
                         pulse_line,
                         format!("source: {src_name} ({})", up_scope.as_ref().map(|s| s.status_text.as_str()).unwrap_or("done")),
@@ -1351,14 +1244,14 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: Some(c),
                             duration_ms: ms,
-                            status_text: if c == 0 { "PULSE OK (0)".into() } else { format!("FAULT ({c})") },
+                            status_text: if c == 0 { "exit 0".into() } else { format!("exit {c}") },
                             pinned: false,
                             lifecycle: if c == 0 { "done_ok" } else { "done_err" }.into(),
                             scope_mode: "status".into(),
                         },
                     );
                     data_out.insert(n.id, Vec::new());
-                } else if iw.role == WireRole::Capture || iw.role == WireRole::List || up_node.map(|u| u.node_type == "set-var").unwrap_or(false) {
+                } else if iw.role == WireRole::Capture || iw.role == WireRole::List {
                     let in_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
                     let raw_head = up_scope
                         .as_ref()
@@ -1378,7 +1271,7 @@ pub fn evaluate_live_preview(
                             stderr_head: err_head,
                             exit_code: up_code,
                             duration_ms: ms,
-                            status_text: format!("LATCH · {lines} val"),
+                            status_text: format!("{lines} val"),
                             pinned: false,
                             lifecycle: if up_code == Some(0) { "done_ok" } else { "done_err" }.into(),
                             scope_mode: "value".into(),
@@ -1417,140 +1310,6 @@ pub fn evaluate_live_preview(
                 if let Some(c) = up_code {
                     exit_codes.insert(n.id, c);
                 }
-                evaluated.insert(n.id);
-                progressed = true;
-                continue;
-            }
-
-            // Special Case B: Logic gates (`&&` / `||`) reflect live short-circuit telemetry + branch ghosting!
-            if n.node_type == "and-then" || n.node_type == "or-else" {
-                let first_w = graph.wires.iter().find(|w| w.to_node == n.id && w.to_port == "first");
-                let sec_port = if n.node_type == "and-then" { "then" } else { "else" };
-                let sec_w = graph.wires.iter().find(|w| w.to_node == n.id && w.to_port == sec_port);
-                let first_ready = first_w.map(|w| evaluated.contains(&w.from_node)).unwrap_or(true);
-                let sec_ready = sec_w.map(|w| evaluated.contains(&w.from_node)).unwrap_or(true);
-                if !first_ready || !sec_ready {
-                    continue;
-                }
-                let c1 = first_w.and_then(|w| exit_codes.get(&w.from_node).copied()).unwrap_or(0);
-                let b1 = first_w.and_then(|w| data_out.get(&w.from_node).cloned()).unwrap_or_default();
-                let run_sec = if n.node_type == "and-then" { c1 == 0 } else { c1 != 0 };
-                let mut combined = b1;
-                let final_code = if run_sec {
-                    if let Some(sw) = sec_w {
-                        if let Some(b2) = data_out.get(&sw.from_node) {
-                            combined.extend_from_slice(b2);
-                        }
-                        exit_codes.get(&sw.from_node).copied().unwrap_or(0)
-                    } else {
-                        c1
-                    }
-                } else {
-                    // Ghost the untaken branch node so users immediately see why it did not fire!
-                    if let Some(sw) = sec_w {
-                        gated_nodes.insert(sw.from_node);
-                        if let Some(sc) = scopes.get_mut(&sw.from_node) {
-                            sc.lifecycle = "gated".into();
-                            sc.status_text = format!("skipped ({sec_port} not taken)");
-                        }
-                    }
-                    c1
-                };
-                let lines = count_lines(&combined);
-                let out_b = combined.len();
-                scopes.insert(
-                    n.id,
-                    NodeScope {
-                        in_lines: lines,
-                        out_lines: lines,
-                        out_bytes: out_b,
-                        in_head: Vec::new(),
-                        out_head: head_lines(&combined, MAX_SCOPE_HEAD_LINES),
-                        stderr_head: Vec::new(),
-                        exit_code: Some(final_code),
-                        duration_ms: Some(0),
-                        status_text: if run_sec {
-                            format!("ran {sec_port} (exit {final_code})")
-                        } else {
-                            format!("short-circuited (exit {c1})")
-                        },
-                        pinned: false,
-                        lifecycle: if final_code == 0 { "done_ok" } else { "done_err" }.into(),
-                        scope_mode: "status".into(),
-                    },
-                );
-                data_out.insert(n.id, combined);
-                exit_codes.insert(n.id, final_code);
-                evaluated.insert(n.id);
-                progressed = true;
-                continue;
-            }
-
-            // Special Case C: `set-var` evaluates formatted/interpolated strings & forwards to wired args
-            if n.node_type == "set-var" {
-                let mut wired_val = None;
-                let mut missing_arg = false;
-                for cw in graph.wires.iter().filter(|w| w.to_node == n.id && w.role == WireRole::Capture) {
-                    if let Some(arg_bytes) = data_out.get(&cw.from_node) {
-                        wired_val = Some(
-                            String::from_utf8_lossy(arg_bytes)
-                                .trim_end_matches(&['\r', '\n'][..])
-                                .to_string(),
-                        );
-                    } else {
-                        missing_arg = true;
-                    }
-                }
-                if missing_arg {
-                    continue;
-                }
-                let vname = n.fields.get("name").and_then(|v| v.as_str()).unwrap_or("VAR").trim();
-                let vname = if vname.is_empty() { "VAR" } else { vname };
-                let literal = n.fields.get("literal").and_then(|v| v.as_bool()).unwrap_or(false);
-                let raw_val = n.fields.get("value").and_then(|v| v.as_str()).unwrap_or("").to_string();
-                let vval = if let Some(wv) = wired_val {
-                    wv
-                } else if !literal && raw_val.contains('$') && live_execs < max_live_execs {
-                    let rendered = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
-                    if is_safe_pure_bash(&rendered) {
-                        live_execs += 1;
-                        let prelude = build_var_prelude(&var_env);
-                        let eval_cmd = format!("{prelude}{rendered}; printf '%s' \"${vname}\"");
-                        match run_pure_stage(&eval_cmd, cwd, &[]) {
-                            Ok((ob, _, 0, _)) => String::from_utf8_lossy(&ob).to_string(),
-                            _ => raw_val,
-                        }
-                    } else {
-                        raw_val
-                    }
-                } else {
-                    raw_val
-                };
-                if let Some(slot) = var_env.iter_mut().find(|(k, _)| k == vname) {
-                    slot.1 = vval.clone();
-                } else {
-                    var_env.push((vname.to_string(), vval.clone()));
-                }
-                let bytes = format!("{vval}\n").into_bytes();
-                scopes.insert(
-                    n.id,
-                    NodeScope {
-                        in_lines: 0,
-                        out_lines: 1,
-                        out_bytes: bytes.len(),
-                        in_head: Vec::new(),
-                        out_head: vec![format!("${vname} = {vval}")],
-                        stderr_head: Vec::new(),
-                        exit_code: Some(0),
-                        duration_ms: Some(0),
-                        status_text: format!("${vname} set"),
-                        pinned: false,
-                        lifecycle: "done_ok".into(),
-                        scope_mode: "value".into(),
-                    },
-                );
-                data_out.insert(n.id, bytes);
-                exit_codes.insert(n.id, 0);
                 evaluated.insert(n.id);
                 progressed = true;
                 continue;
@@ -1625,9 +1384,9 @@ pub fn evaluate_live_preview(
                             stderr_head: Vec::new(),
                             exit_code: None,
                             duration_ms: None,
-                            status_text: "live · enable 'allow live preview' or press ^R".to_string(),
+                            status_text: "paused".to_string(),
                             pinned: false,
-                            lifecycle: "gated".into(),
+                            lifecycle: "paused".into(),
                             scope_mode: "idle".into(),
                         },
                     );
@@ -1674,7 +1433,7 @@ pub fn evaluate_live_preview(
                                     stderr_head: vec![msg.clone()],
                                     exit_code: Some(1),
                                     duration_ms: None,
-                                    status_text: msg,
+                                    status_text: "error".into(),
                                     pinned: false,
                                     lifecycle: "done_err".into(),
                                     scope_mode: "stderr".into(),
@@ -1684,109 +1443,6 @@ pub fn evaluate_live_preview(
                         }
                     }
                 }
-                evaluated.insert(n.id);
-                progressed = true;
-                continue;
-            }
-
-            // Special Case E: Interactive TUI picker (`fzf`) — never hangs in headless preview!
-            // Forwards the user's selected `mock_pick` line (default line 1) so downstream stays 100% live!
-            if n.node_type == "fzf" {
-                let in_wire = graph
-                    .wires
-                    .iter()
-                    .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
-                let in_bytes = if let Some(iw) = in_wire {
-                    let Some(b) = data_out.get(&iw.from_node).cloned() else {
-                        continue;
-                    };
-                    b
-                } else {
-                    Vec::new()
-                };
-                let choices = head_lines(&in_bytes, 60);
-                let in_lines = count_lines(&in_bytes);
-                if choices.is_empty() {
-                    scopes.insert(
-                        n.id,
-                        NodeScope {
-                            in_lines: 0,
-                            out_lines: 0,
-                            out_bytes: 0,
-                            in_head: Vec::new(),
-                            out_head: Vec::new(),
-                            stderr_head: Vec::new(),
-                            exit_code: None,
-                            duration_ms: Some(0),
-                            status_text: "wire choices · real fzf on ^R".into(),
-                            pinned: false,
-                            lifecycle: "idle".into(),
-                            scope_mode: "stream".into(),
-                        },
-                    );
-                    data_out.insert(n.id, Vec::new());
-                } else {
-                    let mock_idx = n
-                        .fields
-                        .get("mock_pick")
-                        .and_then(|v| v.as_u64())
-                        .unwrap_or(0) as usize;
-                    let idx = mock_idx.min(choices.len() - 1);
-                    let chosen = choices[idx].clone();
-                    let out_bytes = format!("{chosen}\n").into_bytes();
-                    let out_len = out_bytes.len();
-                    scopes.insert(
-                        n.id,
-                        NodeScope {
-                            in_lines,
-                            out_lines: 1,
-                            out_bytes: out_len,
-                            in_head: choices.clone(),
-                            out_head: vec![chosen],
-                            stderr_head: Vec::new(),
-                            exit_code: Some(0),
-                            duration_ms: Some(0),
-                            status_text: format!("mock #{}/{} · real fzf on ^R", idx + 1, choices.len()),
-                            pinned: false,
-                            lifecycle: "done_ok".into(),
-                            scope_mode: "stream".into(),
-                        },
-                    );
-                    data_out.insert(n.id, out_bytes);
-                    exit_codes.insert(n.id, 0);
-                }
-                evaluated.insert(n.id);
-                progressed = true;
-                continue;
-            }
-
-            // Special Case F: `func-def` defines a reusable Bash function without executing its body
-            if n.node_type == "func-def" {
-                let fn_name = n
-                    .fields
-                    .get("name")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("process")
-                    .trim();
-                let fn_name = if fn_name.is_empty() { "process" } else { fn_name };
-                scopes.insert(
-                    n.id,
-                    NodeScope {
-                        in_lines: 0,
-                        out_lines: 0,
-                        out_bytes: 0,
-                        in_head: Vec::new(),
-                        out_head: Vec::new(),
-                        stderr_head: Vec::new(),
-                        exit_code: Some(0),
-                        duration_ms: Some(0),
-                        status_text: format!("defined {fn_name}() · click ↘ Dive"),
-                        pinned: false,
-                        lifecycle: "done_ok".into(),
-                        scope_mode: "idle".into(),
-                    },
-                );
-                exit_codes.insert(n.id, 0);
                 evaluated.insert(n.id);
                 progressed = true;
                 continue;
@@ -1810,6 +1466,10 @@ pub fn evaluate_live_preview(
                     })
                     .unwrap_or(false);
 
+            let effect = reg.get(&n.node_type).map(|r| r.spec.effect).unwrap_or(NodeEffect::Unknown);
+            let is_user_reads =
+                effect == NodeEffect::Reads && reg.get(&n.node_type).map(|r| r.is_user).unwrap_or(false);
+
             // Check incoming Pipe wire (if any)
             let in_wire = graph
                 .wires
@@ -1821,33 +1481,34 @@ pub fn evaluate_live_preview(
                 };
                 b
             } else {
-                // Root node (no incoming stream): only auto-preview safe root sources/pure generators!
+                // Root node (no incoming stream): allow `cat`, user `effect="reads"` (like `bat`!),
+                // safe pure commands, and pure nodes without a stream input!
                 let spec_has_stream_in = reg
                     .get(&n.node_type)
-                    .map(|r| r.spec.ports.inputs.iter().any(|p| p.id == "in"))
+                    .map(|r| {
+                        r.spec
+                            .ports
+                            .inputs
+                            .iter()
+                            .any(|p| p.kind == PortKind::Stream || p.id == "in")
+                    })
                     .unwrap_or(true);
-                let is_safe_root = matches!(
-                    n.node_type.as_str(),
-                    "read-file" | "print" | "find-files" | "if-cond" | "for-each"
-                ) || is_pure_cmd_node
-                    || (!spec_has_stream_in
-                        && reg.get(&n.node_type).map(|r| r.spec.effect) == Some(NodeEffect::Pure));
+                let is_safe_root = n.node_type == "cat"
+                    || is_user_reads
+                    || is_pure_cmd_node
+                    || (!spec_has_stream_in && effect == NodeEffect::Pure);
                 if !is_safe_root {
                     continue;
                 }
                 Vec::new()
             };
 
-            let effect = reg.get(&n.node_type).map(|r| r.spec.effect).unwrap_or(NodeEffect::Unknown);
             let pure_override = n.node_type == "script"
                 && n.fields
                     .get("pure_override")
                     .and_then(|v| v.as_bool())
                     .unwrap_or(false);
-            let allow_read_root = in_wire.is_none()
-                && effect == NodeEffect::Reads
-                && (matches!(n.node_type.as_str(), "read-file" | "find-files")
-                    || reg.get(&n.node_type).map(|r| r.is_user).unwrap_or(false));
+            let allow_read_root = in_wire.is_none() && (n.node_type == "cat" || is_user_reads);
             let allow_read_filter = in_wire.is_some() && effect == NodeEffect::Reads;
             let can_run = effect == NodeEffect::Pure
                 || pure_override
@@ -1869,13 +1530,12 @@ pub fn evaluate_live_preview(
                         exit_code: None,
                         duration_ms: None,
                         status_text: match effect {
-                            NodeEffect::Changes => "writes disk · preview paused".to_string(),
-                            NodeEffect::Reads => "reads disk · runs on Run".to_string(),
-                            NodeEffect::Interactive => "interactive · runs in terminal".to_string(),
-                            _ => "script · mark pure or press Run".to_string(),
+                            NodeEffect::Changes => "changes · Run".to_string(),
+                            NodeEffect::Interactive => "interactive".to_string(),
+                            _ => "paused · Run".to_string(),
                         },
                         pinned: false,
-                        lifecycle: "gated".into(),
+                        lifecycle: "paused".into(),
                         scope_mode: "idle".into(),
                     },
                 );
@@ -1910,22 +1570,8 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // For `if-cond`, evaluate its pure condition to show live `● THEN` / `● ELSE` branch badge
-            // even when a branch body contains side effects!
-            if n.node_type == "if-cond" && live_execs < max_live_execs {
-                let cond = n.fields.get("cond").and_then(|v| v.as_str()).unwrap_or("");
-                if let Some(lane) = eval_if_taken_lane(cond, cwd, &var_env) {
-                    live_execs += 1;
-                    taken_lanes.insert(n.id, lane);
-                }
-            }
-
             let cmd = reg.render_bash(&n.node_type, &n.fields, &wired_args);
             if !is_safe_pure_bash(&cmd) {
-                let taken_hint = taken_lanes
-                    .get(&n.id)
-                    .map(|l| format!("{} active · preview paused", l.to_uppercase()))
-                    .unwrap_or_else(|| "blocked unsafe preview · runs on Run".to_string());
                 scopes.insert(
                     n.id,
                     NodeScope {
@@ -1937,9 +1583,9 @@ pub fn evaluate_live_preview(
                         stderr_head: Vec::new(),
                         exit_code: None,
                         duration_ms: None,
-                        status_text: taken_hint,
+                        status_text: "paused · Run".to_string(),
                         pinned: false,
-                        lifecycle: "gated".into(),
+                        lifecycle: "paused".into(),
                         scope_mode: "idle".into(),
                     },
                 );
@@ -1966,23 +1612,11 @@ pub fn evaluate_live_preview(
                     let out_lines = count_lines(&out_bytes);
                     let out_len = out_bytes.len();
                     let err_head = head_lines(&err_bytes, MAX_STDERR_HEAD_LINES);
-                    let base_status = reg
+                    let status_text = reg
                         .get(&n.node_type)
                         .and_then(|r| r.spec.exit.get(&code.to_string()))
                         .map(|ex| ex.means.clone())
                         .unwrap_or_else(|| format!("exit {code}"));
-                    let status_text = if let Some(lane) = taken_lanes.get(&n.id) {
-                        format!("{} taken · exit {code}", lane.to_uppercase())
-                    } else {
-                        base_status
-                    };
-                    let smode = if n.node_type == "compare" {
-                        "status"
-                    } else if n.node_type == "math" {
-                        "value"
-                    } else {
-                        "stream"
-                    };
                     scopes.insert(
                         n.id,
                         NodeScope {
@@ -1997,7 +1631,7 @@ pub fn evaluate_live_preview(
                             status_text,
                             pinned: false,
                             lifecycle: if code == 0 && err_head.is_empty() { "done_ok" } else { "done_err" }.into(),
-                            scope_mode: smode.into(),
+                            scope_mode: "stream".into(),
                         },
                     );
                     data_out.insert(n.id, out_bytes);
@@ -2012,10 +1646,10 @@ pub fn evaluate_live_preview(
                             out_bytes: 0,
                             in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
                             out_head: Vec::new(),
-                            stderr_head: vec![msg.clone()],
+                            stderr_head: vec![msg],
                             exit_code: Some(1),
                             duration_ms: None,
-                            status_text: msg,
+                            status_text: "error".into(),
                             pinned: false,
                             lifecycle: "done_err".into(),
                             scope_mode: "stderr".into(),
@@ -2031,9 +1665,8 @@ pub fn evaluate_live_preview(
             break;
         }
     }
-    // Ensure any connected Scope (`probe`) waiting on an un-previewed upstream still renders cleanly
     for n in &graph.nodes {
-        if n.node_type == "probe" && !scopes.contains_key(&n.id) {
+        if n.node_type == "tap" && !scopes.contains_key(&n.id) {
             scopes.insert(
                 n.id,
                 NodeScope {
@@ -2045,7 +1678,7 @@ pub fn evaluate_live_preview(
                     stderr_head: Vec::new(),
                     exit_code: None,
                     duration_ms: None,
-                    status_text: "waiting · press ^R to inspect".into(),
+                    status_text: "waiting".into(),
                     pinned: false,
                     lifecycle: "idle".into(),
                     scope_mode: "idle".into(),
@@ -2053,16 +1686,8 @@ pub fn evaluate_live_preview(
             );
         }
     }
-    let effects = evaluate_effect_receipts(
-        graph,
-        reg,
-        cwd,
-        &data_out,
-        &var_env,
-        &gated_nodes,
-        &mut scopes,
-    );
-    (scopes, effects, taken_lanes, data_out)
+    let effects = evaluate_effect_receipts(graph, reg, cwd, &var_env, &gated_nodes);
+    (scopes, effects, data_out)
 }
 
 fn format_bytes(b: usize) -> String {

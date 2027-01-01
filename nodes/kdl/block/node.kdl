@@ -1,5 +1,5 @@
 // Internal terminal block Sub-Grid container (dragged from comet-term Blocks shelf)
-node "block" name="Block" family="shell" effect="unknown" summary="Terminal Block Sub-Grid" visible=#false frame=#true gw=18 gh=10 {
+node "Block" family="shell" effect="unknown" summary="Terminal Block Sub-Grid" visible=#false gw=18 gh=10 {
   words "block" "terminal" "subgrid" "container" "pinned" "shell"
 
   ports {
@@ -8,7 +8,7 @@ node "block" name="Block" family="shell" effect="unknown" summary="Terminal Bloc
     out "status" kind="status" help="exit status of this terminal block"
   }
 
-  layout frame=#true badge="sub-grid" {
+  layout badge="sub-grid" {
     row {
       code-input "code" label="Command" language="bash" lines=2 default="" placeholder="terminal command…" flex=1 help="original terminal command / pipe chain"
     }

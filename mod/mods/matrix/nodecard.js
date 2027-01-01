@@ -55,24 +55,8 @@ export function portJack(size, borderW, col, connected, wireState) {
  * so `renderUnifiedNodeCard` renders 100% WYSIWYG cards in the Mods Browser!
  */
 export function paletteNodeToCardModel(p) {
-  const portsIn = Array.isArray(p.ports_in_view) && p.ports_in_view.length > 0
-    ? p.ports_in_view
-    : (p.ports_in_info || []).map((x, idx) => ({
-        id: `in_${idx}`,
-        side: "in",
-        kind: x.kind,
-        label: x.label,
-        connected: false,
-      }));
-  const portsOut = Array.isArray(p.ports_out_view) && p.ports_out_view.length > 0
-    ? p.ports_out_view
-    : (p.ports_out_info || []).map((x, idx) => ({
-        id: `out_${idx}`,
-        side: "out",
-        kind: x.kind,
-        label: x.label,
-        connected: false,
-      }));
+  const portsIn = Array.isArray(p.ports_in_view) ? p.ports_in_view : [];
+  const portsOut = Array.isArray(p.ports_out_view) ? p.ports_out_view : [];
   return {
     id: `pal-${p.node_type}`,
     node_type: p.node_type,
@@ -87,7 +71,6 @@ export function paletteNodeToCardModel(p) {
     layout: p.layout || [],
     missing_bins: p.missing_bins || [],
     resizable: Boolean(p.resizable),
-    is_frame: p.mini_widget === "frame",
     is_user_node: Boolean(p.is_user_node),
     can_delete: Boolean(p.can_delete),
     has_factory_default: Boolean(p.has_factory_default),
@@ -132,14 +115,14 @@ export function renderUnifiedNodeCard({
   const portsIn = node.ports_in || [];
   const portsOut = node.ports_out || [];
   const scope = isCanvas ? (h.graph?.scopes?.[node.id] || h.graph?.scopes?.[String(node.id)]) : null;
-  const isTapNode = node.node_type === "probe" || (Array.isArray(node.layout) && node.layout.some(it => it.kind === "tap"));
-  const isStartNode = node.node_type === "start";
+  const isTapNode = node.node_type === "tap" || (Array.isArray(node.layout) && node.layout.some(it => it.kind === "tap"));
+  const isStartNode = node.node_type === "in";
   const isContainerNode = node.node_type === "container";
   const isOutNode = node.node_type === "out";
   const isDetachedOut = isCanvas && isOutNode && !portsIn.some(p => p.connected);
   const isBypassed = isCanvas && Boolean(node.bypassed);
   const isUnrouted = isCanvas && !isBypassed && Boolean(node.unrouted);
-  const isSoloed = isCanvas && Boolean(node.soloed);
+  const isSoloed = isCanvas && Boolean(node.gated);
   const needsTrigger = isCanvas && Boolean(node.needs_trigger);
   const missingBins = Array.isArray(node.missing_bins) ? node.missing_bins : [];
   const hasMissingBin = missingBins.length > 0;

@@ -262,20 +262,9 @@ pub fn script_can_split(code: &str, reg: &NodeRegistry) -> bool {
         return false;
     };
     match cmd.get("Type").and_then(|t| t.as_str()).unwrap_or("") {
-        "BinaryCmd" => {
-            let op = cmd.get("Op").and_then(|o| o.as_str()).unwrap_or("");
-            op == "|"
-                || (op == "&&" && reg.get("and-then").is_some())
-                || (op == "||" && reg.get("or-else").is_some())
-        }
-        "ForClause" => reg.get("for-each").is_some(),
-        "WhileClause" => reg.get("while-lines").is_some(),
-        "IfClause" => reg.get("if-cond").is_some(),
+        "BinaryCmd" => cmd.get("Op").and_then(|o| o.as_str()).unwrap_or("") == "|",
         "Subshell" => true,
-        "CallExpr" => {
-            (reg.get("set-var").is_some() && is_simple_var_assign(trimmed, first).is_some())
-                || match_call_expr(trimmed, first, reg).is_some()
-        }
+        "CallExpr" => match_call_expr(trimmed, first, reg).is_some(),
         _ => false,
     }
 }
@@ -384,46 +373,6 @@ fn is_matrix_var_assign(st: &Value) -> Option<(String, Value)> {
     Some((name, val))
 }
 
-fn is_simple_var_assign(src: &str, st: &Value) -> Option<(String, String, bool)> {
-    if let Some((name, val_word)) = is_matrix_var_assign(st) {
-        if !is_matrix_fanout_var(&name) && crate::quoting::is_valid_ident(&name) {
-            let val = word_literal(&val_word).unwrap_or_else(|| slice_span(src, &val_word).trim().to_string());
-            if !val.contains('\n') {
-                return Some((name, val, false));
-            }
-        }
-    }
-    // Also recognize `export NAME=value` (single assignment arg)
-    if st.get("Negated").and_then(|v| v.as_bool()) == Some(true)
-        || st.get("Background").and_then(|v| v.as_bool()) == Some(true)
-        || st.get("Redirs").and_then(|r| r.as_array()).map(|a| !a.is_empty()).unwrap_or(false)
-    {
-        return None;
-    }
-    let cmd = st.get("Cmd")?;
-    if cmd.get("Type")?.as_str()? == "DeclClause" && cmd.get("Variant")?.get("Value")?.as_str() == Some("export") {
-        let args = cmd.get("Args")?.as_array()?;
-        if args.len() == 1 {
-            let a = &args[0];
-            if a.get("Append").and_then(|v| v.as_bool()) != Some(true)
-                && a.get("Naked").and_then(|v| v.as_bool()) != Some(true)
-                && a.get("Array").is_none()
-                && a.get("Index").is_none()
-            {
-                let name = a.get("Name")?.get("Value")?.as_str()?.to_string();
-                let val_word = a.get("Value")?;
-                if crate::quoting::is_valid_ident(&name) {
-                    let val = word_literal(val_word).unwrap_or_else(|| slice_span(src, val_word).trim().to_string());
-                    if !val.contains('\n') {
-                        return Some((name, val, true));
-                    }
-                }
-            }
-        }
-    }
-    None
-}
-
 struct AstToGraph<'a> {
     src: &'a str,
     reg: &'a NodeRegistry,
@@ -530,27 +479,6 @@ impl<'a> AstToGraph<'a> {
             }
         }
 
-        // First-class Variables primitive (`NAME=value` / `export NAME=value`) when `set-var` is registered
-        if self.reg.get("set-var").is_some() {
-            if let Some((vname, vval, exported)) = is_simple_var_assign(self.src, st) {
-                let mut fields = self.reg.default_fields("set-var");
-                fields.insert("name".into(), Value::String(vname));
-                fields.insert("value".into(), Value::String(vval));
-                fields.insert("exported".into(), Value::Bool(exported));
-                let nid = self.graph.alloc_node_id();
-                self.graph.nodes.push(GraphNode {
-                    id: nid,
-                    node_type: "set-var".to_string(),
-                    gx,
-                    gy,
-                    fields,
-                    span: span_of(st),
-                    ..Default::default()
-                });
-                return Some((nid, nid, gx + 20));
-            }
-        }
-
         let cmd = st.get("Cmd")?;
         let ctype = cmd.get("Type")?.as_str()?;
 
@@ -562,104 +490,15 @@ impl<'a> AstToGraph<'a> {
             "BinaryCmd" => {
                 let op = cmd.get("Op")?.as_str()?;
                 if op == "|" {
-                    // Flatten pipeline stages left-to-right so we can also match multi-stage user macros!
                     let mut stages = Vec::new();
                     flatten_pipe(st, &mut stages);
                     return self.parse_pipe_stages(&stages, gx, gy);
                 }
-                if (op == "&&" && self.reg.get("and-then").is_some())
-                    || (op == "||" && self.reg.get("or-else").is_some())
-                {
-                    let x = cmd.get("X")?;
-                    let y = cmd.get("Y")?;
-                    let before_x = self.graph.nodes.len();
-                    let (_x_first, x_last, next_x) = self.parse_stmt(x, gx, gy)?;
-                    let x_max_y = self.graph.nodes[before_x..]
-                        .iter()
-                        .map(|n| n.gy + 10)
-                        .max()
-                        .unwrap_or(gy + 10);
-                    let y_gy = x_max_y + 3;
-                    let (_y_first, y_last, next_y) = self.parse_stmt(y, gx, y_gy)?;
-                    let logic_type = if op == "&&" { "and-then" } else { "or-else" };
-                    let second_port = if op == "&&" { "then" } else { "else" };
-                    let role = if op == "&&" {
-                        WireRole::TriggerOk
-                    } else {
-                        WireRole::TriggerFail
-                    };
-                    let logic_x = next_x.max(next_y);
-                    let logic_y = (gy + y_gy) / 2;
-                    let lid = self.graph.alloc_node_id();
-                    self.graph.nodes.push(GraphNode {
-                        id: lid,
-                        node_type: logic_type.to_string(),
-                        gx: logic_x,
-                        gy: logic_y,
-                        fields: self.reg.default_fields(logic_type),
-                        span: span_of(st),
-                        ..Default::default()
-                    });
-                    let w1 = self.graph.alloc_wire_id();
-                    self.graph.wires.push(GraphWire {
-                        id: w1,
-                        from_node: x_last,
-                        from_port: "status".to_string(),
-                        to_node: lid,
-                        to_port: "first".to_string(),
-                        kind: PortKind::Status,
-                        role,
-                    });
-                    let w2 = self.graph.alloc_wire_id();
-                    self.graph.wires.push(GraphWire {
-                        id: w2,
-                        from_node: y_last,
-                        from_port: "status".to_string(),
-                        to_node: lid,
-                        to_port: second_port.to_string(),
-                        kind: PortKind::Status,
-                        role,
-                    });
-                    return Some((lid, lid, logic_x + 20));
-                }
                 self.make_script_node(st, gx, gy)
             }
             "Subshell" => {
-                // Law 2: recognize Matrix's canonical deterministic stream fan-out subshell!
                 if !has_redirs {
                     if let Some(res) = self.try_parse_fanout_subshell(cmd, gx, gy) {
-                        return Some(res);
-                    }
-                }
-                self.make_script_node(st, gx, gy)
-            }
-            "ForClause" => {
-                if self.reg.get("for-each").is_some() {
-                    if let Some(res) = self.try_parse_for_each(st, cmd, gx, gy) {
-                        return Some(res);
-                    }
-                }
-                self.make_script_node(st, gx, gy)
-            }
-            "WhileClause" => {
-                if self.reg.get("while-lines").is_some() {
-                    if let Some(res) = self.try_parse_while_lines(st, cmd, gx, gy) {
-                        return Some(res);
-                    }
-                }
-                self.make_script_node(st, gx, gy)
-            }
-            "IfClause" => {
-                if self.reg.get("if-cond").is_some() {
-                    if let Some(res) = self.try_parse_if_cond(st, cmd, gx, gy) {
-                        return Some(res);
-                    }
-                }
-                self.make_script_node(st, gx, gy)
-            }
-            "FuncDecl" => {
-                if self.reg.get("func-def").is_some() {
-                    if let Some(res) = self.try_parse_func_decl(st, cmd, gx, gy) {
                         return Some(res);
                     }
                 }
@@ -756,8 +595,14 @@ impl<'a> AstToGraph<'a> {
         // Strip the trailing `> "$_mN"` from producer text and parse it cleanly
         let prod_raw = strip_redir_span(self.src, prod_stmt, ">", &var_name)?;
         let prod_sub = parse_bash_to_graph(&prod_raw, self.reg, false).ok()?;
+        let prod_idx_before = self.graph.nodes.len();
         let prod_out_id = self.merge_subgraph(prod_sub, gx, gy)?;
-        let prod_first_id = self.graph.nodes.iter().rev().take(8).last().map(|n| n.id).unwrap_or(prod_out_id);
+        let prod_first_id = self
+            .graph
+            .nodes
+            .get(prod_idx_before)
+            .map(|n| n.id)
+            .unwrap_or(prod_out_id);
         let branch_x = self
             .graph
             .nodes
@@ -793,216 +638,6 @@ impl<'a> AstToGraph<'a> {
             cur_branch_y = br_max_y + 3;
         }
         Some((prod_first_id, last_branch_out, branch_x + 20))
-    }
-
-    fn try_parse_while_lines(&mut self, st: &Value, wc: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
-        if wc.get("Until").and_then(|v| v.as_bool()) == Some(true) {
-            return None;
-        }
-        let cond_stmts = wc.get("Cond")?.as_array()?;
-        if cond_stmts.len() != 1 {
-            return None;
-        }
-        let cond_txt = slice_span(self.src, &cond_stmts[0]).trim().trim_end_matches(';').trim();
-        let var = cond_txt
-            .strip_prefix("IFS= read -r ")
-            .or_else(|| cond_txt.strip_prefix("read -r "))?
-            .trim();
-        if !crate::quoting::is_valid_ident(var) {
-            return None;
-        }
-        let do_stmts = wc.get("Do")?.as_array()?;
-        if do_stmts.is_empty() || do_stmts.len() > 24 {
-            return None;
-        }
-        let raw_span = slice_span(self.src, st);
-        let is_multiline = raw_span.contains('\n');
-        let mut body_parts = Vec::new();
-        for ds in do_stmts {
-            let txt = slice_span(self.src, ds).trim().trim_end_matches(';').trim();
-            if txt.is_empty() {
-                continue;
-            }
-            body_parts.push(dedent_block(txt));
-        }
-        let sep = if is_multiline || body_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
-        let mut fields = self.reg.default_fields("while-lines");
-        fields.insert("var".into(), Value::String(var.to_string()));
-        fields.insert("body".into(), Value::String(body_parts.join(sep)));
-        let nid = self.graph.alloc_node_id();
-        self.graph.nodes.push(GraphNode {
-            id: nid,
-            node_type: "while-lines".to_string(),
-            gx,
-            gy,
-            fields,
-            span: span_of(st),
-            ..Default::default()
-        });
-        Some((nid, nid, gx + 22))
-    }
-
-    fn try_parse_if_cond(&mut self, st: &Value, ic: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
-        let cond_stmts = ic.get("Cond")?.as_array()?;
-        let then_stmts = ic.get("Then")?.as_array()?;
-        if cond_stmts.len() != 1 || then_stmts.is_empty() || then_stmts.len() > 24 {
-            return None;
-        }
-        let cond = slice_span(self.src, &cond_stmts[0]).trim().trim_end_matches(';').trim();
-        if cond.is_empty() || cond.contains('\n') {
-            return None;
-        }
-        let raw_span = slice_span(self.src, st);
-        let is_multiline = raw_span.contains('\n');
-        let mut then_parts = Vec::new();
-        for ts in then_stmts {
-            let txt = slice_span(self.src, ts).trim().trim_end_matches(';').trim();
-            if txt.is_empty() {
-                continue;
-            }
-            then_parts.push(dedent_block(txt));
-        }
-        let mut else_parts = Vec::new();
-        if let Some(el) = ic.get("Else") {
-            if !el.is_null() {
-                // If `Else` has its own `Cond` (i.e. `elif`), preserve verbatim in a Script node!
-                let has_elif = el
-                    .get("Cond")
-                    .and_then(|c| c.as_array())
-                    .map(|a| !a.is_empty())
-                    .unwrap_or(false);
-                if has_elif {
-                    return None;
-                }
-                let el_then = el.get("Then")?.as_array()?;
-                if el_then.len() > 24 {
-                    return None;
-                }
-                for es in el_then {
-                    let txt = slice_span(self.src, es).trim().trim_end_matches(';').trim();
-                    if txt.is_empty() {
-                        continue;
-                    }
-                    else_parts.push(dedent_block(txt));
-                }
-            }
-        }
-        let then_sep = if is_multiline || then_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
-        let else_sep = if is_multiline || else_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
-        let mut fields = self.reg.default_fields("if-cond");
-        fields.insert("cond".into(), Value::String(cond.to_string()));
-        fields.insert("then_body".into(), Value::String(then_parts.join(then_sep)));
-        fields.insert("else_body".into(), Value::String(else_parts.join(else_sep)));
-        let nid = self.graph.alloc_node_id();
-        self.graph.nodes.push(GraphNode {
-            id: nid,
-            node_type: "if-cond".to_string(),
-            gx,
-            gy,
-            fields,
-            span: span_of(st),
-            ..Default::default()
-        });
-        Some((nid, nid, gx + 22))
-    }
-
-    fn try_parse_for_each(&mut self, st: &Value, fc: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
-        let lp = fc.get("Loop")?;
-        if lp.get("Type")?.as_str()? != "WordIter" {
-            return None;
-        }
-        let var = lp.get("Name")?.get("Value")?.as_str()?.to_string();
-        let items = lp.get("Items")?.as_array()?;
-        let mut pat_items = Vec::with_capacity(items.len());
-        for w in items {
-            let raw_w = slice_span(self.src, w);
-            // Keep dynamic variable/array expansions (`"${ARR[@]}"`, `$(...)`) verbatim in a Script node
-            if raw_w.contains('$') || raw_w.contains('`') {
-                return None;
-            }
-            pat_items.push(word_literal(w).unwrap_or_else(|| raw_w.to_string()));
-        }
-        let pat_raw = pat_items.join(" ");
-        let do_stmts = fc.get("Do")?.as_array()?;
-        if do_stmts.len() > 24 {
-            return None;
-        }
-        let raw_span = slice_span(self.src, st);
-        let is_multiline = raw_span.contains('\n');
-        let mut body_parts = Vec::new();
-        for ds in do_stmts {
-            let txt = slice_span(self.src, ds).trim().trim_end_matches(';').trim();
-            if txt.is_empty() {
-                continue;
-            }
-            // Skip Matrix's empty-glob guard `[ -e "$f" ] || continue`
-            if txt == format!("[ -e \"${var}\" ] || continue") || txt == format!("[[ -e \"${var}\" ]] || continue") {
-                continue;
-            }
-            body_parts.push(dedent_block(txt));
-        }
-        let sep = if is_multiline || body_parts.iter().any(|p| p.contains('\n')) { "\n" } else { "; " };
-        let mut fields = self.reg.default_fields("for-each");
-        fields.insert("var".into(), Value::String(var));
-        fields.insert("pattern".into(), Value::String(pat_raw));
-        fields.insert("body".into(), Value::String(body_parts.join(sep)));
-        let nid = self.graph.alloc_node_id();
-        self.graph.nodes.push(GraphNode {
-            id: nid,
-            node_type: "for-each".to_string(),
-            gx,
-            gy,
-            fields,
-            span: span_of(st),
-            ..Default::default()
-        });
-        Some((nid, nid, gx + 22))
-    }
-
-    fn try_parse_func_decl(&mut self, st: &Value, fd: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
-        let name = fd.get("Name")?.get("Value")?.as_str()?.trim();
-        if !crate::quoting::is_valid_ident(name) {
-            return None;
-        }
-        let body_st = fd.get("Body")?;
-        let has_body_redirs = body_st
-            .get("Redirs")
-            .and_then(|r| r.as_array())
-            .map(|a| !a.is_empty())
-            .unwrap_or(false);
-        if has_body_redirs {
-            return None;
-        }
-        let body_cmd = body_st.get("Cmd")?;
-        if body_cmd.get("Type")?.as_str()? != "Block" {
-            return None;
-        }
-        let lb = body_cmd.get("Lbrace")?.get("Offset")?.as_u64()? as usize;
-        let rb = body_cmd.get("Rbrace")?.get("Offset")?.as_u64()? as usize;
-        if lb + 1 > rb || rb > self.src.len() {
-            return None;
-        }
-        let inner_raw = &self.src[lb + 1..rb];
-        let body = dedent_block(inner_raw.trim_matches(|c| c == '\r' || c == '\n'));
-        let body = if !body.contains('\n') {
-            body.trim().trim_end_matches(';').trim().to_string()
-        } else {
-            body
-        };
-        let mut fields = self.reg.default_fields("func-def");
-        fields.insert("name".into(), Value::String(name.to_string()));
-        fields.insert("body".into(), Value::String(body));
-        let nid = self.graph.alloc_node_id();
-        self.graph.nodes.push(GraphNode {
-            id: nid,
-            node_type: "func-def".to_string(),
-            gx,
-            gy,
-            fields,
-            span: span_of(st),
-            ..Default::default()
-        });
-        Some((nid, nid, gx + 22))
     }
 
     fn parse_call_expr(&mut self, st: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
@@ -1188,243 +823,6 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
     }
     let cmd_name = word_literal(&args[0])?;
 
-    // Structured matchers for primitives with key/value flags (only active when registered in `reg`!)
-    if (cmd_name == "head" || cmd_name == "tail") && args.len() == 3 {
-        let ntype = if cmd_name == "head" { "take-lines" } else { "tail-lines" };
-        if reg.get(ntype).is_some() && word_literal(&args[1]).as_deref() == Some("-n") {
-            if let Some(n_str) = word_literal(&args[2]) {
-                if let Ok(n) = n_str.parse::<i64>() {
-                    let mut fields = reg.default_fields(ntype);
-                    fields.insert("count".into(), Value::Number(n.into()));
-                    return Some(MatchedCall {
-                        node_type: ntype.into(),
-                        fields,
-                        wired_fields: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-    if cmd_name == "awk" && reg.get("awk").is_some() && (args.len() == 2 || args.len() == 4) {
-        if args.len() == 2 {
-            if let Some(prog) = word_literal(&args[1]) {
-                let mut fields = reg.default_fields("awk");
-                fields.insert("program".into(), Value::String(prog));
-                fields.insert("sep".into(), Value::String(String::new()));
-                return Some(MatchedCall {
-                    node_type: "awk".into(),
-                    fields,
-                    wired_fields: Vec::new(),
-                });
-            }
-        } else if args.len() == 4 && word_literal(&args[1]).as_deref() == Some("-F") {
-            if let (Some(sep), Some(prog)) = (word_literal(&args[2]), word_literal(&args[3])) {
-                let mut fields = reg.default_fields("awk");
-                fields.insert("sep".into(), Value::String(sep));
-                fields.insert("program".into(), Value::String(prog));
-                return Some(MatchedCall {
-                    node_type: "awk".into(),
-                    fields,
-                    wired_fields: Vec::new(),
-                });
-            }
-        }
-    }
-    if cmd_name == "jq" && reg.get("jq").is_some() && args.len() >= 2 && args.len() <= 4 {
-        let mut raw = false;
-        let mut compact = false;
-        let mut filter = None;
-        let mut ok_jq = true;
-        for a in &args[1..] {
-            let Some(lit) = word_literal(a) else {
-                ok_jq = false;
-                break;
-            };
-            if lit == "-r" || lit == "--raw-output" {
-                raw = true;
-            } else if lit == "-c" || lit == "--compact-output" {
-                compact = true;
-            } else if lit == "-rc" || lit == "-cr" {
-                raw = true;
-                compact = true;
-            } else if !lit.starts_with('-') && filter.is_none() {
-                filter = Some(lit);
-            } else {
-                ok_jq = false;
-                break;
-            }
-        }
-        if ok_jq {
-            if let Some(flt) = filter {
-                let mut fields = reg.default_fields("jq");
-                fields.insert("filter".into(), Value::String(flt));
-                fields.insert("raw".into(), Value::Bool(raw));
-                fields.insert("compact".into(), Value::Bool(compact));
-                return Some(MatchedCall {
-                    node_type: "jq".into(),
-                    fields,
-                    wired_fields: Vec::new(),
-                });
-            }
-        }
-    }
-    if cmd_name == "cut" && reg.get("cut-cols").is_some() && args.len() == 5
-        && word_literal(&args[1]).as_deref() == Some("-d")
-        && word_literal(&args[3]).as_deref() == Some("-f")
-    {
-        if let (Some(d), Some(f)) = (word_literal(&args[2]), word_literal(&args[4])) {
-            let mut fields = reg.default_fields("cut-cols");
-            fields.insert("delim".into(), Value::String(d));
-            fields.insert("fields".into(), Value::String(f));
-            return Some(MatchedCall {
-                node_type: "cut-cols".into(),
-                fields,
-                wired_fields: Vec::new(),
-            });
-        }
-    }
-    if cmd_name == "fzf" && reg.get("fzf").is_some() {
-        let mut multi = false;
-        let mut prompt = String::new();
-        let mut preview_cmd = String::new();
-        let mut ok_fzf = true;
-        let mut idx = 1;
-        while idx < args.len() {
-            let Some(lit) = word_literal(&args[idx]) else {
-                ok_fzf = false;
-                break;
-            };
-            if lit == "-m" || lit == "--multi" {
-                multi = true;
-                idx += 1;
-            } else if lit == "--prompt" && idx + 1 < args.len() {
-                if let Some(v) = word_literal(&args[idx + 1]) {
-                    prompt = v;
-                    idx += 2;
-                } else {
-                    ok_fzf = false;
-                    break;
-                }
-            } else if lit == "--preview" && idx + 1 < args.len() {
-                if let Some(v) = word_literal(&args[idx + 1]) {
-                    preview_cmd = v;
-                    idx += 2;
-                } else {
-                    ok_fzf = false;
-                    break;
-                }
-            } else {
-                ok_fzf = false;
-                break;
-            }
-        }
-        if ok_fzf {
-            let mut fields = reg.default_fields("fzf");
-            fields.insert("multi".into(), Value::Bool(multi));
-            fields.insert("prompt".into(), Value::String(prompt));
-            fields.insert("preview_cmd".into(), Value::String(preview_cmd));
-            return Some(MatchedCall {
-                node_type: "fzf".into(),
-                fields,
-                wired_fields: Vec::new(),
-            });
-        }
-    }
-    if cmd_name == "curl" && reg.get("curl").is_some() && args.len() >= 2 && args.len() <= 5 {
-        let mut silent = false;
-        let mut method = "GET".to_string();
-        let mut url = None;
-        let mut ok_curl = true;
-        let mut idx = 1;
-        while idx < args.len() {
-            let Some(lit) = word_literal(&args[idx]) else {
-                ok_curl = false;
-                break;
-            };
-            if lit == "-sS" || lit == "-s" {
-                silent = true;
-                idx += 1;
-            } else if lit == "-X" && idx + 1 < args.len() {
-                if let Some(m) = word_literal(&args[idx + 1]) {
-                    if matches!(m.as_str(), "GET" | "POST" | "PUT" | "DELETE") {
-                        method = m;
-                        idx += 2;
-                        continue;
-                    }
-                }
-                ok_curl = false;
-                break;
-            } else if !lit.starts_with('-') && url.is_none() {
-                url = Some(lit);
-                idx += 1;
-            } else {
-                ok_curl = false;
-                break;
-            }
-        }
-        if ok_curl {
-            if let Some(u) = url {
-                let mut fields = reg.default_fields("curl");
-                fields.insert("silent".into(), Value::Bool(silent));
-                fields.insert("method".into(), Value::String(method));
-                fields.insert("url".into(), Value::String(u));
-                return Some(MatchedCall {
-                    node_type: "curl".into(),
-                    fields,
-                    wired_fields: Vec::new(),
-                });
-            }
-        }
-    }
-    if cmd_name == "sed" && reg.get("replace-text").is_some() && args.len() == 2 {
-        if let Some(expr) = word_literal(&args[1]) {
-            if let Some((find, repl, all)) = parse_sed_subst(&expr) {
-                let mut fields = reg.default_fields("replace-text");
-                fields.insert("find".into(), Value::String(find));
-                fields.insert("replace".into(), Value::String(repl));
-                fields.insert("all".into(), Value::Bool(all));
-                return Some(MatchedCall {
-                    node_type: "replace-text".into(),
-                    fields,
-                    wired_fields: Vec::new(),
-                });
-            }
-        }
-    }
-    if cmd_name == "find" && reg.get("find-files").is_some() && (args.len() == 4 || args.len() == 6) {
-        if let Some(dir) = word_literal(&args[1]) {
-            if args.len() == 4 && word_literal(&args[2]).as_deref() == Some("-name") {
-                if let Some(pat) = word_literal(&args[3]) {
-                    let mut fields = reg.default_fields("find-files");
-                    fields.insert("dir".into(), Value::String(dir));
-                    fields.insert("pattern".into(), Value::String(pat));
-                    fields.insert("files_only".into(), Value::Bool(false));
-                    return Some(MatchedCall {
-                        node_type: "find-files".into(),
-                        fields,
-                        wired_fields: Vec::new(),
-                    });
-                }
-            } else if args.len() == 6
-                && word_literal(&args[2]).as_deref() == Some("-type")
-                && word_literal(&args[3]).as_deref() == Some("f")
-                && word_literal(&args[4]).as_deref() == Some("-name")
-            {
-                if let Some(pat) = word_literal(&args[5]) {
-                    let mut fields = reg.default_fields("find-files");
-                    fields.insert("dir".into(), Value::String(dir));
-                    fields.insert("pattern".into(), Value::String(pat));
-                    fields.insert("files_only".into(), Value::Bool(true));
-                    return Some(MatchedCall {
-                        node_type: "find-files".into(),
-                        fields,
-                        wired_fields: Vec::new(),
-                    });
-                }
-            }
-        }
-    }
-
     for item in reg.all() {
         let Some(read) = &item.spec.read else {
             continue;
@@ -1433,7 +831,6 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             continue;
         }
         let mut fields = reg.default_fields(&item.spec.id);
-        // Reset switch flags to false before parsing actual flags present
         for c in &item.spec.ui.controls {
             if c.widget == "switch" {
                 fields.insert(c.field.clone(), Value::Bool(false));
@@ -1460,7 +857,6 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
                             seen_required.push(lit);
                             continue;
                         }
-                        // Unknown flag (e.g. `grep -P`) -> fall back to plain Command node!
                         ok = false;
                         break;
                     }
@@ -1475,14 +871,13 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
             continue;
         }
         if positionals.len() != read.positional.len() {
-            // Allow `cat` with multiple file args joined cleanly
-            if !(item.spec.id == "read-file" && !positionals.is_empty()) {
+            if !(item.spec.id == "cat" && !positionals.is_empty()) {
                 continue;
             }
         }
 
         let mut wired_fields = Vec::new();
-        if item.spec.id == "read-file" && positionals.len() > 1 {
+        if item.spec.id == "cat" && positionals.len() > 1 {
             let mut lits = Vec::new();
             for w in &positionals {
                 if let Some(lit) = word_literal(w) {
@@ -1501,10 +896,9 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
                     if is_matrix_fanout_var(&vref) {
                         wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
                         fields.insert(fname.clone(), Value::String(String::new()));
-                    } else if item.spec.id == "read-file" && fname == "paths" {
+                    } else if item.spec.id == "cat" && fname == "paths" {
                         fields.insert(fname.clone(), Value::String(format!("${vref}")));
                     } else {
-                        // Preserve dynamic `$VAR` args losslessly via Command node so quoting never turns `$VAR` literal!
                         return None;
                     }
                 } else if let Some(lit) = word_literal(pos_w) {
@@ -1524,28 +918,7 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
     None
 }
 
-fn parse_sed_subst(expr: &str) -> Option<(String, String, bool)> {
-    let rest = expr.strip_prefix('s')?;
-    let mut chars = rest.chars();
-    let delim = chars.next()?;
-    if delim != '/' && delim != '|' {
-        return None;
-    }
-    let parts: Vec<&str> = chars.as_str().split(delim).collect();
-    if parts.len() != 3 {
-        return None;
-    }
-    let all = match parts[2] {
-        "g" => true,
-        "" => false,
-        _ => return None,
-    };
-    Some((parts[0].to_string(), parts[1].to_string(), all))
-}
-
-/// Match multi-stage custom `.toml` nodes (like `top-errors`) against a bash slice via template extraction.
-/// Only matches non-factory custom nodes so built-in control/logic nodes (e.g. `and-then` whose dummy run is `"true"`)
-/// NEVER falsely match plain bash commands like `|| true`!
+/// Match multi-stage custom nodes against a bash slice via template extraction.
 fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String, HashMap<String, Value>)> {
     let norm = normalize_ws(slice);
     for item in reg.all() {
@@ -1569,30 +942,6 @@ fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String
 
 fn normalize_ws(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
-}
-
-fn dedent_block(s: &str) -> String {
-    if !s.contains('\n') {
-        return s.trim().to_string();
-    }
-    let min_indent = s
-        .lines()
-        .filter(|l| !l.trim().is_empty())
-        .map(|l| l.bytes().take_while(|&b| b == b' ' || b == b'\t').count())
-        .min()
-        .unwrap_or(0);
-    s.lines()
-        .map(|l| {
-            if l.trim().is_empty() {
-                ""
-            } else if l.len() >= min_indent {
-                &l[min_indent..]
-            } else {
-                l.trim_start()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
 }
 
 fn match_single_slot_template(

@@ -1021,8 +1021,8 @@ export class OverlayView extends View {
         ? { name: `Block #${drag.termBlock.id}`, family: "blocks", summary: drag.termBlock.cmd, node_type: "block" }
         : drag.paletteNode;
       const famCol = familyColor(node.family);
-      const gwU = isBlk ? 18 : node.node_type === "probe" ? 22 : node.mini_widget === "frame" || node.node_type === "script" || node.node_type === "awk" || node.node_type === "jq" ? 18 : 16;
-      const ghU = isBlk ? 10 : node.node_type === "probe" ? 13 : node.mini_widget === "frame" || node.node_type === "script" || node.node_type === "awk" || node.node_type === "jq" ? 10 : 9;
+      const gwU = isBlk ? 18 : node.default_gw || (node.node_type === "tap" ? 22 : node.node_type === "script" ? 18 : 16);
+      const ghU = isBlk ? 10 : node.default_gh || (node.node_type === "tap" ? 12 : node.node_type === "script" ? 10 : 8);
       const gwPx = Math.round(gwU * GRID_UNIT * z);
       const ghPx = Math.round(ghU * GRID_UNIT * z);
       const pos = drag.snapGx != null

@@ -1,5 +1,5 @@
 // Matrix primitive node: grep (filter matching lines)
-node "keep-lines" name="grep" family="text" effect="pure" summary="Filter matching lines" {
+node "grep" family="text" effect="pure" summary="Filter matching lines" {
   words "grep" "filter" "match" "find" "search" "keep" "text" "regex"
 
   ports {

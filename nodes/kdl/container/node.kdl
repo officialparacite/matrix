@@ -1,5 +1,5 @@
 // Internal locked terminal container anchor (`SessionMode::Container`)
-node "container" name="Container" family="io" effect="reads" summary="Modern Term container output" visible=#false gw=20 gh=10 {
+node "Container" family="io" effect="reads" summary="Modern Term container output" visible=#false gw=20 gh=10 {
   words "container" "block" "terminal" "output" "spool" "stage"
 
   ports {

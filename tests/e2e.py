@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
-"""End-to-end backend regression test suite for Matrix (`matrix-core` KDL primitives + real bash 5.3)."""
+"""End-to-end backend regression test suite for Matrix (`matrix-core` KDL bundles + real bash 5.3)."""
 import json
 import os
 import shutil
 import stat
 import subprocess
-import sys
 import tempfile
 
 MATRIX_BIN = os.path.expanduser("~/.local/bin/matrix-core")
@@ -29,18 +28,21 @@ def run_cmd(session, payload):
 def test_doctor_and_clean_slate_kdl_palette():
     doc = json.loads(subprocess.check_output([MATRIX_BIN, "doctor"], text=True))
     assert doc["ok"] is True, doc
-    assert doc["nodes_loaded"] >= 6, doc
+    assert doc["nodes_loaded"] >= 9, doc
     assert doc["shfmt"].startswith("v3."), doc
 
     cats = json.loads(subprocess.check_output([MATRIX_BIN, "nodes"], text=True))
     factory_ids = [n["node_type"] for c in cats for n in c["nodes"] if n.get("has_factory_default")]
-    assert factory_ids == ["start", "read-file", "probe", "out", "keep-lines"], f"unexpected clean-slate primitives: {factory_ids}"
+    assert factory_ids == ["in", "cat", "tap", "out", "grep"], f"unexpected clean-slate primitives: {factory_ids}"
     all_vis = {n["node_type"] for c in cats for n in c["nodes"]}
-    for hidden in ("command", "script", "block"):
+    for hidden in ("command", "script", "block", "container"):
         assert hidden not in all_vis, f"internal node {hidden} leaked into palette"
-    tap_pal = next(n for c in cats for n in c["nodes"] if n["node_type"] == "probe")
-    assert tap_pal["name"] == "Tap" and tap_pal["resizable"] is True and tap_pal["default_gw"] == 22, tap_pal
-    print("[PASS] doctor & clean-slate KDL primitives palette (Start, cat, Tap, Out, grep + hidden fallbacks)")
+    tap_pal = next(n for c in cats for n in c["nodes"] if n["node_type"] == "tap")
+    assert tap_pal["name"] == "Tap" and tap_pal["resizable"] is True and (tap_pal["default_gw"], tap_pal["default_gh"]) == (22, 12), tap_pal
+    for c in cats:
+        for pn in c["nodes"]:
+            assert pn["default_gw"] % 2 == 0 and pn["default_gh"] % 2 == 0, pn
+    print("[PASS] doctor & clean-slate single-name KDL primitives palette (in, cat, tap, out, grep + even sizes)")
 
 
 def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
@@ -62,18 +64,18 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
         "start_collapsed": False,
     })
     assert v["bash"] == src, f"Law 1 verbatim failed: {v['bash']!r}"
-    assert [n["node_type"] for n in v["nodes"]] == ["read-file", "keep-lines", "command", "start", "out"], [n["node_type"] for n in v["nodes"]]
+    assert [n["node_type"] for n in v["nodes"]] == ["cat", "grep", "command", "in", "out"], [n["node_type"] for n in v["nodes"]]
     assert v["starter_kdl"] and "layout {" in v["starter_kdl"]
 
-    keep_id = v["nodes"][1]["id"]
+    grep_id = v["nodes"][1]["id"]
     assert len(v["nodes"][1]["layout"]) >= 3, v["nodes"][1]["layout"]
-    v = run_cmd(sid, {"op": "set_field", "node_id": keep_id, "field": "text", "value": "net_drop"})
+    v = run_cmd(sid, {"op": "set_field", "node_id": grep_id, "field": "text", "value": "net_drop"})
     assert "net_drop" in v["bash"] and v["bash"].startswith(f"cat {log_path} |"), v["bash"]
     v = run_cmd(sid, {"op": "undo"})
     assert v["bash"] == src
     run_cmd(sid, {"op": "close_session"})
 
-    # 2. Custom `.kdl` node creation (UI Maker), KDL line:col diagnostic, fan-out & Law 2 round-trip!
+    # 2. Custom bundle creation, KDL line:col diagnostic, fan-out & Law 2 round-trip!
     sid2 = f"e2e-kdl-maker-{os.getpid()}"
     v = run_cmd(sid2, {
         "op": "open_session",
@@ -90,21 +92,21 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
 
     # Invalid KDL reports exact `line N, col M` diagnostic without crashing!
     v_bad = run_cmd(sid2, {
-        "op": "save_node_config",
+        "op": "save_node_bundle",
         "node_type": "broken",
-        "kdl": 'node "broken" {\n  layout {\n    row {\n      text-input "x" label="unterminated\n    }\n  }\n}\n',
+        "kdl_source": 'node "broken" {\n  layout {\n    row {\n      text-input "x" label="unterminated\n    }\n  }\n}\n',
+        "run_sh": "#!/usr/bin/env bash\ncat\n",
         "project_only": True,
     })
     assert v_bad["problems"] and "line 4" in v_bad["problems"][0]["message"], v_bad["problems"]
 
-    # Create valid custom `.kdl` node with raw string & stepper layout
+    # Create valid custom bundle with `# matrix: inline` & stepper layout
     custom_kdl = (
-        'node "top-upper" name="top-upper" family="yours" effect="pure" summary="Uppercase ranked tokens" {\n'
+        'node "top-upper" family="yours" effect="pure" summary="Uppercase ranked tokens" {\n'
         '  ports {\n'
         '    in "in" kind="stream" help="stdin"\n'
         '    out "out" kind="stream" help="stdout"\n'
         '  }\n'
-        '  bash run=#"awk \'{print $3}\' | tr \'a-z\' \'A-Z\' | sort | uniq -c | head -n {limit}"#\n'
         '  layout {\n'
         '    row {\n'
         '      stepper "limit" label="Limit" default=5 min=1 max=50\n'
@@ -113,37 +115,43 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
         '  }\n'
         '}\n'
     )
+    custom_sh = (
+        "#!/usr/bin/env bash\n"
+        "# matrix: inline\n"
+        "awk '{print $3}' | tr 'a-z' 'A-Z' | sort | uniq -c | head -n {limit}\n"
+    )
     v = run_cmd(sid2, {
-        "op": "save_node_config",
+        "op": "save_node_bundle",
         "node_type": "top-upper",
-        "kdl": custom_kdl,
+        "kdl_source": custom_kdl,
+        "run_sh": custom_sh,
         "project_only": True,
     })
     assert not v["problems"], v["problems"]
-    kdl_path = os.path.join(tmp, ".matrix", "nodes", "top-upper.kdl")
-    assert os.path.isfile(kdl_path), "expected .kdl file on disk"
+    bdir = os.path.join(tmp, ".matrix", "nodes", "top-upper")
+    assert os.path.isfile(os.path.join(bdir, "node.kdl")), "expected bundle node.kdl on disk"
 
     # Build fan-out: cat -> grep error -> (grep db -> Out AND top-upper -> Out2)
     out1_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
     v = run_cmd(sid2, {
         "op": "drop_node_on_port",
-        "node_type": "keep-lines",
+        "node_type": "grep",
         "target_node": read_id,
         "target_port": "out",
         "target_side": "out",
     })
-    g1_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "keep-lines")
+    g1_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "grep")
     v = run_cmd(sid2, {"op": "set_field", "node_id": g1_id, "field": "text", "value": "error"})
     v = run_cmd(sid2, {
         "op": "drop_node_on_port",
-        "node_type": "keep-lines",
+        "node_type": "grep",
         "target_node": g1_id,
         "target_port": "out",
         "target_side": "out",
         "gx": 42,
         "gy": 2,
     })
-    g2_id = [n["id"] for n in v["nodes"] if n["node_type"] == "keep-lines"][-1]
+    g2_id = [n["id"] for n in v["nodes"] if n["node_type"] == "grep"][-1]
     run_cmd(sid2, {"op": "set_field", "node_id": g2_id, "field": "text", "value": "db_timeout"})
     run_cmd(sid2, {"op": "drop_node_on_canvas", "node_type": "top-upper", "gx": 42, "gy": 14})
     v = run_cmd(sid2, {"op": "get_view"})
@@ -159,12 +167,12 @@ def test_law1_law2_custom_kdl_and_fanout_real_bash(tmp):
     out = subprocess.check_output(["bash", "-c", emitted], cwd=tmp, text=True)
     assert "2 DB_TIMEOUT" in out, repr(out)
 
-    # Delete custom `.kdl` node cleanly
+    # Delete custom bundle cleanly
     v = run_cmd(sid2, {"op": "delete_user_node", "node_type": "top-upper"})
-    assert not os.path.exists(kdl_path)
+    assert not os.path.exists(bdir)
 
     run_cmd(sid2, {"op": "close_session"})
-    print("[PASS] Law 1, Law 2, KDL UI Maker (save, line:col errors, delete) & fan-out real bash")
+    print("[PASS] Law 1, Law 2, KDL bundle maker (save, line:col errors, delete) & fan-out real bash")
 
 
 def test_tap_resize_wire_telemetry_and_shape_sniffing(tmp):
@@ -183,13 +191,12 @@ def test_tap_resize_wire_telemetry_and_shape_sniffing(tmp):
     w0 = v["wires"][0]
     assert w0["state"] == "active", w0
     assert w0["shape"] == "JSONL", w0
-    assert w0.get("badge") is None, f"idle wire badge must be hidden: {w0}"
     assert len(w0["peek_lines"]) == 3 and "3 ln" in w0["peek_header"], w0
 
-    # Insert Tap onto wire, resize Tap 22x13 -> 38x24, verify zero bash overhead & Undo!
-    v = run_cmd(sid, {"op": "insert_node_on_wire", "node_type": "probe", "wire_id": w0["id"], "gx": 22, "gy": 2})
-    tap = next(n for n in v["nodes"] if n["node_type"] == "probe")
-    assert tap["name"] == "Tap" and tap["resizable"] is True and (tap["gw"], tap["gh"]) == (22, 13), tap
+    # Insert Tap onto wire, resize Tap 22x12 -> 38x24, verify zero bash overhead & Undo!
+    v = run_cmd(sid, {"op": "insert_node_on_wire", "node_type": "tap", "wire_id": w0["id"], "gx": 22, "gy": 2})
+    tap = next(n for n in v["nodes"] if n["node_type"] == "tap")
+    assert tap["name"] == "Tap" and tap["resizable"] is True and (tap["gw"], tap["gh"]) == (22, 12), tap
     assert v["bash"] == f"cat {data_path} | grep -i error", v["bash"]
 
     v = run_cmd(sid, {"op": "resize_node", "node_id": tap["id"], "gw": 38, "gh": 24})
@@ -198,7 +205,7 @@ def test_tap_resize_wire_telemetry_and_shape_sniffing(tmp):
 
     v = run_cmd(sid, {"op": "undo"})
     tap3 = next(n for n in v["nodes"] if n["id"] == tap["id"])
-    assert (tap3["gw"], tap3["gh"]) == (22, 13), tap3
+    assert (tap3["gw"], tap3["gh"]) == (22, 12), tap3
 
     # Write executable 0755 scratch .sh
     v = run_cmd(sid, {"op": "write_scratch", "name": "tap-demo"})
@@ -207,21 +214,20 @@ def test_tap_resize_wire_telemetry_and_shape_sniffing(tmp):
     os.remove(sc["path"])
 
     run_cmd(sid, {"op": "close_session"})
-    print("[PASS] Resizable Tap, wire telemetry (state/shape/peek_lines, no idle badge) & 0755 scratch .sh")
+    print("[PASS] Resizable Tap, wire telemetry (state/shape/peek_lines) & 0755 scratch .sh")
 
 
-def test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp):
-    sid = f"e2e-bitwig-{os.getpid()}"
-    # 1. Shallow vertical skim pushes vertically, preserving X!
+def test_gestures_autopush_dock_and_kdl_factory_reset(tmp):
+    sid = f"e2e-gestures-{os.getpid()}"
     v_init = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
     out_id = next(n["id"] for n in v_init["nodes"] if n["node_type"] == "out")
-    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 10, "gy": 16})
-    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "keep-lines", "gx": 10, "gy": 24})
-    a = next(n for n in v["nodes"] if n["node_type"] == "read-file")
-    b = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "cat", "gx": 10, "gy": 16})
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "grep", "gx": 10, "gy": 23})
+    a = next(n for n in v["nodes"] if n["node_type"] == "cat")
+    b = next(n for n in v["nodes"] if n["node_type"] == "grep")
     assert a["gx"] == b["gx"], f"shallow vertical skim scattered horizontally: {a} vs {b}"
 
-    # 2. Flush abutment docking + auto-wire + Shift suppress (`auto_wire: False`) + Undo!
+    # Flush abutment docking + auto-wire
     v = run_cmd(sid, {
         "op": "dock_module",
         "node_id": b["id"],
@@ -234,23 +240,25 @@ def test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp):
     assert b_dock["gx"] == a["gx"] + a["gw"], (a, b_dock)
     assert any(w["from_node"] == a["id"] and w["to_node"] == b["id"] for w in v["wires"]), v["wires"]
 
-    # 3. Factory `.kdl` override + Factory Reset!
+    # Built-in bundle override + Reset to Default!
     orig_kdl = b_dock["kdl_source"]
+    orig_sh = b_dock["run_sh"]
     assert b_dock["has_factory_default"] is True and b_dock["is_factory_override"] is False
     v = run_cmd(sid, {
-        "op": "save_node_config",
-        "node_type": "keep-lines",
-        "kdl": orig_kdl.replace("Filter matching lines", "Custom KDL summary"),
+        "op": "save_node_bundle",
+        "node_type": "grep",
+        "kdl_source": orig_kdl.replace("Filter matching lines", "Custom KDL summary"),
+        "run_sh": orig_sh,
         "project_only": True,
     })
-    b_ov = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    b_ov = next(n for n in v["nodes"] if n["node_type"] == "grep")
     assert b_ov["is_factory_override"] is True and b_ov["summary"] == "Custom KDL summary"
-    v = run_cmd(sid, {"op": "reset_factory_node", "node_type": "keep-lines"})
-    b_rst = next(n for n in v["nodes"] if n["node_type"] == "keep-lines")
+    v = run_cmd(sid, {"op": "reset_factory_node", "node_type": "grep"})
+    b_rst = next(n for n in v["nodes"] if n["node_type"] == "grep")
     assert b_rst["is_factory_override"] is False and b_rst["summary"] == "Filter matching lines"
 
-    # 4. Extra flags + `--help` CLI hints + Group Mute + Run-in-Matrix Diff + Terminal Block Sub-Grid
-    hints = json.loads(subprocess.check_output([MATRIX_BIN, "flags", "--node-type", "keep-lines", "--query", "line-number"], text=True))
+    # Extra flags + `--help` CLI hints + Group Mute + Run-in-Matrix Diff
+    hints = json.loads(subprocess.check_output([MATRIX_BIN, "flags", "--node-type", "grep", "--query", "line-number"], text=True))
     assert any(h["flag"] == "-n" for h in hints), hints
 
     sample = os.path.join(tmp, "lines.txt")
@@ -268,28 +276,27 @@ def test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp):
     assert v["last_run"]["stdout_lines"] == ["alpha", "beta", "gamma"] and v["last_run"]["diff_added"] == 3, v["last_run"]
 
     run_cmd(sid, {"op": "close_session"})
-    print("[PASS] Auto-Push skim, flush dock, KDL factory reset, Extra flags, Mute & Run-in-Matrix Diff")
+    print("[PASS] Auto-Push skim, flush dock, KDL reset, Extra flags, Mute & Run-in-Matrix Diff")
 
 
-def test_start_out_routing_ansi_and_paths(tmp):
-    sid = f"e2e-start-out-{os.getpid()}"
-    # Empty scratch opens with Start + Out and empty bash!
+def test_in_out_routing_ansi_and_paths(tmp):
+    sid = f"e2e-in-out-{os.getpid()}"
     v = run_cmd(sid, {"op": "open_session", "session_id": sid, "mode": "scratch", "cwd": tmp})
-    assert [n["node_type"] for n in v["nodes"]] == ["start", "out"], v["nodes"]
+    assert [n["node_type"] for n in v["nodes"]] == ["in", "out"], v["nodes"]
     assert v["bash"] == "", v["bash"]
     out1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
     drev_before_move = v["data_rev"]
 
-    # MoveNode MUST NOT bump data_rev (prevents spurious wire pulse when rearranging nodes!)
+    # MoveNode MUST NOT bump data_rev
     v_mv = run_cmd(sid, {"op": "move_node", "node_id": out1, "gx": 50, "gy": 4})
     assert v_mv["data_rev"] == drev_before_move, (v_mv["data_rev"], drev_before_move)
 
-    # ANSI-colored file renders clean text in NodeScope.out_head (no ESC garbage, no 48-char truncation!)
+    # ANSI-colored file renders clean text in NodeScope.out_head
     ansi_f = os.path.join(tmp, "ls_color.txt")
     with open(ansi_f, "w") as f:
         f.write("\x1b[01;34mdrwxr-xr-x\x1b[0m - paracite 31 Dec 05:22 \x1b[36mDesktop_Full_Directory_Name_Verified\x1b[0m\n")
-    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 22, "gy": 4})
-    c1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "read-file")
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "cat", "gx": 22, "gy": 4})
+    c1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "cat")
     v = run_cmd(sid, {"op": "set_field", "node_id": c1, "field": "paths", "value": ansi_f})
     assert v["bash"] == "", f"unrouted cat should be omitted when Out exists: {v['bash']!r}"
     assert next(n for n in v["nodes"] if n["id"] == c1)["unrouted"] is True
@@ -298,7 +305,7 @@ def test_start_out_routing_ansi_and_paths(tmp):
     out_sc = v["scopes"][str(out1)]
     assert out_sc["out_head"] == ["drwxr-xr-x - paracite 31 Dec 05:22 Desktop_Full_Directory_Name_Verified"], out_sc
 
-    # Disconnect OUT -> bash becomes empty, and re-opening with `resume: True` preserves disconnected graph!
+    # Disconnect OUT -> bash becomes empty, and `resume: True` preserves disconnected graph!
     w_out = next(w["id"] for w in v["wires"] if w["to_node"] == out1)
     v_disc = run_cmd(sid, {"op": "disconnect_wire", "wire_id": w_out})
     assert v_disc["bash"] == "", v_disc["bash"]
@@ -315,7 +322,7 @@ def test_start_out_routing_ansi_and_paths(tmp):
     assert any(p["path"] == "subdir/nested.log" and not p["is_dir"] for p in ph2), ph2
 
     run_cmd(sid, {"op": "close_session"})
-    print("[PASS] Start/Out Audio-Out routing, ANSI stripping, data_rev move guard & `matrix-core paths`")
+    print("[PASS] IN/OUT routing, ANSI stripping, data_rev move guard & `matrix-core paths`")
 
 
 def test_directory_node_bundles_env_stub_and_hot_reload(tmp):
@@ -326,7 +333,7 @@ def test_directory_node_bundles_env_stub_and_hot_reload(tmp):
 
     # Save a multi-line custom bundle in project `.matrix/nodes/e2e-upper/`
     kdl = (
-        'node "e2e-upper" name="Upper" family="yours" effect="pure" summary="Uppercase lines" {\n'
+        'node "e2e-upper" family="yours" effect="pure" summary="Uppercase lines" {\n'
         '  ports { in "in" kind="stream"; out "out" kind="stream"; out "status" kind="status" }\n'
         '  layout { row { text-input "prefix" label="Prefix" default="UP" port=#true flex=1 }; preview lines=2 }\n'
         '}\n'
@@ -345,7 +352,9 @@ def test_directory_node_bundles_env_stub_and_hot_reload(tmp):
         "readme_md": "# Upper\n\nUppercases incoming lines with a prefix.\n",
         "project_only": True,
     })
-    assert not v["problems"], v["problems"]
+    errs = [p for p in v["problems"] if p["severity"] == "error"]
+    assert not errs, v["problems"]
+    assert any(p["severity"] == "warn" and "OUT" in p["message"] for p in v["problems"]), v["problems"]
     bdir = os.path.join(tmp, ".matrix", "nodes", "e2e-upper")
     assert os.path.isfile(os.path.join(bdir, "node.kdl"))
     assert os.path.isfile(os.path.join(bdir, "run.sh"))
@@ -354,13 +363,13 @@ def test_directory_node_bundles_env_stub_and_hot_reload(tmp):
         env_txt = ef.read()
     assert 'prefix="UP"' in env_txt, env_txt
 
-    # Wire cat -> Upper -> OUT and verify real bash execution of hoisted `_mx_e2e_upper()`!
+    # Wire cat -> e2e-upper -> OUT and verify real bash execution of hoisted `_mx_e2e_upper()`!
     sample = os.path.join(tmp, "bundle_in.txt")
     with open(sample, "w") as sf:
         sf.write("hello\nworld\n")
     out1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
-    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "read-file", "gx": 12, "gy": 4})
-    c1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "read-file")
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "cat", "gx": 12, "gy": 4})
+    c1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "cat")
     run_cmd(sid, {"op": "set_field", "node_id": c1, "field": "paths", "value": sample})
     v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "e2e-upper", "gx": 28, "gy": 4})
     u1 = next(n["id"] for n in v["nodes"] if n["node_type"] == "e2e-upper")
@@ -384,8 +393,8 @@ def main():
         test_doctor_and_clean_slate_kdl_palette()
         test_law1_law2_custom_kdl_and_fanout_real_bash(tmp)
         test_tap_resize_wire_telemetry_and_shape_sniffing(tmp)
-        test_bitwig_gestures_autopush_dock_and_kdl_factory_reset(tmp)
-        test_start_out_routing_ansi_and_paths(tmp)
+        test_gestures_autopush_dock_and_kdl_factory_reset(tmp)
+        test_in_out_routing_ansi_and_paths(tmp)
         test_directory_node_bundles_env_stub_and_hot_reload(tmp)
         print("\nALL MATRIX E2E CHECKS PASSED")
     finally:

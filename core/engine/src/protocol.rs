@@ -216,13 +216,9 @@ pub enum MatrixCommand {
         node_ids: Vec<u32>,
         bypassed: bool,
     },
-    SetSolo {
+    SetGate {
         #[serde(default)]
         node_id: Option<u32>,
-    },
-    PromotePreCord {
-        node_id: u32,
-        var_name: String,
     },
     RunInMatrix {
         #[serde(default)]
@@ -234,23 +230,12 @@ pub enum MatrixCommand {
     CollapseToScript {
         node_ids: Vec<u32>,
     },
-    /// Dive into a container node (`if-cond`, `for-each`, `while-lines`, `func-def`, `block`, `script`)
-    /// as a first-class visual Sub-Grid (bounded stack depth <= 8).
+    /// Dive into a container node (`block`, `script`) as a visual Sub-Grid (bounded stack depth <= 8).
     #[serde(rename = "dive_subgrid")]
     DiveSubGrid {
         node_id: u32,
         #[serde(default)]
         lane: Option<String>,
-    },
-    /// Switch between lanes inside an active Sub-Grid (e.g. `if-cond` `"then"` <-> `"else"`).
-    #[serde(rename = "switch_subgrid_lane")]
-    SwitchSubGridLane {
-        lane: String,
-    },
-    /// Scrub the active iteration index inside a `for-each` / `while-lines` Sub-Grid.
-    #[serde(rename = "set_subgrid_iter")]
-    SetSubGridIter {
-        index: usize,
     },
     /// Exit back up to `to_depth` (0 = Root) or 1 level up when `None`, folding changes into the parent node.
     #[serde(rename = "exit_subgrid")]
@@ -274,13 +259,6 @@ pub enum MatrixCommand {
         #[serde(default)]
         project_only: bool,
     },
-    SaveNodeConfig {
-        node_type: String,
-        #[serde(alias = "kdl", alias = "toml")]
-        source: String,
-        #[serde(default)]
-        project_only: bool,
-    },
     /// Save a directory-per-node bundle (`node.kdl` + `run.sh` + optional `README.md` + auto `.matrix_env.sh`).
     SaveNodeBundle {
         node_type: String,
@@ -291,9 +269,7 @@ pub enum MatrixCommand {
         #[serde(default)]
         project_only: bool,
     },
-    /// Copy-on-write materialize a node bundle on disk so `$EDITOR` (Neovim) can edit real files with LSP.
-    /// Optional `kdl_source` / `run_sh` / `readme_md` drafts are written even if incomplete so `$EDITOR`
-    /// can always open the user's exact live buffer to fix syntax errors!
+    /// Copy-on-write materialize a node bundle on disk so Neovim can edit real files with LSP.
     MaterializeNodeBundle {
         node_type: String,
         #[serde(default)]
@@ -303,7 +279,7 @@ pub enum MatrixCommand {
         #[serde(default)]
         readme_md: Option<String>,
     },
-    /// Reload disk node bundles (`node.kdl` / `run.sh` / `README.md`) after external `$EDITOR` `:w` saves.
+    /// Reload disk node bundles (`node.kdl` / `run.sh` / `README.md`) after explicit `:w` saves.
     ReloadNodeBundles,
     /// Import an external directory containing `node.kdl` + `run.sh` (dragged from Files sidebar) and spawn it!
     ImportNodeFolder {
@@ -311,8 +287,15 @@ pub enum MatrixCommand {
         gx: i32,
         gy: i32,
     },
-    DuplicateFactoryNode {
+    /// Move a node bundle from its current category into another unlocked category.
+    MoveNodeToCategory {
         node_type: String,
+        target_category: String,
+    },
+    /// Copy a configured grid node instance into an unlocked category as a new reusable node bundle.
+    CopyNodeToCategory {
+        node_id: u32,
+        target_category: String,
     },
     ResetFactoryNode {
         node_type: String,
@@ -332,9 +315,12 @@ pub enum MatrixCommand {
         #[serde(default)]
         delete_nodes: bool,
     },
+    ToggleCategoryLock {
+        id: String,
+        locked: bool,
+    },
     Undo,
     Redo,
-    RunPreview,
     WriteScratch {
         #[serde(default)]
         name: Option<String>,
@@ -350,8 +336,6 @@ pub struct PortView {
     pub label: String,
     pub help: String,
     pub connected: bool,
-    /// When false, shown cleanly on hover/drag unless connected (keeps cards compact).
-    pub visible_default: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub field: Option<String>,
 }
@@ -377,12 +361,6 @@ pub struct ControlView {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_when: Option<String>,
     pub help: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RecipeView {
-    pub label: String,
-    pub fields: HashMap<String, Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -461,25 +439,20 @@ pub struct NodeView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub badge: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub hero_value: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub pin_label: Option<String>,
-    pub is_frame: bool,
     pub can_split: bool,
     #[serde(default)]
     pub can_dive: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub taken_lane: Option<String>,
-    #[serde(default)]
-    pub iter_count: usize,
     #[serde(default)]
     pub bypassed: bool,
     #[serde(default)]
-    pub soloed: bool,
+    pub gated: bool,
     #[serde(default)]
     pub locked: bool,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub pre_cords: Vec<String>,
+    #[serde(default)]
+    pub has_error: bool,
+    #[serde(default)]
+    pub has_warning: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub block_cwd: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -495,11 +468,7 @@ pub struct NodeView {
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub extra_flags: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub recipes: Vec<RecipeView>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_bins: Vec<String>,
-    #[serde(default)]
-    pub mock_pick: usize,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]
@@ -514,7 +483,6 @@ pub struct NodeView {
     pub readme_md: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_dir: Option<String>,
-    pub toml_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -526,9 +494,6 @@ pub struct WireView {
     pub to_port: String,
     pub kind: PortKind,
     pub role: WireRole,
-    pub split_fanout: bool,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub badge: Option<String>,
     #[serde(default)]
     pub active: bool,
     #[serde(default)]
@@ -546,12 +511,6 @@ pub struct WireView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct PalettePortHint {
-    pub kind: PortKind,
-    pub label: String,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PaletteNodeView {
     pub node_type: String,
     pub name: String,
@@ -564,10 +523,6 @@ pub struct PaletteNodeView {
     pub ports_in: Vec<PortKind>,
     pub ports_out: Vec<PortKind>,
     #[serde(default)]
-    pub ports_in_info: Vec<PalettePortHint>,
-    #[serde(default)]
-    pub ports_out_info: Vec<PalettePortHint>,
-    #[serde(default)]
     pub ports_in_view: Vec<PortView>,
     #[serde(default)]
     pub ports_out_view: Vec<PortView>,
@@ -577,8 +532,6 @@ pub struct PaletteNodeView {
     pub layout: Vec<LayoutItemView>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_bins: Vec<String>,
-    pub mini_widget: String, // text_toggle | stepper | big_num | file | frame | code
-    pub sample: String,
     #[serde(default)]
     pub resizable: bool,
     #[serde(default)]
@@ -599,7 +552,6 @@ pub struct PaletteNodeView {
     pub readme_md: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_dir: Option<String>,
-    pub toml_source: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -608,6 +560,8 @@ pub struct PaletteCategory {
     pub label: String,
     #[serde(default)]
     pub is_custom: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub nodes: Vec<PaletteNodeView>,
 }
 
@@ -731,16 +685,6 @@ pub struct SubGridView {
     pub node_type: String,
     pub label: String,
     pub lane: String,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub available_lanes: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub taken_lane: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub iter_var: Option<String>,
-    #[serde(default)]
-    pub iter_index: usize,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub iter_items: Vec<String>,
     #[serde(default)]
     pub breadcrumbs: Vec<SubGridCrumb>,
 }
@@ -779,7 +723,7 @@ pub struct GraphView {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub last_run: Option<RunResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub solo_node_id: Option<u32>,
+    pub gate_node_id: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subgrid: Option<SubGridView>,
     #[serde(default)]

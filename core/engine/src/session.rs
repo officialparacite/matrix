@@ -27,16 +27,6 @@ pub struct SubGridFrame {
     pub label: String,
     pub lane: String,
     #[serde(default)]
-    pub available_lanes: Vec<String>,
-    #[serde(default)]
-    pub iter_var: Option<String>,
-    #[serde(default)]
-    pub iter_index: usize,
-    #[serde(default)]
-    pub iter_items: Vec<String>,
-    #[serde(default)]
-    pub taken_lane: Option<String>,
-    #[serde(default)]
     pub extra_vars: Vec<(String, String)>,
     #[serde(default)]
     pub pre_edit_parent: Option<GraphState>,
@@ -80,7 +70,7 @@ impl SessionData {
         self.redo.clear();
     }
 
-    /// Collect active Sub-Grid loop/function/parent context variables (outermost -> innermost)
+    /// Collect active Sub-Grid parent context variables (outermost -> innermost)
     /// for live preview inside nested Sub-Grids.
     pub fn active_context_vars(&self) -> Vec<(String, String)> {
         let mut vars: Vec<(String, String)> = Vec::new();
@@ -90,15 +80,6 @@ impl SessionData {
                     slot.1 = v.clone();
                 } else {
                     vars.push((k.clone(), v.clone()));
-                }
-            }
-            if let Some(ref iv) = frame.iter_var {
-                if let Some(item) = frame.iter_items.get(frame.iter_index) {
-                    if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == iv) {
-                        slot.1 = item.clone();
-                    } else {
-                        vars.push((iv.clone(), item.clone()));
-                    }
                 }
             }
         }
@@ -129,15 +110,33 @@ fn ensure_private_dir(dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn sweep_dir(dir: &Path, max_keep: usize) {
+/// Sweep expired/excess files in `dir`, NEVER touching `.lock` or `.tmp.` files directly
+/// so advisory `flock` mutual exclusion is never broken by unlinking an active lock inode!
+fn sweep_dir(dir: &Path, max_keep: usize, ext: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
     let mut items: Vec<(SystemTime, PathBuf)> = Vec::new();
+    let mut orphan_locks: Vec<PathBuf> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
         if !p.is_file() {
+            continue;
+        }
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if fname.ends_with(".lock") {
+            // Only consider sweeping a `.lock` file if its companion `.json` no longer exists and it's stale!
+            let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
+            if ext == "json" && now.duration_since(mtime).unwrap_or_default() > STALE_AGE {
+                let stem = fname.trim_start_matches('.').trim_end_matches(".lock");
+                if !dir.join(format!("{stem}.json")).exists() {
+                    orphan_locks.push(p);
+                }
+            }
+            continue;
+        }
+        if fname.starts_with('.') || !fname.ends_with(&format!(".{ext}")) {
             continue;
         }
         let mtime = e
@@ -146,14 +145,26 @@ fn sweep_dir(dir: &Path, max_keep: usize) {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         if now.duration_since(mtime).unwrap_or_default() > STALE_AGE {
             let _ = std::fs::remove_file(&p);
+            if ext == "json" {
+                let stem = fname.trim_end_matches(".json");
+                let _ = std::fs::remove_file(dir.join(format!(".{stem}.lock")));
+            }
         } else {
             items.push((mtime, p));
         }
+    }
+    for lock_p in orphan_locks {
+        let _ = std::fs::remove_file(lock_p);
     }
     if items.len() > max_keep {
         items.sort_by_key(|(t, _)| *t);
         let excess = items.len() - max_keep;
         for (_, old) in items.into_iter().take(excess) {
+            if ext == "json" {
+                if let Some(stem) = old.file_stem().and_then(|s| s.to_str()) {
+                    let _ = std::fs::remove_file(dir.join(format!(".{stem}.lock")));
+                }
+            }
             let _ = std::fs::remove_file(old);
         }
     }
@@ -162,6 +173,11 @@ fn sweep_dir(dir: &Path, max_keep: usize) {
 fn session_path(session_id: &str) -> PathBuf {
     let safe = sanitize_slug(session_id, "default");
     sessions_dir().join(format!("{safe}.json"))
+}
+
+fn session_lock_path(session_id: &str) -> PathBuf {
+    let safe = sanitize_slug(session_id, "default");
+    sessions_dir().join(format!(".{safe}.lock"))
 }
 
 /// Exclusive advisory OS file lock per session so concurrent `matrix-core`
@@ -184,8 +200,7 @@ pub fn lock_session(session_id: &str) -> Result<SessionLock, String> {
     use std::os::unix::io::AsRawFd;
     let dir = sessions_dir();
     ensure_private_dir(&dir)?;
-    let safe = sanitize_slug(session_id, "default");
-    let lock_path = dir.join(format!(".{safe}.lock"));
+    let lock_path = session_lock_path(session_id);
     let file = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
@@ -204,13 +219,36 @@ pub fn load_session(session_id: &str) -> Result<SessionData, String> {
     let p = session_path(session_id);
     let raw = std::fs::read_to_string(&p)
         .map_err(|_| format!("session '{}' not found", session_id))?;
-    serde_json::from_str(&raw).map_err(|e| format!("corrupt session JSON: {e}"))
+    let mut sess: SessionData =
+        serde_json::from_str(&raw).map_err(|e| format!("corrupt session JSON: {e}"))?;
+    // Migrate legacy built-in node IDs cleanly on load so saved sessions stay compatible.
+    migrate_graph_node_types(&mut sess.graph);
+    for g in &mut sess.undo {
+        migrate_graph_node_types(g);
+    }
+    for g in &mut sess.redo {
+        migrate_graph_node_types(g);
+    }
+    for fr in &mut sess.subgrid_stack {
+        migrate_graph_node_types(&mut fr.parent_graph);
+        fr.parent_node_type = crate::nodes::canonical_node_type(&fr.parent_node_type).to_string();
+    }
+    Ok(sess)
+}
+
+fn migrate_graph_node_types(g: &mut GraphState) {
+    for n in &mut g.nodes {
+        let canon = crate::nodes::canonical_node_type(&n.node_type);
+        if canon != n.node_type {
+            n.node_type = canon.to_string();
+        }
+    }
 }
 
 pub fn save_session(sess: &SessionData) -> Result<(), String> {
     let dir = sessions_dir();
     ensure_private_dir(&dir)?;
-    sweep_dir(&dir, MAX_SESSIONS);
+    sweep_dir(&dir, MAX_SESSIONS, "json");
     let p = session_path(&sess.session_id);
     let tmp = dir.join(format!(".{}.tmp.{}", sanitize_slug(&sess.session_id, "s"), std::process::id()));
     let body = serde_json::to_vec(sess).map_err(|e| format!("serialize session: {e}"))?;
@@ -221,15 +259,23 @@ pub fn save_session(sess: &SessionData) -> Result<(), String> {
 }
 
 pub fn delete_session(session_id: &str) {
-    let p = session_path(session_id);
-    let _ = std::fs::remove_file(p);
+    if let Ok(sess) = load_session(session_id) {
+        if let Some(sc) = sess.scratch {
+            let sp = PathBuf::from(&sc.path);
+            if sp.starts_with(scratch_dir()) {
+                let _ = std::fs::remove_file(sp);
+            }
+        }
+    }
+    let _ = std::fs::remove_file(session_path(session_id));
+    let _ = std::fs::remove_file(session_lock_path(session_id));
 }
 
-/// Write an executable (`0755`) `.sh` file backed by the current Matrix canvas for top-bar dragging.
+/// Write an executable (`0755`) `.sh` file backed by the current Matrix canvas.
 pub fn write_scratch_script(name_hint: &str, bash: &str) -> Result<ScratchInfo, String> {
     let dir = scratch_dir();
     ensure_private_dir(&dir)?;
-    sweep_dir(&dir, MAX_SCRATCH_FILES);
+    sweep_dir(&dir, MAX_SCRATCH_FILES, "sh");
     let stem = sanitize_slug(name_hint.trim_end_matches(".sh"), "matrix-script");
     let filename = format!("{stem}.sh");
     let target = dir.join(&filename);

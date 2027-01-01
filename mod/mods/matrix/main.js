@@ -656,7 +656,7 @@ export default class MatrixView extends View {
         }
       }
       if (msg.gateNodeId !== undefined) {
-        await this.dispatchCmdAwait({ op: "set_solo", node_id: msg.gateNodeId === null ? null : Number(msg.gateNodeId) }, cx);
+        await this.dispatchCmdAwait({ op: "set_gate", node_id: msg.gateNodeId === null ? null : Number(msg.gateNodeId) }, cx);
       }
       if (msg.newKdl === true) {
         this.openNewKdlMaker(cx);
@@ -1232,7 +1232,7 @@ export default class MatrixView extends View {
       family: palNode.family || "yours",
       effect: palNode.effect || "pure",
       run_sh: palNode.run_sh || "",
-      kdl_source: palNode.kdl_source || palNode.toml_source || "",
+      kdl_source: palNode.kdl_source || "",
       readme_md: palNode.readme_md || "",
     }, { tab: "bash" }, cx);
   }
@@ -1635,16 +1635,8 @@ export default class MatrixView extends View {
     }, cx);
   }
 
-  toggleNodeBypass(nodeId, cx) {
-    this.dispatchCmd({ op: "toggle_bypass", node_id: nodeId }, cx);
-  }
-
-  toggleNodeSolo(nodeId, cx) {
-    this.dispatchCmd({ op: "set_solo", node_id: nodeId ?? null }, cx);
-  }
-
-  promotePreCord(nodeId, varName, cx) {
-    this.dispatchCmd({ op: "promote_pre_cord", node_id: nodeId, var_name: varName }, cx);
+  toggleNodeGate(nodeId, cx) {
+    this.dispatchCmd({ op: "set_gate", node_id: nodeId ?? null }, cx);
   }
 
   diveSubGrid(nodeId, lane, cx) {
@@ -1653,19 +1645,6 @@ export default class MatrixView extends View {
     this.dispatchCmd({ op: "dive_subgrid", node_id: nodeId, lane: lane || null }, cx, () => {
       this.fitView();
     });
-  }
-
-  switchSubGridLane(lane, cx) {
-    if (!lane) return;
-    this.sel = { nodeIds: [], wireIds: [] };
-    this.cancelActiveTextEdit(cx, true);
-    this.dispatchCmd({ op: "switch_subgrid_lane", lane }, cx, () => {
-      this.fitView();
-    });
-  }
-
-  setSubGridIter(index, cx) {
-    this.dispatchCmd({ op: "set_subgrid_iter", index: Math.max(0, Math.floor(Number(index) || 0)) }, cx);
   }
 
   exitSubGrid(toDepth, cx) {
@@ -1683,7 +1662,7 @@ export default class MatrixView extends View {
 
   toggleSelectionMute(cx) {
     const nodes = (this.graph?.nodes || []).filter(
-      n => this.sel.nodeIds.includes(n.id) && n.node_type !== "probe"
+      n => this.sel.nodeIds.includes(n.id) && n.node_type !== "tap"
     );
     if (nodes.length === 0) return;
     const allMuted = nodes.every(n => Boolean(n.bypassed));
@@ -1720,7 +1699,7 @@ export default class MatrixView extends View {
   }
 
   runInMatrix(cx) {
-    const hasMutating = this.graph?.solo_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
+    const hasMutating = this.graph?.gate_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
     if (hasMutating && !this.runHereConfirm) {
       this.runHereConfirm = true;
       this.statusMsg = {
@@ -2357,7 +2336,7 @@ export default class MatrixView extends View {
 
     // Dropped onto empty canvas:
     //   1) If the dropped path is a Matrix node folder (`node.kdl` + `run.sh`), import & spawn it!
-    //   2) Otherwise spawn a fresh `cat` (`read-file`) node pre-filled with the path!
+    //   2) Otherwise spawn a fresh `cat` node pre-filled with the path!
     const gx = target?.gx ?? 18;
     const gy = target?.gy ?? 4;
     try {
@@ -2373,7 +2352,7 @@ export default class MatrixView extends View {
       }
     } catch (_) {}
     const prevIds = new Set((this.graph?.nodes || []).map(n => n.id));
-    const view = await this.dispatchCmdAwait({ op: "drop_node_on_canvas", node_type: "read-file", gx, gy }, cx);
+    const view = await this.dispatchCmdAwait({ op: "drop_node_on_canvas", node_type: "cat", gx, gy }, cx);
     const created = (view?.nodes || []).find(n => !prevIds.has(n.id));
     if (created) {
       this.sel = { nodeIds: [created.id], wireIds: [] };
@@ -2924,14 +2903,14 @@ export default class MatrixView extends View {
       let target = null;
       for (let i = 0; i < nodes.length; i++) {
         const n = nodes[i];
-        if (n.node_type !== "probe" && (n.ports_out || []).some(p => p.id === "out")) {
+        if (n.node_type !== "tap" && (n.ports_out || []).some(p => p.id === "out")) {
           if (!target || n.gx >= target.gx) target = n;
         }
       }
       if (target) {
         this.dispatchCmd({
           op: "drop_node_on_port",
-          node_type: "probe",
+          node_type: "tap",
           target_node: target.id,
           target_port: "out",
           target_side: "out",
@@ -2945,8 +2924,8 @@ export default class MatrixView extends View {
     }
     const c = screenToWorld((this.canvasSize.w || 960) / 2, (this.canvasSize.h || 520) / 2, this.camera);
     const gx = snapGridUnits((c.x - 11 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
-    const gy = snapGridUnits((c.y - 6.5 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
-    this.dispatchCmd({ op: "drop_node_on_canvas", node_type: "probe", gx, gy }, cx);
+    const gy = snapGridUnits((c.y - 6.0 * GRID_UNIT) / GRID_UNIT, this.camera.zoom);
+    this.dispatchCmd({ op: "drop_node_on_canvas", node_type: "tap", gx, gy }, cx);
   }
 
   openQuickAdd(sx, sy, pendingWire, cx) {
@@ -3473,11 +3452,11 @@ export default class MatrixView extends View {
       d.sy = sp.y;
       if (d.moved && sp.y >= 0 && sp.x >= 0) {
         this.autoPanNearEdge(sp, cx);
-        const gwU = d.paletteNode.default_gw || (d.paletteNode.node_type === "probe" ? 22 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" ? 18 : 16);
-        const ghU = d.paletteNode.default_gh || (d.paletteNode.node_type === "probe" ? 13 : d.paletteNode.mini_widget === "frame" || d.paletteNode.node_type === "script" ? 10 : 9);
+        const gwU = d.paletteNode.default_gw || (d.paletteNode.node_type === "tap" ? 22 : d.paletteNode.node_type === "script" ? 18 : 16);
+        const ghU = d.paletteNode.default_gh || (d.paletteNode.node_type === "tap" ? 12 : d.paletteNode.node_type === "script" ? 10 : 8);
         const suppressWire = Boolean(ev?.modifiers?.shift);
-        const pIn = d.paletteNode.ports_in_info?.length ? d.paletteNode.ports_in_info : (d.paletteNode.ports_in || []);
-        const pOut = d.paletteNode.ports_out_info?.length ? d.paletteNode.ports_out_info : (d.paletteNode.ports_out || []);
+        const pIn = d.paletteNode.ports_in_view?.length ? d.paletteNode.ports_in_view : (d.paletteNode.ports_in || []);
+        const pOut = d.paletteNode.ports_out_view?.length ? d.paletteNode.ports_out_view : (d.paletteNode.ports_out || []);
 
         // 1. Bitwig Module-on-Module Flush Docking (with 0.5-cell midpoint hysteresis!)
         d.dockTarget = findModuleDropTarget(this.graph, this.camera, sp.x, sp.y, {
@@ -4320,7 +4299,7 @@ export default class MatrixView extends View {
       }
       if (key === "e" && this.sel.nodeIds.length === 1) {
         const node = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
-        if (node && node.node_type !== "start" && node.node_type !== "out") {
+        if (node && node.node_type !== "in" && node.node_type !== "out") {
           this.openFloatingEditor(node, { tab: "bash" }, cx);
           return;
         }
@@ -4356,13 +4335,13 @@ export default class MatrixView extends View {
       if (key === "s") {
         if (this.sel.nodeIds.length === 1) {
           const target = (this.graph?.nodes || []).find(n => n.id === this.sel.nodeIds[0]);
-          if (target && target.node_type !== "start") {
-            this.toggleNodeSolo(target.id, cx);
+          if (target && target.node_type !== "in") {
+            this.toggleNodeGate(target.id, cx);
             return;
           }
         }
-        if (this.graph?.solo_node_id != null) {
-          this.toggleNodeSolo(null, cx);
+        if (this.graph?.gate_node_id != null) {
+          this.toggleNodeGate(null, cx);
           return;
         }
       }

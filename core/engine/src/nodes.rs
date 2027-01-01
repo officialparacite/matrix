@@ -1,52 +1,52 @@
-//! Declarative `.kdl` (plus legacy `.toml` fallback) node registry for Matrix.
+//! Declarative `.kdl` directory-per-node registry for Matrix.
 //!
-//! Clean-slate starter workshop embeds 3 visible `.kdl` primitives (`cat`, `grep`, `Tap`)
-//! plus 3 internal Law-1 fallback `.kdl` nodes (`command`, `script`, `block`).
-//! Supports nested `layout { row { ... } }` UI Maker trees, inline `bash run=...`
-//! templates, and confined external `bash script="./file.sh"`. Hard-bounded to 256 nodes.
-use crate::kdl_nodes::{
-    generate_fallback_readme, parse_kdl_node_spec, render_matrix_env_stub, synthesize_default_layout,
-};
+//! Embeds 5 visible starter primitives (`in`, `cat`, `grep`, `tap`, `out`) plus 4 internal
+//! Law-1/container nodes (`command`, `script`, `block`, `container`).
+//! Zero Bash lives inside `node.kdl` — all Bash lives in `run.sh`. Hard-bounded to 256 nodes.
+use crate::kdl_nodes::{generate_fallback_readme, parse_kdl_node_spec, render_matrix_env_stub};
 use crate::protocol::{
-    BundlePathsView, ControlView, LayoutItemView, NodeEffect, PaletteCategory, PaletteNodeView,
-    PalettePortHint, PortKind, PortMode, PortSide, PortView,
+    BundlePathsView, ControlView, Diagnostic, LayoutItemView, NodeEffect, PaletteCategory,
+    PaletteNodeView, PortKind, PortMode, PortSide, PortView,
 };
-use crate::quoting::{has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug, split_extra_flags};
+use crate::quoting::{
+    has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug,
+    split_extra_flags,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 pub const MAX_REGISTRY_NODES: usize = 256;
+const MAX_CUSTOM_CATEGORIES: usize = 64;
 
 /// Self-contained factory node bundles: `(id, node.kdl, run.sh, README.md)`.
-/// Zero Bash lives inside `node.kdl` — all Bash lives in `run.sh`!
 const FACTORY_BUNDLES: &[(&str, &str, &str, &str)] = &[
-    // Visible starter primitives (clean-slate workshop + IN/OUT bookends)
+    // Visible starter primitives
     (
-        "start",
-        include_str!("../../../nodes/kdl/start/node.kdl"),
-        include_str!("../../../nodes/kdl/start/run.sh"),
-        include_str!("../../../nodes/kdl/start/README.md"),
+        "in",
+        include_str!("../../../nodes/kdl/in/node.kdl"),
+        include_str!("../../../nodes/kdl/in/run.sh"),
+        include_str!("../../../nodes/kdl/in/README.md"),
     ),
     (
-        "read-file",
-        include_str!("../../../nodes/kdl/read-file/node.kdl"),
-        include_str!("../../../nodes/kdl/read-file/run.sh"),
-        include_str!("../../../nodes/kdl/read-file/README.md"),
+        "cat",
+        include_str!("../../../nodes/kdl/cat/node.kdl"),
+        include_str!("../../../nodes/kdl/cat/run.sh"),
+        include_str!("../../../nodes/kdl/cat/README.md"),
     ),
     (
-        "keep-lines",
-        include_str!("../../../nodes/kdl/keep-lines/node.kdl"),
-        include_str!("../../../nodes/kdl/keep-lines/run.sh"),
-        include_str!("../../../nodes/kdl/keep-lines/README.md"),
+        "grep",
+        include_str!("../../../nodes/kdl/grep/node.kdl"),
+        include_str!("../../../nodes/kdl/grep/run.sh"),
+        include_str!("../../../nodes/kdl/grep/README.md"),
     ),
     (
-        "probe",
-        include_str!("../../../nodes/kdl/probe/node.kdl"),
-        include_str!("../../../nodes/kdl/probe/run.sh"),
-        include_str!("../../../nodes/kdl/probe/README.md"),
+        "tap",
+        include_str!("../../../nodes/kdl/tap/node.kdl"),
+        include_str!("../../../nodes/kdl/tap/run.sh"),
+        include_str!("../../../nodes/kdl/tap/README.md"),
     ),
     (
         "out",
@@ -54,7 +54,7 @@ const FACTORY_BUNDLES: &[(&str, &str, &str, &str)] = &[
         include_str!("../../../nodes/kdl/out/run.sh"),
         include_str!("../../../nodes/kdl/out/README.md"),
     ),
-    // Internal Law-1 lossless fallback & terminal block containers (`visible=#false`)
+    // Internal Law-1 lossless fallback & terminal containers (`visible=#false`)
     (
         "command",
         include_str!("../../../nodes/kdl/command/node.kdl"),
@@ -81,19 +81,33 @@ const FACTORY_BUNDLES: &[(&str, &str, &str, &str)] = &[
     ),
 ];
 
+/// Migrate old built-in IDs from pre-cleanup sessions seamlessly to their real names.
+pub fn canonical_node_type(raw: &str) -> &str {
+    match raw {
+        "read-file" => "cat",
+        "keep-lines" => "grep",
+        "probe" => "tap",
+        "start" => "in",
+        other => other,
+    }
+}
+
 pub fn is_factory_node_id(id: &str) -> bool {
     FACTORY_BUNDLES.iter().any(|&(fid, _, _, _)| fid == id)
 }
 
-pub const BUILTIN_CATEGORIES: &[(&str, &str)] = &[
-    ("io", "I/O"),
-    ("text", "Text"),
-    ("variables", "Variables"),
-    ("conditions", "Conditions"),
-    ("loops", "Loops"),
-    ("files", "Files"),
-    ("shell", "Shell"),
-];
+pub fn is_internal_node_id(id: &str) -> bool {
+    matches!(id, "command" | "script" | "block" | "container")
+}
+
+fn factory_bundle_for(id: &str) -> Option<(&'static str, &'static str, &'static str)> {
+    FACTORY_BUNDLES
+        .iter()
+        .find(|&&(fid, _, _, _)| fid == id)
+        .map(|&(_, kdl, sh, md)| (kdl, sh, md))
+}
+
+pub const BUILTIN_CATEGORIES: &[(&str, &str)] = &[("io", "I/O"), ("text", "Text")];
 
 pub fn is_builtin_family(id: &str) -> bool {
     BUILTIN_CATEGORIES.iter().any(|&(cid, _)| cid == id)
@@ -121,13 +135,9 @@ pub fn sanitize_category_id(raw: &str) -> String {
 pub fn normalize_family(fam: &str) -> String {
     let low = fam.trim().to_ascii_lowercase();
     match low.as_str() {
-        "io" | "sources" => "io".to_string(),
-        "text" | "filters" | "math" => "text".to_string(),
-        "variables" | "vars" => "variables".to_string(),
-        "conditions" | "logic" => "conditions".to_string(),
-        "loops" | "flow" => "loops".to_string(),
-        "files" => "files".to_string(),
-        "shell" | "structure" => "shell".to_string(),
+        "io" => "io".to_string(),
+        "text" => "text".to_string(),
+        "shell" => "shell".to_string(),
         _ => {
             let clean = sanitize_category_id(&low);
             if clean.is_empty() || clean == "all" || clean == "blocks" {
@@ -153,47 +163,76 @@ pub fn title_case_slug(slug: &str) -> String {
         .join(" ")
 }
 
+pub fn matrix_config_dir() -> Option<PathBuf> {
+    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+        if !xdg.is_empty() {
+            return Some(PathBuf::from(xdg).join("matrix"));
+        }
+    }
+    std::env::var("HOME")
+        .ok()
+        .map(|h| PathBuf::from(h).join(".config").join("matrix"))
+}
+
+pub fn user_nodes_dir() -> Option<PathBuf> {
+    matrix_config_dir().map(|d| d.join("nodes"))
+}
+
+pub fn user_categories_path() -> Option<PathBuf> {
+    matrix_config_dir().map(|d| d.join("categories.json"))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CustomCategoryEntry {
     pub id: String,
     pub label: String,
 }
 
-const MAX_CUSTOM_CATEGORIES: usize = 64;
-
-pub fn user_categories_path() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("matrix").join("categories.json"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config").join("matrix").join("categories.json"))
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CategoriesStore {
+    #[serde(default)]
+    pub custom: Vec<CustomCategoryEntry>,
+    #[serde(default)]
+    pub locks: HashMap<String, bool>,
 }
 
-pub fn load_custom_categories() -> Vec<CustomCategoryEntry> {
-    let Some(path) = user_categories_path() else {
-        return vec![CustomCategoryEntry {
+pub fn load_categories_store() -> CategoriesStore {
+    let default_custom = || {
+        vec![CustomCategoryEntry {
             id: "yours".into(),
             label: "Yours".into(),
-        }];
+        }]
+    };
+    let Some(path) = user_categories_path() else {
+        return CategoriesStore {
+            custom: default_custom(),
+            locks: HashMap::new(),
+        };
     };
     if !path.exists() {
-        return vec![CustomCategoryEntry {
-            id: "yours".into(),
-            label: "Yours".into(),
-        }];
+        return CategoriesStore {
+            custom: default_custom(),
+            locks: HashMap::new(),
+        };
     }
     let Ok(raw) = std::fs::read_to_string(&path) else {
-        return Vec::new();
+        return CategoriesStore::default();
     };
-    let Ok(entries) = serde_json::from_str::<Vec<CustomCategoryEntry>>(&raw) else {
-        return Vec::new();
+    // Support both v2 `{ custom, locks }` and v1 `[ { id, label } ]` seamlessly!
+    let mut store = if let Ok(v2) = serde_json::from_str::<CategoriesStore>(&raw) {
+        v2
+    } else if let Ok(v1) = serde_json::from_str::<Vec<CustomCategoryEntry>>(&raw) {
+        CategoriesStore {
+            custom: v1,
+            locks: HashMap::new(),
+        }
+    } else {
+        CategoriesStore::default()
     };
-    let mut seen = std::collections::HashSet::new();
-    let mut out = Vec::new();
-    for e in entries.into_iter().take(MAX_CUSTOM_CATEGORIES) {
+
+    let mut seen = HashSet::new();
+    let mut clean_custom = Vec::new();
+    for e in store.custom.into_iter().take(MAX_CUSTOM_CATEGORIES) {
         let id = sanitize_category_id(&e.id);
         let label = e.label.trim().chars().take(40).collect::<String>();
         if id.is_empty()
@@ -205,22 +244,50 @@ pub fn load_custom_categories() -> Vec<CustomCategoryEntry> {
         {
             continue;
         }
-        out.push(CustomCategoryEntry { id, label });
+        clean_custom.push(CustomCategoryEntry { id, label });
     }
-    out
+    store.custom = clean_custom;
+    store
 }
 
-pub fn save_custom_categories(entries: &[CustomCategoryEntry]) -> Result<(), String> {
+pub fn save_categories_store(store: &CategoriesStore) -> Result<(), String> {
     let path = user_categories_path().ok_or("cannot locate ~/.config/matrix/categories.json")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
     }
-    let bounded: Vec<&CustomCategoryEntry> = entries.iter().take(MAX_CUSTOM_CATEGORIES).collect();
+    let bounded = CategoriesStore {
+        custom: store.custom.iter().take(MAX_CUSTOM_CATEGORIES).cloned().collect(),
+        locks: store.locks.clone(),
+    };
     let json = serde_json::to_string_pretty(&bounded).map_err(|e| e.to_string())?;
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, json).map_err(|e| format!("write categories failed: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("rename categories failed: {e}"))?;
     Ok(())
+}
+
+/// Built-in categories (`io`, `text`) default to locked; custom categories default to unlocked.
+pub fn is_category_locked(id: &str) -> bool {
+    let cid = sanitize_category_id(id);
+    if cid == "all" || cid == "blocks" {
+        return true;
+    }
+    let store = load_categories_store();
+    if let Some(&locked) = store.locks.get(&cid) {
+        return locked;
+    }
+    is_builtin_family(&cid)
+}
+
+pub fn toggle_category_lock(id: &str, locked: bool) -> Result<bool, String> {
+    let cid = sanitize_category_id(id);
+    if cid.is_empty() || cid == "all" || cid == "blocks" {
+        return Err("Cannot change lock on virtual view categories".into());
+    }
+    let mut store = load_categories_store();
+    store.locks.insert(cid, locked);
+    save_categories_store(&store)?;
+    Ok(locked)
 }
 
 pub fn create_custom_category(name: &str) -> Result<CustomCategoryEntry, String> {
@@ -236,19 +303,19 @@ pub fn create_custom_category(name: &str) -> Result<CustomCategoryEntry, String>
     {
         return Err(format!("'{label}' is reserved for a built-in category"));
     }
-    let mut cats = load_custom_categories();
-    if cats.len() >= MAX_CUSTOM_CATEGORIES {
+    let mut store = load_categories_store();
+    if store.custom.len() >= MAX_CUSTOM_CATEGORIES {
         return Err(format!("Maximum {MAX_CUSTOM_CATEGORIES} custom categories reached"));
     }
     let mut id = base_id.clone();
     let mut suffix = 2usize;
-    while cats.iter().any(|c| c.id == id) {
+    while store.custom.iter().any(|c| c.id == id) {
         id = format!("{base_id}-{suffix}");
         suffix += 1;
     }
     let entry = CustomCategoryEntry { id, label };
-    cats.push(entry.clone());
-    save_custom_categories(&cats)?;
+    store.custom.push(entry.clone());
+    save_categories_store(&store)?;
     Ok(entry)
 }
 
@@ -261,19 +328,19 @@ pub fn rename_custom_category(id: &str, new_name: &str) -> Result<CustomCategory
     if label.is_empty() {
         return Err("Category name cannot be empty".into());
     }
-    let mut cats = load_custom_categories();
-    if let Some(existing) = cats.iter_mut().find(|c| c.id == cid) {
+    let mut store = load_categories_store();
+    if let Some(existing) = store.custom.iter_mut().find(|c| c.id == cid) {
         existing.label = label.clone();
     } else {
-        if cats.len() >= MAX_CUSTOM_CATEGORIES {
+        if store.custom.len() >= MAX_CUSTOM_CATEGORIES {
             return Err(format!("Maximum {MAX_CUSTOM_CATEGORIES} custom categories reached"));
         }
-        cats.push(CustomCategoryEntry {
+        store.custom.push(CustomCategoryEntry {
             id: cid.clone(),
             label: label.clone(),
         });
     }
-    save_custom_categories(&cats)?;
+    save_categories_store(&store)?;
     Ok(CustomCategoryEntry { id: cid, label })
 }
 
@@ -287,6 +354,9 @@ pub fn delete_custom_category(
     if cid.is_empty() || is_builtin_family(&cid) || cid == "all" || cid == "blocks" {
         return Err("Only custom categories can be deleted".into());
     }
+    if is_category_locked(&cid) {
+        return Err(format!("Category '{cid}' is locked — unlock it first to delete"));
+    }
     let members: Vec<String> = reg
         .all()
         .filter(|r| r.spec.visible && r.spec.family == cid && !r.has_factory_default)
@@ -299,11 +369,12 @@ pub fn delete_custom_category(
         ));
     }
     for mid in members {
-        let _ = delete_user_node(&mid, project_cwd);
+        delete_user_node(&mid, project_cwd, reg)?;
     }
-    let mut cats = load_custom_categories();
-    cats.retain(|c| c.id != cid);
-    save_custom_categories(&cats)?;
+    let mut store = load_categories_store();
+    store.custom.retain(|c| c.id != cid);
+    store.locks.remove(&cid);
+    save_categories_store(&store)?;
     Ok(())
 }
 
@@ -317,8 +388,6 @@ pub fn port_display_label(id: &str) -> String {
         other => other.strip_prefix("arg:").unwrap_or(other).to_string(),
     }
 }
-
-pub const CATEGORY_GRID: &[(&str, &str)] = BUILTIN_CATEGORIES;
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct PortSpec {
@@ -343,15 +412,7 @@ pub struct BashSpec {
     #[serde(default)]
     pub run: Option<String>,
     #[serde(default)]
-    pub script: Option<String>,
-    #[serde(default)]
-    pub pass: Option<String>, // "env" | "args"
-    #[serde(default)]
-    pub args: Vec<String>,
-    #[serde(default)]
     pub end_of_options: Option<String>,
-    #[serde(default)]
-    pub arithmetic: bool,
 }
 
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
@@ -376,7 +437,7 @@ pub struct ControlSpec {
     #[serde(default)]
     pub flag: Option<String>,
     #[serde(default)]
-    pub default: Option<toml::Value>,
+    pub default: Option<Value>,
     #[serde(default)]
     pub min: Option<i64>,
     #[serde(default)]
@@ -395,21 +456,12 @@ pub struct ControlSpec {
     pub help: String,
 }
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
-pub struct RecipeSpec {
-    pub label: String,
-    #[serde(default)]
-    pub fields: HashMap<String, toml::Value>,
-}
-
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct UiSpec {
     #[serde(default)]
     pub badge: Option<String>,
     #[serde(default)]
     pub display: Option<String>,
-    #[serde(default)]
-    pub frame: bool,
     #[serde(default)]
     pub resizable: bool,
     #[serde(default)]
@@ -420,8 +472,6 @@ pub struct UiSpec {
     pub layout: Vec<LayoutItemView>,
     #[serde(default, rename = "control")]
     pub controls: Vec<ControlSpec>,
-    #[serde(default, rename = "recipe")]
-    pub recipes: Vec<RecipeSpec>,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -475,10 +525,7 @@ pub enum RunShParsed {
         end_of_options: Option<String>,
     },
     /// Arbitrary custom Bash script -> compiles to subshell-isolated `_mx_<slug>() ( ... )`!
-    Script {
-        func_name: String,
-        body: String,
-    },
+    Script { func_name: String, body: String },
 }
 
 /// Parse a bundle's `run.sh` into either an inline 1-liner template or a scoped subshell function body.
@@ -514,7 +561,6 @@ pub fn parse_run_sh(node_id: &str, raw: &str) -> RunShParsed {
             .filter(|l| !l.is_empty() && !l.starts_with('#'))
             .collect::<Vec<_>>()
             .join(" ");
-        // Normalize `${field}` -> `{field}` for our safe quoting template renderer.
         let mut normalized = String::with_capacity(tmpl.len());
         let bytes = tmpl.as_bytes();
         let mut i = 0;
@@ -541,7 +587,6 @@ pub fn parse_run_sh(node_id: &str, raw: &str) -> RunShParsed {
         };
     }
 
-    // Trim leading/trailing blank lines for clean function body output
     while code_lines.first().map(|l| l.trim().is_empty()).unwrap_or(false) {
         code_lines.remove(0);
     }
@@ -558,42 +603,6 @@ pub fn parse_run_sh(node_id: &str, raw: &str) -> RunShParsed {
     RunShParsed::Script { func_name, body }
 }
 
-/// Synthesize a clean `run.sh` representation for legacy flat `.kdl`/`.toml` files that used inline `bash run=...`.
-fn synthesize_run_sh_from_spec(spec: &NodeFileSpec) -> String {
-    if let Some(ref run) = spec.bash.run {
-        let mut out = String::from("#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\n# matrix: inline\n");
-        if let Some(ref eoo) = spec.bash.end_of_options {
-            out.push_str(&format!("# matrix: end-of-options={eoo}\n"));
-        }
-        // Turn `{field}` -> `${field}` for valid Bash!
-        let mut bash_line = String::with_capacity(run.len() + 16);
-        let mut rest = run.as_str();
-        while let Some(o) = rest.find('{') {
-            bash_line.push_str(&rest[..o]);
-            let after = &rest[o + 1..];
-            if let Some(cl) = after.find('}') {
-                let slot = &after[..cl];
-                if spec.ui.controls.iter().any(|c| c.field == slot) {
-                    bash_line.push_str(&format!("${{{slot}}}"));
-                } else {
-                    bash_line.push('{');
-                    bash_line.push_str(slot);
-                    bash_line.push('}');
-                }
-                rest = &after[cl + 1..];
-            } else {
-                bash_line.push('{');
-                rest = after;
-            }
-        }
-        bash_line.push_str(rest);
-        out.push_str(&bash_line);
-        out.push('\n');
-        return out;
-    }
-    "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n".to_string()
-}
-
 #[derive(Debug, Clone)]
 pub struct RegisteredNode {
     pub spec: NodeFileSpec,
@@ -602,7 +611,6 @@ pub struct RegisteredNode {
     pub run_parsed: Option<RunShParsed>,
     pub readme_md: String,
     pub has_custom_readme: bool,
-    pub is_kdl: bool,
     pub is_user: bool,
     pub has_factory_default: bool,
     pub is_factory_override: bool,
@@ -614,6 +622,7 @@ pub struct RegisteredNode {
 pub struct NodeRegistry {
     nodes: BTreeMap<String, RegisteredNode>,
     order: Vec<String>,
+    pub load_problems: Vec<Diagnostic>,
 }
 
 impl NodeRegistry {
@@ -621,21 +630,15 @@ impl NodeRegistry {
         let mut reg = Self {
             nodes: BTreeMap::new(),
             order: Vec::new(),
+            load_problems: Vec::new(),
         };
         for &(_id, raw_kdl, raw_sh, raw_md) in FACTORY_BUNDLES {
             if let Ok(mut spec) = parse_kdl_node_spec(raw_kdl) {
-                spec.family = normalize_family(&spec.family).to_string();
-                if spec.ui.layout.is_empty() {
-                    spec.ui.layout = synthesize_default_layout(&spec);
-                }
+                spec.family = normalize_family(&spec.family);
                 let parsed_sh = parse_run_sh(&spec.id, raw_sh);
                 if let RunShParsed::Inline { ref template, ref end_of_options } = parsed_sh {
-                    if spec.bash.run.is_none() {
-                        spec.bash.run = Some(template.clone());
-                    }
-                    if spec.bash.end_of_options.is_none() {
-                        spec.bash.end_of_options = end_of_options.clone();
-                    }
+                    spec.bash.run = Some(template.clone());
+                    spec.bash.end_of_options = end_of_options.clone();
                 }
                 let readme = if raw_md.trim().is_empty() {
                     generate_fallback_readme(&spec)
@@ -649,7 +652,6 @@ impl NodeRegistry {
                     run_parsed: Some(parsed_sh),
                     readme_md: readme,
                     has_custom_readme: !raw_md.trim().is_empty(),
-                    is_kdl: true,
                     is_user: false,
                     has_factory_default: true,
                     is_factory_override: false,
@@ -685,8 +687,6 @@ impl NodeRegistry {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
-        let mut toml_files: Vec<PathBuf> = Vec::new();
-        let mut kdl_files: Vec<PathBuf> = Vec::new();
         let mut bundle_dirs: Vec<PathBuf> = Vec::new();
         for e in entries.flatten() {
             let p = e.path();
@@ -697,87 +697,132 @@ impl NodeRegistry {
             {
                 continue;
             }
-            if p.is_dir() {
-                if p.join("node.kdl").is_file() {
-                    bundle_dirs.push(p);
-                }
-                continue;
-            }
-            match p.extension().and_then(|s| s.to_str()) {
-                Some("kdl") => kdl_files.push(p),
-                Some("toml") => toml_files.push(p),
-                _ => {}
+            if p.is_dir() && p.join("node.kdl").is_file() {
+                bundle_dirs.push(p);
             }
         }
-        toml_files.sort();
-        kdl_files.sort();
         bundle_dirs.sort();
-        // 1. Legacy flat `.toml` and `.kdl` files first
-        for (p, is_kdl) in toml_files
-            .into_iter()
-            .map(|p| (p, false))
-            .chain(kdl_files.into_iter().map(|p| (p, true)))
-            .take(MAX_REGISTRY_NODES)
-        {
-            let Ok(raw) = std::fs::read_to_string(&p) else {
-                continue;
-            };
-            if raw.len() > 64 * 1024 {
-                continue;
-            }
-            if let Ok(mut spec) = parse_and_validate_spec(&raw, Some(dir)) {
-                spec.family = normalize_family(&spec.family).to_string();
-                if spec.ui.layout.is_empty() {
-                    spec.ui.layout = synthesize_default_layout(&spec);
-                }
-                let run_sh = synthesize_run_sh_from_spec(&spec);
-                let parsed_sh = parse_run_sh(&spec.id, &run_sh);
-                let readme = generate_fallback_readme(&spec);
-                let is_fac = is_factory_node_id(&spec.id);
-                self.insert(RegisteredNode {
-                    spec,
-                    source: raw,
-                    run_sh,
-                    run_parsed: Some(parsed_sh),
-                    readme_md: readme,
-                    has_custom_readme: false,
-                    is_kdl,
-                    is_user: !is_fac,
-                    has_factory_default: is_fac,
-                    is_factory_override: is_fac,
-                    base_dir: Some(dir.to_path_buf()),
-                    bundle_dir: None,
-                });
-            }
-        }
-        // 2. Directory-per-node bundles (`<id>/node.kdl` + `run.sh` + optional `README.md`) always win!
+
         for bdir in bundle_dirs.into_iter().take(MAX_REGISTRY_NODES) {
+            let folder_name = bdir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("node")
+                .to_string();
             let kdl_path = bdir.join("node.kdl");
             let sh_path = bdir.join("run.sh");
             let Ok(raw_kdl) = std::fs::read_to_string(&kdl_path) else {
                 continue;
             };
             if raw_kdl.len() > 64 * 1024 {
+                self.load_problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("{folder_name}/node.kdl exceeds 64 KiB limit"),
+                    node_id: None,
+                    help: None,
+                });
                 continue;
             }
-            let raw_sh = std::fs::read_to_string(&sh_path).ok().filter(|s| s.len() <= 64 * 1024);
-            let has_run_sh = raw_sh.is_some();
-            let Ok(mut spec) = parse_and_validate_spec_ext(&raw_kdl, Some(&bdir), has_run_sh) else {
-                continue;
+            let mut spec = match parse_and_validate_spec(&raw_kdl) {
+                Ok(sp) => sp,
+                Err(err) => {
+                    self.load_problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: format!("{folder_name}/node.kdl: {err}"),
+                        node_id: None,
+                        help: Some(kdl_path.to_string_lossy().to_string()),
+                    });
+                    continue;
+                }
             };
-            spec.family = normalize_family(&spec.family).to_string();
-            if spec.ui.layout.is_empty() {
-                spec.ui.layout = synthesize_default_layout(&spec);
+            spec.family = normalize_family(&spec.family);
+
+            let run_sh = match std::fs::read_to_string(&sh_path) {
+                Ok(s) if s.len() <= 64 * 1024 => s,
+                Ok(_) => {
+                    self.load_problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: format!("{folder_name}/run.sh exceeds 64 KiB limit"),
+                        node_id: None,
+                        help: None,
+                    });
+                    continue;
+                }
+                Err(_) => {
+                    "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"
+                        .to_string()
+                }
+            };
+
+            // Canonicalize legacy pre-rename built-in IDs (`read-file` -> `cat`, etc.) so old
+            // materialized folders never create duplicate cards in I/O or Text!
+            let raw_id = spec.id.clone();
+            let canon_id = canonical_node_type(&raw_id).to_string();
+            if canon_id != raw_id {
+                if folder_name == raw_id {
+                    if let Some((_, fsh, _)) = factory_bundle_for(&canon_id) {
+                        if run_sh.trim() == fsh.trim() {
+                            // Unmodified legacy auto-materialized copy from pre-rename build — skip cleanly!
+                            continue;
+                        }
+                    }
+                }
+                spec.id = canon_id;
             }
-            let run_sh = raw_sh.unwrap_or_else(|| synthesize_run_sh_from_spec(&spec));
+
+            // Prevent silent duplicate-ID hijacking!
+            // A disk folder may override a built-in factory node ONLY when its folder name matches that built-in ID
+            // (e.g., `~/.config/matrix/nodes/cat/node.kdl` declaring `node "cat"`).
+            // Any other duplicate ID (two user folders declaring the same ID, or `my-node/` declaring `node "cat"`)
+            // is rejected with a clear warning instead of silently hijacking the existing node!
+            if let Some(existing) = self.nodes.get(&spec.id) {
+                let is_matching_factory_override = existing.has_factory_default
+                    && existing.bundle_dir.is_none()
+                    && (folder_name == spec.id || canonical_node_type(&folder_name) == spec.id);
+                let is_project_override_of_user = existing
+                    .bundle_dir
+                    .as_ref()
+                    .map(|p| p.parent() != Some(dir))
+                    .unwrap_or(false)
+                    && folder_name == spec.id;
+                if !is_matching_factory_override && !is_project_override_of_user {
+                    let owner_hint = existing
+                        .bundle_dir
+                        .as_ref()
+                        .and_then(|p| p.file_name())
+                        .and_then(|s| s.to_str())
+                        .map(|f| format!("folder '{f}'"))
+                        .unwrap_or_else(|| format!("category '{}'", existing.spec.family));
+                    self.load_problems.push(Diagnostic {
+                        severity: "warn".into(),
+                        message: format!(
+                            "Duplicate node '{}' in {folder_name}/node.kdl (already defined in {owner_hint}) — rename `node \"...\"` to a unique name",
+                            spec.id
+                        ),
+                        node_id: None,
+                        help: Some(kdl_path.to_string_lossy().to_string()),
+                    });
+                    continue;
+                }
+            }
+
+            if is_internal_node_id(&spec.id) {
+                self.load_problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: format!(
+                        "Reserved internal node ID '{}' in {folder_name}/node.kdl — choose another name",
+                        spec.id
+                    ),
+                    node_id: None,
+                    help: Some(kdl_path.to_string_lossy().to_string()),
+                });
+                continue;
+            }
+
             let parsed_sh = parse_run_sh(&spec.id, &run_sh);
             if let RunShParsed::Inline { ref template, ref end_of_options } = parsed_sh {
-                if spec.bash.run.is_none() {
-                    spec.bash.run = Some(template.clone());
-                }
-                if spec.bash.end_of_options.is_none() {
-                    spec.bash.end_of_options = end_of_options.clone();
-                }
+                spec.bash.run = Some(template.clone());
+                spec.bash.end_of_options = end_of_options.clone();
             }
             let custom_md = std::fs::read_to_string(bdir.join("README.md"))
                 .ok()
@@ -785,6 +830,12 @@ impl NodeRegistry {
             let has_custom_readme = custom_md.is_some();
             let readme_md = custom_md.unwrap_or_else(|| generate_fallback_readme(&spec));
             let is_fac = is_factory_node_id(&spec.id);
+            let is_override = if let Some((fkdl, fsh, _)) = factory_bundle_for(&spec.id) {
+                raw_kdl.trim() != fkdl.trim() || run_sh.trim() != fsh.trim()
+            } else {
+                false
+            };
+
             self.insert(RegisteredNode {
                 spec,
                 source: raw_kdl,
@@ -792,10 +843,9 @@ impl NodeRegistry {
                 run_parsed: Some(parsed_sh),
                 readme_md,
                 has_custom_readme,
-                is_kdl: true,
                 is_user: !is_fac,
                 has_factory_default: is_fac,
-                is_factory_override: is_fac,
+                is_factory_override: is_override,
                 base_dir: Some(dir.to_path_buf()),
                 bundle_dir: Some(bdir),
             });
@@ -803,15 +853,54 @@ impl NodeRegistry {
     }
 
     pub fn get(&self, id: &str) -> Option<&RegisteredNode> {
-        self.nodes.get(id)
+        self.nodes.get(canonical_node_type(id))
     }
 
     pub fn all(&self) -> impl Iterator<Item = &RegisteredNode> {
         self.order.iter().filter_map(|id| self.nodes.get(id))
     }
 
-    /// Resolve how a receiving input port consumes an incoming wire when compiling to Bash.
-    /// Defaults cleanly by PortKind / control widget so every existing `.toml` remains compatible.
+    /// Refresh `.matrix_env.sh` & validate `run.sh` syntax via `shfmt` for all loaded disk bundles.
+    pub fn validate_and_refresh_bundles(&mut self) {
+        let ids: Vec<String> = self.order.clone();
+        for id in ids {
+            let Some(item) = self.nodes.get(&id).cloned() else {
+                continue;
+            };
+            let Some(ref bdir) = item.bundle_dir else {
+                continue;
+            };
+            let folder_name = bdir
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&id)
+                .to_string();
+            // Refresh `.matrix_env.sh` whenever controls changed in `node.kdl`
+            let env_stub = render_matrix_env_stub(&item.spec);
+            let env_path = bdir.join(".matrix_env.sh");
+            if std::fs::read_to_string(&env_path).ok().as_deref() != Some(env_stub.as_str()) {
+                let _ = write_atomic_file(bdir, ".matrix_env.sh", &env_stub, false);
+            }
+            // Validate `run.sh` syntax via `shfmt` so broken Bash reports immediately!
+            let check_res = match &item.run_parsed {
+                Some(RunShParsed::Inline { .. }) => {
+                    let defs = self.default_fields(&id);
+                    let sample = self.render_bash(&id, &defs, &HashMap::new());
+                    crate::shfmt::check_bash_syntax(&sample)
+                }
+                _ => crate::shfmt::check_bash_syntax(&item.run_sh),
+            };
+            if let Err(err) = check_res {
+                self.load_problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("{folder_name}/run.sh syntax error: {err}"),
+                    node_id: None,
+                    help: Some(bdir.join("run.sh").to_string_lossy().to_string()),
+                });
+            }
+        }
+    }
+
     pub fn input_port_mode(&self, node_type: &str, port_id: &str) -> PortMode {
         let Some(r) = self.get(node_type) else {
             return if port_id.starts_with("arg:") { PortMode::Arg } else { PortMode::Stdin };
@@ -841,63 +930,18 @@ impl NodeRegistry {
         }
     }
 
-    /// True when a node's `[bash]` template already evaluates inside Bash `$(( ... ))` or `(( ... ))`.
-    pub fn is_arithmetic_node(&self, node_type: &str) -> bool {
-        self.get(node_type).map(|r| r.spec.bash.arithmetic).unwrap_or(false)
-    }
-
-    /// True when a node wraps a CLI command and exposes the universal `Extra flags` escape hatch.
     pub fn supports_extra_flags(&self, node_type: &str) -> bool {
-        if matches!(
-            node_type,
-            "start"
-                | "out"
-                | "script"
-                | "command"
-                | "block"
-                | "probe"
-                | "set-var"
-                | "math"
-                | "compare"
-                | "and-then"
-                | "or-else"
-                | "if-cond"
-                | "for-each"
-                | "while-lines"
-                | "func-def"
-                | "write-file"
-        ) {
+        let canon = canonical_node_type(node_type);
+        if matches!(canon, "in" | "out" | "tap" | "script" | "command" | "block" | "container") {
             return false;
         }
-        self.get(node_type)
-            .map(|r| r.spec.bash.run.is_some() && !r.spec.bash.arithmetic && !r.spec.ui.frame)
+        self.get(canon)
+            .map(|r| r.spec.bash.run.is_some())
             .unwrap_or(false)
     }
 
     /// Primary CLI executable name for `--help` flag suggestions (strictly validated).
     pub fn primary_binary(&self, node_type: &str) -> Option<String> {
-        let mapped = match node_type {
-            "read-file" => Some("cat"),
-            "print" => Some("echo"),
-            "save-copy" => Some("tee"),
-            "fzf" => Some("fzf"),
-            "curl" => Some("curl"),
-            "keep-lines" => Some("grep"),
-            "replace-text" => Some("sed"),
-            "awk" => Some("awk"),
-            "jq" => Some("jq"),
-            "cut-cols" => Some("cut"),
-            "sort-lines" => Some("sort"),
-            "take-lines" => Some("head"),
-            "tail-lines" => Some("tail"),
-            "count-lines" => Some("wc"),
-            "find-files" => Some("find"),
-            "make-dir" => Some("mkdir"),
-            _ => None,
-        };
-        if let Some(b) = mapped {
-            return Some(b.to_string());
-        }
         let r = self.get(node_type)?;
         let run = r.spec.bash.run.as_deref()?;
         let first = run.split_whitespace().next()?;
@@ -917,7 +961,7 @@ impl NodeRegistry {
         if let Some(reg) = self.get(node_type) {
             for c in &reg.spec.ui.controls {
                 let v = match &c.default {
-                    Some(tv) => toml_to_json(tv),
+                    Some(v) => v.clone(),
                     None => match c.widget.as_str() {
                         "switch" => Value::Bool(false),
                         "stepper" => Value::Number(1.into()),
@@ -931,7 +975,7 @@ impl NodeRegistry {
     }
 
     /// If a node is backed by a multi-line / custom `run.sh` script (not `# matrix: inline`),
-    /// returns `(func_name, subshell_fn_definition)` so `BashEmitter` can hoist it ONCE at top!
+    /// returns `(func_name, subshell_fn_definition)` so `BashEmitter` can hoist it ONCE at top.
     pub fn script_func_def(&self, node_type: &str) -> Option<(String, String)> {
         let reg = self.get(node_type)?;
         if let Some(RunShParsed::Script { ref func_name, ref body }) = reg.run_parsed {
@@ -941,9 +985,6 @@ impl NodeRegistry {
         None
     }
 
-    /// Render a node's bash command given field values and any wired scalar arg substitutions.
-    /// When `hoisted_script` is true, custom `run.sh` nodes emit only `VAR='val' _mx_<slug>`
-    /// (assuming the caller hoisted `_mx_<slug>() ( ... )` once at script top).
     pub fn render_bash_with_mode(
         &self,
         node_type: &str,
@@ -987,7 +1028,8 @@ impl NodeRegistry {
         fields: &HashMap<String, Value>,
         wired_args: &HashMap<String, String>,
     ) -> String {
-        let Some(reg) = self.get(node_type) else {
+        let canon = canonical_node_type(node_type);
+        let Some(reg) = self.get(canon) else {
             return fields
                 .get("raw")
                 .or_else(|| fields.get("code"))
@@ -997,15 +1039,15 @@ impl NodeRegistry {
         };
         let spec = &reg.spec;
 
-        if node_type == "script" {
+        if canon == "script" {
             let code = fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
             return if code.is_empty() { ":".to_string() } else { code.to_string() };
         }
-        if node_type == "command" {
+        if canon == "command" {
             let raw = fields.get("raw").and_then(|v| v.as_str()).unwrap_or("").trim();
             return if raw.is_empty() { "true".to_string() } else { raw.to_string() };
         }
-        if node_type == "block" {
+        if canon == "block" {
             let code = fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
             let body = if code.is_empty() { ":" } else { code };
             let wrap_cwd = fields.get("wrap_cwd").and_then(|v| v.as_bool()).unwrap_or(false);
@@ -1018,355 +1060,10 @@ impl NodeRegistry {
                 let clean = body.trim_end_matches(';').trim();
                 return format!("{{ {clean}; }}");
             }
-            // Isolated subshell (default for multi-statement blocks; clean bare command for simple pipelines)
             if body.contains('\n') || body.contains(';') || body.contains("&&") || body.contains("||") {
                 return format!("( {body} )");
             }
             return body.to_string();
-        }
-        if node_type == "func-def" && !reg.is_factory_override {
-            let name_raw = fields
-                .get("name")
-                .and_then(|v| v.as_str())
-                .unwrap_or("process")
-                .trim();
-            let name = if is_valid_ident(name_raw) { name_raw } else { "process" };
-            let body_raw = fields
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("echo \"$1\"")
-                .trim();
-            let body = if body_raw.is_empty() { ":" } else { body_raw };
-            if body.contains('\n') {
-                return format!("{name}() {{\n{}\n}}", indent_multiline(body));
-            }
-            let clean = body.trim_end_matches(';').trim();
-            let clean = if clean.is_empty() { ":" } else { clean };
-            return format!("{name}() {{ {clean}; }}");
-        }
-        if node_type == "print" && !reg.is_factory_override {
-            let no_nl = fields.get("no_newline").and_then(|v| v.as_bool()).unwrap_or(false);
-            let extra = extra_flags_str(fields);
-            let text_expr = if let Some(w) = wired_args.get("text") {
-                w.clone()
-            } else {
-                let raw_t = fields.get("text").and_then(|v| v.as_str()).unwrap_or("");
-                if raw_t.contains('$') {
-                    double_quote_interpolated(raw_t)
-                } else {
-                    quote_arg(raw_t)
-                }
-            };
-            let mut parts = vec!["echo".to_string()];
-            if !extra.is_empty() {
-                parts.push(extra);
-            }
-            if no_nl {
-                parts.push("-n".to_string());
-            }
-            parts.push(text_expr);
-            return parts.join(" ");
-        }
-        if node_type == "for-each" {
-            let var = fields.get("var").and_then(|v| v.as_str()).unwrap_or("f");
-            let var = if is_valid_ident(var) { var } else { "f" };
-            let pat = fields.get("pattern").and_then(|v| v.as_str()).unwrap_or("*.log").trim();
-            let body_raw = fields
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("echo \"$f\"")
-                .trim();
-            let body = if body_raw.is_empty() { ":" } else { body_raw };
-            let is_glob = wired_args.contains_key("items")
-                || pat.contains('*')
-                || pat.contains('?')
-                || pat.contains('[');
-            let items_expr = if let Some(w) = wired_args.get("items") {
-                w.clone()
-            } else if is_glob {
-                quote_glob(pat)
-            } else {
-                let words: Vec<String> = pat.split_whitespace().map(quote_arg).collect();
-                if words.is_empty() {
-                    "''".to_string()
-                } else {
-                    words.join(" ")
-                }
-            };
-            if body.contains('\n') {
-                let guard = if is_glob {
-                    format!("  [ -e \"${var}\" ] || continue\n")
-                } else {
-                    String::new()
-                };
-                return format!(
-                    "for {var} in {items_expr}; do\n{guard}{}\ndone",
-                    indent_multiline(body)
-                );
-            }
-            let clean = body.trim_end_matches(';').trim();
-            let clean = if clean.is_empty() { ":" } else { clean };
-            return if is_glob {
-                format!("for {var} in {items_expr}; do [ -e \"${var}\" ] || continue; {clean}; done")
-            } else {
-                format!("for {var} in {items_expr}; do {clean}; done")
-            };
-        }
-        if node_type == "while-lines" {
-            let var = fields.get("var").and_then(|v| v.as_str()).unwrap_or("line");
-            let var = if is_valid_ident(var) { var } else { "line" };
-            let body_raw = fields
-                .get("body")
-                .and_then(|v| v.as_str())
-                .unwrap_or("echo \"$line\"")
-                .trim();
-            let body = if body_raw.is_empty() { ":" } else { body_raw };
-            if body.contains('\n') {
-                return format!(
-                    "while IFS= read -r {var}; do\n{}\ndone",
-                    indent_multiline(body)
-                );
-            }
-            let clean = body.trim_end_matches(';').trim();
-            let clean = if clean.is_empty() { ":" } else { clean };
-            return format!("while IFS= read -r {var}; do {clean}; done");
-        }
-        if node_type == "set-var" && !reg.is_factory_override {
-            let name_raw = fields.get("name").and_then(|v| v.as_str()).unwrap_or("VAR").trim();
-            let name = if is_valid_ident(name_raw) { name_raw } else { "VAR" };
-            let exported = fields.get("exported").and_then(|v| v.as_bool()).unwrap_or(false);
-            let literal = fields.get("literal").and_then(|v| v.as_bool()).unwrap_or(false);
-            let val_expr = if let Some(w) = wired_args.get("value") {
-                w.clone()
-            } else {
-                let raw_val = fields.get("value").and_then(|v| v.as_str()).unwrap_or("");
-                if literal {
-                    quote_arg(raw_val)
-                } else if raw_val.starts_with("$(")
-                    || (raw_val.starts_with('"') && raw_val.ends_with('"') && raw_val.len() >= 2 && raw_val.contains('$'))
-                {
-                    raw_val.to_string()
-                } else if raw_val.contains('$') {
-                    // Formatted / interpolated Bash string: auto-double-quote so `$VAR`, `${VAR}`, `$(cmd)` expand cleanly!
-                    let mut escaped = String::with_capacity(raw_val.len() + 4);
-                    let mut prev_bs = false;
-                    for ch in raw_val.chars() {
-                        if ch == '"' && !prev_bs {
-                            escaped.push('\\');
-                        }
-                        escaped.push(ch);
-                        prev_bs = ch == '\\' && !prev_bs;
-                    }
-                    format!("\"{escaped}\"")
-                } else {
-                    quote_arg(raw_val)
-                }
-            };
-            return if exported {
-                format!("export {name}={val_expr}")
-            } else {
-                format!("{name}={val_expr}")
-            };
-        }
-        if node_type == "if-cond" && !reg.is_factory_override {
-            let cond = fields.get("cond").and_then(|v| v.as_str()).unwrap_or("[ -f app.log ]").trim();
-            let cond = if cond.is_empty() { "true" } else { cond };
-            let then_raw = fields.get("then_body").and_then(|v| v.as_str()).unwrap_or("true").trim();
-            let then_b = if then_raw.is_empty() { ":" } else { then_raw };
-            let else_b = fields.get("else_body").and_then(|v| v.as_str()).unwrap_or("").trim();
-            if then_b.contains('\n') || else_b.contains('\n') {
-                return if else_b.is_empty() {
-                    format!("if {cond}; then\n{}\nfi", indent_multiline(then_b))
-                } else {
-                    format!(
-                        "if {cond}; then\n{}\nelse\n{}\nfi",
-                        indent_multiline(then_b),
-                        indent_multiline(else_b)
-                    )
-                };
-            }
-            let then_one = then_b.trim_end_matches(';').trim();
-            let then_one = if then_one.is_empty() { ":" } else { then_one };
-            let else_one = else_b.trim_end_matches(';').trim();
-            return if else_one.is_empty() {
-                format!("if {cond}; then {then_one}; fi")
-            } else {
-                format!("if {cond}; then {then_one}; else {else_one}; fi")
-            };
-        }
-        if node_type == "replace-text" && !reg.is_factory_override {
-            let find = wired_args
-                .get("find")
-                .cloned()
-                .unwrap_or_else(|| fields.get("find").and_then(|v| v.as_str()).unwrap_or("").to_string());
-            let repl = wired_args
-                .get("replace")
-                .cloned()
-                .unwrap_or_else(|| fields.get("replace").and_then(|v| v.as_str()).unwrap_or("").to_string());
-            let all = fields.get("all").and_then(|v| v.as_bool()).unwrap_or(true);
-            let delim = if find.contains('/') || repl.contains('/') { '|' } else { '/' };
-            let gflag = if all { "g" } else { "" };
-            let expr = format!("s{delim}{find}{delim}{repl}{delim}{gflag}");
-            let extra = extra_flags_str(fields);
-            return if extra.is_empty() {
-                format!("sed {}", quote_arg(&expr))
-            } else {
-                format!("sed {extra} {}", quote_arg(&expr))
-            };
-        }
-        if node_type == "find-files" && !reg.is_factory_override {
-            let dir = wired_args
-                .get("dir")
-                .cloned()
-                .unwrap_or_else(|| {
-                    let d = fields.get("dir").and_then(|v| v.as_str()).unwrap_or(".").trim();
-                    quote_arg(if d.is_empty() { "." } else { d })
-                });
-            let pat = wired_args
-                .get("pattern")
-                .cloned()
-                .unwrap_or_else(|| {
-                    let p = fields.get("pattern").and_then(|v| v.as_str()).unwrap_or("*");
-                    quote_arg(p)
-                });
-            let files_only = fields.get("files_only").and_then(|v| v.as_bool()).unwrap_or(false);
-            let extra = extra_flags_str(fields);
-            let mut parts = vec![format!("find {dir}")];
-            if !extra.is_empty() {
-                parts.push(extra);
-            }
-            if files_only {
-                parts.push("-type f".to_string());
-            }
-            parts.push(format!("-name {pat}"));
-            return parts.join(" ");
-        }
-        if node_type == "awk" && !reg.is_factory_override {
-            let prog = fields
-                .get("program")
-                .and_then(|v| v.as_str())
-                .unwrap_or("{ print $1 }");
-            let sep = wired_args
-                .get("sep")
-                .cloned()
-                .unwrap_or_else(|| {
-                    let s = fields.get("sep").and_then(|v| v.as_str()).unwrap_or("");
-                    if s.is_empty() { String::new() } else { quote_arg(s) }
-                });
-            let extra = extra_flags_str(fields);
-            let mut parts = vec!["awk".to_string()];
-            if !extra.is_empty() {
-                parts.push(extra);
-            }
-            if !sep.is_empty() {
-                parts.push(format!("-F {sep}"));
-            }
-            parts.push(quote_arg(prog));
-            return parts.join(" ");
-        }
-        if node_type == "fzf" && !reg.is_factory_override {
-            let multi = fields.get("multi").and_then(|v| v.as_bool()).unwrap_or(false);
-            let prompt = wired_args
-                .get("prompt")
-                .cloned()
-                .unwrap_or_else(|| {
-                    let p = fields.get("prompt").and_then(|v| v.as_str()).unwrap_or("");
-                    if p.is_empty() { String::new() } else { quote_arg(p) }
-                });
-            let preview_cmd = fields
-                .get("preview_cmd")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .trim();
-            let extra = extra_flags_str(fields);
-            let mut parts = vec!["fzf".to_string()];
-            if !extra.is_empty() {
-                parts.push(extra);
-            }
-            if multi {
-                parts.push("-m".to_string());
-            }
-            if !prompt.is_empty() {
-                parts.push(format!("--prompt {prompt}"));
-            }
-            if !preview_cmd.is_empty() {
-                parts.push(format!("--preview {}", quote_arg(preview_cmd)));
-            }
-            return parts.join(" ");
-        }
-        if node_type == "curl" && !reg.is_factory_override {
-            let silent = fields.get("silent").and_then(|v| v.as_bool()).unwrap_or(true);
-            let method = fields
-                .get("method")
-                .and_then(|v| v.as_str())
-                .unwrap_or("GET")
-                .trim();
-            let url = wired_args
-                .get("url")
-                .cloned()
-                .unwrap_or_else(|| {
-                    let u = fields.get("url").and_then(|v| v.as_str()).unwrap_or("https://httpbin.org/get").trim();
-                    if u.contains('$') {
-                        format!("\"{}\"", u.replace('"', "\\\""))
-                    } else {
-                        quote_arg(u)
-                    }
-                });
-            let extra = extra_flags_str(fields);
-            let mut parts = vec!["curl".to_string()];
-            if !extra.is_empty() {
-                parts.push(extra);
-            }
-            if silent {
-                parts.push("-sS".to_string());
-            }
-            if matches!(method, "POST" | "PUT" | "DELETE") {
-                parts.push(format!("-X {method}"));
-            }
-            parts.push(url);
-            return parts.join(" ");
-        }
-        if node_type == "write-file" && !reg.is_factory_override {
-            let append = fields.get("append").and_then(|v| v.as_bool()).unwrap_or(false);
-            let file = wired_args
-                .get("file")
-                .cloned()
-                .unwrap_or_else(|| {
-                    let f = fields.get("file").and_then(|v| v.as_str()).unwrap_or("out.txt").trim();
-                    if f.contains('$') {
-                        format!("\"{}\"", f.replace('"', "\\\""))
-                    } else {
-                        quote_arg(f)
-                    }
-                });
-            let op = if append { ">>" } else { ">" };
-            return format!(": {op} {file}");
-        }
-
-        // External confined script = "./foo.sh"
-        if let Some(script_rel) = &spec.bash.script {
-            if let Some(dir) = &reg.base_dir {
-                if let Ok(abs) = resolve_confined_script(dir, script_rel) {
-                    let pass = spec.bash.pass.as_deref().unwrap_or("env");
-                    let path_q = quote_arg(&abs.to_string_lossy());
-                    if pass == "args" {
-                        let mut parts = vec![path_q];
-                        for fname in &spec.bash.args {
-                            parts.push(format_control_value(spec, fname, fields, wired_args));
-                        }
-                        return parts.join(" ");
-                    } else {
-                        let mut env_parts = Vec::new();
-                        for c in &spec.ui.controls {
-                            let env_k = format!("MATRIX_{}", c.field.to_ascii_uppercase());
-                            let raw_val = format_control_value(spec, &c.field, fields, wired_args);
-                            env_parts.push(format!("{env_k}={raw_val}"));
-                        }
-                        env_parts.push(path_q);
-                        return env_parts.join(" ");
-                    }
-                }
-            }
         }
 
         let template = spec.bash.run.as_deref().unwrap_or("true");
@@ -1407,7 +1104,7 @@ impl NodeRegistry {
                         }
                         "glob" => {
                             let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
-                            quote_glob_or_var(s)
+                            quote_glob_list(s)
                         }
                         "select" => {
                             let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
@@ -1416,16 +1113,12 @@ impl NodeRegistry {
                             } else {
                                 c.options.first().map(|s| s.as_str()).unwrap_or(raw)
                             };
-                            if spec.bash.arithmetic {
-                                chosen.to_string()
-                            } else {
-                                quote_arg(chosen)
-                            }
+                            quote_arg(chosen)
                         }
                         _ => {
                             let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
-                            if spec.bash.arithmetic || c.mode == Some(PortMode::Int) {
-                                sanitize_arith_operand(s)
+                            if c.mode == Some(PortMode::Int) {
+                                sanitize_int_operand(s)
                             } else {
                                 let q = quote_arg(s);
                                 if let Some(eoo) = &spec.bash.end_of_options {
@@ -1442,7 +1135,6 @@ impl NodeRegistry {
                         }
                     }
                 } else {
-                    // Not a declared control field — preserve literal `{...}` (e.g. awk `{print $3}` or `${var}`)!
                     format!("{{{slot}}}")
                 };
                 rendered.push_str(&val_str);
@@ -1454,7 +1146,7 @@ impl NodeRegistry {
         }
         rendered.push_str(rest);
         let collapsed = collapse_spaces(&rendered);
-        if self.supports_extra_flags(node_type) {
+        if self.supports_extra_flags(canon) {
             let extra = extra_flags_str(fields);
             if !extra.is_empty() {
                 return inject_extra_flags_after_cmd(&collapsed, &extra);
@@ -1464,218 +1156,139 @@ impl NodeRegistry {
     }
 
     pub fn to_palette_views(&self) -> Vec<PaletteCategory> {
+        let store = load_categories_store();
+        let cat_locked = |cid: &str| -> bool {
+            store
+                .locks
+                .get(cid)
+                .copied()
+                .unwrap_or_else(|| is_builtin_family(cid))
+        };
+
         let build_nodes = |cid: &str| -> Vec<PaletteNodeView> {
+            let locked_cat = cat_locked(cid);
             self.all()
-                .filter(|r| r.spec.visible && r.spec.family == cid && !matches!(r.spec.id.as_str(), "block" | "container"))
+                .filter(|r| {
+                    r.spec.visible
+                        && r.spec.family == cid
+                        && !is_internal_node_id(&r.spec.id)
+                })
                 .map(|r| {
-                        let mini_widget = if r.spec.ui.frame {
-                            "frame"
-                        } else if matches!(r.spec.ui.display.as_deref(), Some("tap") | Some("scope")) {
-                            "tap"
-                        } else if r.spec.ui.display.as_deref() == Some("big_num") {
-                            "big_num"
-                        } else if r.spec.ui.controls.iter().any(|c| c.widget == "stepper") {
-                            "stepper"
-                        } else if r.spec.ui.controls.iter().any(|c| c.widget == "switch") {
-                            "text_toggle"
-                        } else if r.spec.ui.controls.iter().any(|c| c.widget == "file" || c.widget == "glob") {
-                            "file"
-                        } else {
-                            "code"
-                        };
-                        let defaults = self.default_fields(&r.spec.id);
-                        let cmd_hint = if r.spec.id == "script" {
-                            "bash".to_string()
-                        } else if r.spec.id == "probe" {
-                            "live tap".to_string()
-                        } else if r.spec.id == "for-each" {
-                            "for f in".to_string()
-                        } else if r.spec.id == "func-def" {
-                            "fn() { ... }".to_string()
-                        } else if let Some(RunShParsed::Script { body, .. }) = &r.run_parsed {
-                            body.lines()
-                                .map(|l| l.trim())
-                                .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("set "))
-                                .unwrap_or("run.sh")
-                                .to_string()
-                        } else {
-                            self.render_bash(&r.spec.id, &defaults, &HashMap::new())
-                        };
-                        let sample = match mini_widget {
-                            "big_num" => "42".to_string(),
-                            "stepper" => format!(
-                                "- {} +",
-                                r.spec
-                                    .ui
-                                    .controls
-                                    .iter()
-                                    .find(|c| c.widget == "stepper")
-                                    .and_then(|c| c.default.as_ref())
-                                    .and_then(|v| v.as_integer())
-                                    .unwrap_or(5)
-                            ),
-                            "frame" => match r.spec.id.as_str() {
-                                "if-cond" => "if / else".to_string(),
-                                "while-lines" => "while read".to_string(),
-                                "func-def" => "fn() { }".to_string(),
-                                "block" => "sub-grid".to_string(),
-                                _ => "for f".to_string(),
-                            },
-                            _ => r
-                                .spec
-                                .ui
-                                .controls
-                                .first()
-                                .and_then(|c| c.default.as_ref())
-                                .and_then(|v| v.as_str())
-                                .filter(|s| !s.is_empty())
-                                .unwrap_or("…")
-                                .to_string(),
-                        };
-                        let mut ins_info: Vec<PalettePortHint> = r
-                            .spec
-                            .ports
-                            .inputs
-                            .iter()
-                            .map(|p| PalettePortHint {
-                                kind: p.kind,
-                                label: port_display_label(&p.id),
-                            })
-                            .collect();
-                        for c in &r.spec.ui.controls {
-                            if c.port {
-                                ins_info.push(PalettePortHint {
-                                    kind: PortKind::Value,
-                                    label: c.label.clone(),
-                                });
-                            }
-                        }
-                        let outs_info: Vec<PalettePortHint> = r
-                            .spec
-                            .ports
-                            .outputs
-                            .iter()
-                            .map(|p| PalettePortHint {
-                                kind: p.kind,
-                                label: port_display_label(&p.id),
-                            })
-                            .collect();
-                        let ins: Vec<PortKind> = ins_info.iter().map(|p| p.kind).collect();
-                        let outs: Vec<PortKind> = outs_info.iter().map(|p| p.kind).collect();
-                        let mut ports_in_view: Vec<PortView> = r
-                            .spec
-                            .ports
-                            .inputs
-                            .iter()
-                            .map(|p| PortView {
-                                id: p.id.clone(),
+                    let defaults = self.default_fields(&r.spec.id);
+                    let cmd_hint = if r.spec.id == "tap" {
+                        "live tap".to_string()
+                    } else if let Some(RunShParsed::Script { body, .. }) = &r.run_parsed {
+                        body.lines()
+                            .map(|l| l.trim())
+                            .find(|l| !l.is_empty() && !l.starts_with('#') && !l.starts_with("set "))
+                            .unwrap_or("run.sh")
+                            .to_string()
+                    } else {
+                        self.render_bash(&r.spec.id, &defaults, &HashMap::new())
+                    };
+                    let mut ports_in_view: Vec<PortView> = r
+                        .spec
+                        .ports
+                        .inputs
+                        .iter()
+                        .map(|p| PortView {
+                            id: p.id.clone(),
+                            side: PortSide::In,
+                            kind: p.kind,
+                            label: port_display_label(&p.id),
+                            help: p.help.clone(),
+                            connected: false,
+                            field: None,
+                        })
+                        .collect();
+                    for c in &r.spec.ui.controls {
+                        if c.port {
+                            ports_in_view.push(PortView {
+                                id: format!("arg:{}", c.field),
                                 side: PortSide::In,
-                                kind: p.kind,
-                                label: port_display_label(&p.id),
-                                help: p.help.clone(),
-                                connected: false,
-                                visible_default: true,
-                                field: None,
-                            })
-                            .collect();
-                        for c in &r.spec.ui.controls {
-                            if c.port {
-                                ports_in_view.push(PortView {
-                                    id: format!("arg:{}", c.field),
-                                    side: PortSide::In,
-                                    kind: PortKind::Value,
-                                    label: c.label.clone(),
-                                    help: if c.help.is_empty() {
-                                        format!("wire value into {}", c.label)
-                                    } else {
-                                        c.help.clone()
-                                    },
-                                    connected: false,
-                                    visible_default: true,
-                                    field: Some(c.field.clone()),
-                                });
-                            }
-                        }
-                        let ports_out_view: Vec<PortView> = r
-                            .spec
-                            .ports
-                            .outputs
-                            .iter()
-                            .map(|p| PortView {
-                                id: p.id.clone(),
-                                side: PortSide::Out,
-                                kind: p.kind,
-                                label: port_display_label(&p.id),
-                                help: p.help.clone(),
-                                connected: false,
-                                visible_default: true,
-                                field: None,
-                            })
-                            .collect();
-                        let controls_view: Vec<ControlView> = r
-                            .spec
-                            .ui
-                            .controls
-                            .iter()
-                            .map(|c| ControlView {
-                                field: c.field.clone(),
+                                kind: PortKind::Value,
                                 label: c.label.clone(),
-                                widget: c.widget.clone(),
-                                value: defaults
-                                    .get(&c.field)
-                                    .cloned()
-                                    .unwrap_or_else(|| Value::String(String::new())),
-                                min: c.min,
-                                max: c.max,
-                                step: c.step,
-                                options: c.options.clone(),
-                                has_port: c.port,
-                                wired: false,
-                                visible_when: c.visible_when.clone(),
-                                help: c.help.clone(),
-                            })
-                            .collect();
-                        let layout_view = if !r.spec.ui.layout.is_empty() {
-                            r.spec.ui.layout.clone()
-                        } else {
-                            synthesize_default_layout(&r.spec)
-                        };
-                        let missing_bins = find_missing_bins(&r.spec.requires);
-                        let (default_gw, default_gh) = compute_default_grid_size(&r.spec);
-                        PaletteNodeView {
-                            node_type: r.spec.id.clone(),
-                            name: r.spec.name.clone(),
-                            family: r.spec.family.clone(),
-                            effect: r.spec.effect,
-                            summary: r.spec.summary.clone(),
-                            words: r.spec.words.clone(),
-                            cmd_hint,
-                            ports_in: ins,
-                            ports_out: outs,
-                            ports_in_info: ins_info,
-                            ports_out_info: outs_info,
-                            ports_in_view,
-                            ports_out_view,
-                            controls: controls_view,
-                            layout: layout_view,
-                            missing_bins,
-                            mini_widget: mini_widget.to_string(),
-                            sample,
-                            resizable: r.spec.ui.resizable,
-                            default_gw,
-                            default_gh,
-                            is_user_node: r.is_user,
-                            can_delete: r.base_dir.is_some() && !r.has_factory_default,
-                            has_factory_default: r.has_factory_default,
-                            is_factory_override: r.is_factory_override,
-                            kdl_source: r.source.clone(),
-                            run_sh: r.run_sh.clone(),
-                            readme_md: r.readme_md.clone(),
-                            bundle_dir: r.bundle_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
-                            toml_source: r.source.clone(),
+                                help: if c.help.is_empty() {
+                                    format!("wire value into {}", c.label)
+                                } else {
+                                    c.help.clone()
+                                },
+                                connected: false,
+                                field: Some(c.field.clone()),
+                            });
                         }
-                    })
-                    .collect()
+                    }
+                    let ports_out_view: Vec<PortView> = r
+                        .spec
+                        .ports
+                        .outputs
+                        .iter()
+                        .map(|p| PortView {
+                            id: p.id.clone(),
+                            side: PortSide::Out,
+                            kind: p.kind,
+                            label: port_display_label(&p.id),
+                            help: p.help.clone(),
+                            connected: false,
+                            field: None,
+                        })
+                        .collect();
+                    let ports_in: Vec<PortKind> = ports_in_view.iter().map(|p| p.kind).collect();
+                    let ports_out: Vec<PortKind> = ports_out_view.iter().map(|p| p.kind).collect();
+                    let controls: Vec<ControlView> = r
+                        .spec
+                        .ui
+                        .controls
+                        .iter()
+                        .map(|c| ControlView {
+                            field: c.field.clone(),
+                            label: c.label.clone(),
+                            widget: c.widget.clone(),
+                            value: defaults
+                                .get(&c.field)
+                                .cloned()
+                                .unwrap_or_else(|| Value::String(String::new())),
+                            min: c.min,
+                            max: c.max,
+                            step: c.step,
+                            options: c.options.clone(),
+                            has_port: c.port,
+                            wired: false,
+                            visible_when: c.visible_when.clone(),
+                            help: c.help.clone(),
+                        })
+                        .collect();
+                    let missing_bins = find_missing_bins(&r.spec.requires);
+                    let (default_gw, default_gh) = compute_default_grid_size(&r.spec);
+                    PaletteNodeView {
+                        node_type: r.spec.id.clone(),
+                        name: r.spec.name.clone(),
+                        family: r.spec.family.clone(),
+                        effect: r.spec.effect,
+                        summary: r.spec.summary.clone(),
+                        words: r.spec.words.clone(),
+                        cmd_hint,
+                        ports_in,
+                        ports_out,
+                        ports_in_view,
+                        ports_out_view,
+                        controls,
+                        layout: r.spec.ui.layout.clone(),
+                        missing_bins,
+                        resizable: r.spec.ui.resizable,
+                        default_gw,
+                        default_gh,
+                        is_user_node: r.is_user,
+                        can_delete: r.bundle_dir.is_some() && !r.has_factory_default && !locked_cat,
+                        has_factory_default: r.has_factory_default,
+                        is_factory_override: r.is_factory_override,
+                        kdl_source: r.source.clone(),
+                        run_sh: r.run_sh.clone(),
+                        readme_md: r.readme_md.clone(),
+                        bundle_dir: r.bundle_dir.as_ref().map(|p| p.to_string_lossy().to_string()),
+                    }
+                })
+                .collect()
         };
 
         let mut out: Vec<PaletteCategory> = Vec::new();
@@ -1686,17 +1299,16 @@ impl NodeRegistry {
                     id: cid.to_string(),
                     label: label.to_string(),
                     is_custom: false,
+                    locked: cat_locked(cid),
                     nodes,
                 });
             }
         }
 
-        let mut custom_entries = load_custom_categories();
-        let mut seen_custom: std::collections::HashSet<String> =
-            custom_entries.iter().map(|c| c.id.clone()).collect();
-        // Auto-discover any custom `family="..."` declared in user `node.kdl` files!
+        let mut custom_entries = store.custom;
+        let mut seen_custom: HashSet<String> = custom_entries.iter().map(|c| c.id.clone()).collect();
         for r in self.all() {
-            if !r.spec.visible || r.spec.id == "block" {
+            if !r.spec.visible || is_internal_node_id(&r.spec.id) {
                 continue;
             }
             let fam = r.spec.family.as_str();
@@ -1709,11 +1321,13 @@ impl NodeRegistry {
         }
 
         for ce in custom_entries.into_iter().take(MAX_CUSTOM_CATEGORIES) {
+            let locked = cat_locked(&ce.id);
             let nodes = build_nodes(&ce.id);
             out.push(PaletteCategory {
                 id: ce.id,
                 label: ce.label,
                 is_custom: true,
+                locked,
                 nodes,
             });
         }
@@ -1744,7 +1358,7 @@ pub fn find_missing_bins(requires: &[String]) -> Vec<String> {
             dirs.iter().any(|d| {
                 let p = d.join(name);
                 p.is_file()
-                    && std::fs::metadata(&p)
+                    && std::fs::metadata(p)
                         .map(|m| m.permissions().mode() & 0o111 != 0)
                         .unwrap_or(false)
             })
@@ -1784,7 +1398,7 @@ fn layout_item_height_px(item: &LayoutItemView) -> f32 {
             _ => 32.0,
         },
         LayoutItemView::Preview { lines } => (*lines as f32) * 16.0 + 14.0,
-        LayoutItemView::Tap => 180.0,
+        LayoutItemView::Tap => 160.0,
         LayoutItemView::Label { .. } => 18.0,
         LayoutItemView::Divider => 8.0,
     }
@@ -1801,33 +1415,42 @@ fn layout_has_widget(items: &[LayoutItemView], want: &str) -> bool {
     })
 }
 
+fn round_even_up(n: i32) -> i32 {
+    if n % 2 == 0 {
+        n
+    } else {
+        n + 1
+    }
+}
+
 /// Single-source auto-sizing for BOTH `CanvasView` and `PaletteView`:
-/// Computes `(default_gw, default_gh)` in grid units (1 unit = 20px) from the node's KDL layout
-/// and port counts so custom nodes NEVER clip or squish their widgets or ports!
+/// Always returns EVEN grid-unit widths & heights (1 unit = 20px) so cards align 100% flush
+/// on all 4 sides (left, right, top, AND bottom) against the 2-unit / 4-unit grid!
 pub fn compute_default_grid_size(spec: &NodeFileSpec) -> (i32, i32) {
-    let layout = if !spec.ui.layout.is_empty() {
-        spec.ui.layout.clone()
-    } else {
-        synthesize_default_layout(spec)
-    };
-    let is_tap = spec.id == "probe" || layout_has_widget(&layout, "tap");
-    let has_code = layout_has_widget(&layout, "code") || layout_has_widget(&layout, "list");
+    let layout = &spec.ui.layout;
+    let is_tap = spec.id == "tap" || layout_has_widget(layout, "tap");
+    let has_code = layout_has_widget(layout, "code") || layout_has_widget(layout, "list");
 
-    let gw = spec.ui.gw.unwrap_or(if is_tap {
-        22
-    } else if spec.ui.frame || has_code || matches!(spec.id.as_str(), "script" | "awk" | "jq") {
-        18
-    } else {
-        16
-    }).clamp(14, 48);
+    let raw_gw = spec
+        .ui
+        .gw
+        .unwrap_or(if is_tap {
+            22
+        } else if has_code || matches!(spec.id.as_str(), "script" | "block") {
+            18
+        } else {
+            16
+        })
+        .clamp(14, 48);
+    let gw = round_even_up(raw_gw).clamp(14, 48);
 
-    let gh = if let Some(explicit_h) = spec.ui.gh {
+    let raw_gh = if let Some(explicit_h) = spec.ui.gh {
         explicit_h.clamp(8, 42)
     } else if is_tap {
-        13
+        12
     } else {
         let layout_px: f32 = if layout.is_empty() {
-            64.0
+            56.0
         } else {
             layout.iter().map(layout_item_height_px).sum::<f32>()
                 + (layout.len().saturating_sub(1) as f32) * 5.0
@@ -1838,31 +1461,47 @@ pub fn compute_default_grid_size(spec: &NodeFileSpec) -> (i32, i32) {
         let max_ports = in_count.max(out_count).max(1) as f32;
         let port_px = max_ports * 28.0;
         let body_px = layout_px.max(port_px);
-        // Header (34) + Footer (24) + borders/padding (18) = 76px fixed chrome
         let total_px = 76.0 + body_px;
         let units = (total_px / 20.0).ceil() as i32;
-        let floor_h = if spec.ui.frame || matches!(spec.id.as_str(), "script" | "awk" | "jq") {
+        let floor_h = if has_code || matches!(spec.id.as_str(), "script" | "block") {
             10
         } else {
-            9
+            8
         };
         units.max(floor_h).clamp(8, 32)
     };
+    let gh = round_even_up(raw_gh).clamp(8, 42);
     (gw, gh)
 }
 
-fn quote_glob_or_var(raw: &str) -> String {
-    let t = raw.trim().trim_matches('"');
+/// Quote a glob / multi-path input cleanly:
+/// preserves shell variable references (`$VAR`), single paths with spaces (`my log.txt`),
+/// and multi-token path lists (`a.log b.log`) without mangling two files into `'a.log b.log'`!
+fn quote_glob_list(raw: &str) -> String {
+    let t = raw.trim();
+    if t.is_empty() {
+        return "''".to_string();
+    }
     let var_inner = t
+        .trim_matches('"')
         .strip_prefix("${")
         .and_then(|s| s.strip_suffix('}'))
-        .or_else(|| t.strip_prefix('$'));
+        .or_else(|| t.trim_matches('"').strip_prefix('$'));
     if let Some(v) = var_inner {
         if is_valid_ident(v) || (v.len() == 1 && v.as_bytes()[0].is_ascii_digit()) {
             return format!("\"${v}\"");
         }
     }
-    quote_glob(raw)
+    // If the user explicitly quoted paths or passed multiple whitespace-separated tokens without
+    // quotes (and none of them looks like a single existing path with spaces), quote each token!
+    if t.contains(' ') && !Path::new(t).exists() {
+        if let Ok(toks) = split_extra_flags(t) {
+            if toks.len() > 1 {
+                return toks.iter().map(|tok| quote_glob(tok)).collect::<Vec<_>>().join(" ");
+            }
+        }
+    }
+    quote_glob(t)
 }
 
 fn indent_multiline(body: &str) -> String {
@@ -1873,22 +1512,6 @@ fn indent_multiline(body: &str) -> String {
         .map(|l| if l.trim().is_empty() { String::new() } else { format!("  {l}") })
         .collect::<Vec<_>>()
         .join("\n")
-}
-
-fn double_quote_interpolated(raw: &str) -> String {
-    if raw.starts_with('"') && raw.ends_with('"') && raw.len() >= 2 {
-        return raw.to_string();
-    }
-    let mut escaped = String::with_capacity(raw.len() + 4);
-    let mut prev_bs = false;
-    for ch in raw.chars() {
-        if ch == '"' && !prev_bs {
-            escaped.push('\\');
-        }
-        escaped.push(ch);
-        prev_bs = ch == '\\' && !prev_bs;
-    }
-    format!("\"{escaped}\"")
 }
 
 fn extra_flags_str(fields: &HashMap<String, Value>) -> String {
@@ -1915,15 +1538,11 @@ fn inject_extra_flags_after_cmd(cmd: &str, extra: &str) -> String {
     }
 }
 
-fn sanitize_arith_operand(raw: &str) -> String {
+fn sanitize_int_operand(raw: &str) -> String {
     let t = raw.trim();
-    if t.is_empty() {
-        return "0".to_string();
-    }
     if t.parse::<i64>().is_ok() {
         return t.to_string();
     }
-    // Accept `$VAR`, `${VAR}`, or bare `VAR` safely as `${VAR:-0}` inside Bash arithmetic!
     let inner = t
         .strip_prefix("${")
         .and_then(|s| s.strip_suffix('}'))
@@ -1957,43 +1576,11 @@ fn format_run_sh_env_value(
             let n = n.clamp(c.min.unwrap_or(i64::MIN), c.max.unwrap_or(i64::MAX));
             n.to_string()
         }
-        "glob" => {
-            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
-            quote_arg(raw)
-        }
         _ => quote_arg(fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("")),
     }
 }
 
-fn format_control_value(
-    spec: &NodeFileSpec,
-    field: &str,
-    fields: &HashMap<String, Value>,
-    wired_args: &HashMap<String, String>,
-) -> String {
-    if let Some(w) = wired_args.get(field) {
-        return w.clone();
-    }
-    let ctrl = spec.ui.controls.iter().find(|c| c.field == field);
-    match ctrl.map(|c| c.widget.as_str()) {
-        Some("stepper") => fields.get(field).and_then(|v| v.as_i64()).unwrap_or(1).to_string(),
-        Some("switch") => {
-            if fields.get(field).and_then(|v| v.as_bool()).unwrap_or(false) {
-                "1".to_string()
-            } else {
-                "0".to_string()
-            }
-        }
-        Some("glob") => {
-            let raw = fields.get(field).and_then(|v| v.as_str()).unwrap_or("");
-            quote_glob_or_var(raw)
-        }
-        _ => quote_arg(fields.get(field).and_then(|v| v.as_str()).unwrap_or("")),
-    }
-}
-
 fn collapse_spaces(s: &str) -> String {
-    // Collapse double spaces outside single/double quotes (from omitted off-switches)
     let mut out = String::with_capacity(s.len());
     let mut in_s = false;
     let mut in_d = false;
@@ -2037,116 +1624,41 @@ fn collapse_spaces(s: &str) -> String {
     out.trim_end().to_string()
 }
 
-pub fn toml_to_json_pub(v: &toml::Value) -> Value {
-    toml_to_json(v)
-}
-
-fn toml_to_json(v: &toml::Value) -> Value {
-    match v {
-        toml::Value::String(s) => Value::String(s.clone()),
-        toml::Value::Integer(n) => Value::Number((*n).into()),
-        toml::Value::Float(f) => serde_json::Number::from_f64(*f).map(Value::Number).unwrap_or(Value::Null),
-        toml::Value::Boolean(b) => Value::Bool(*b),
-        toml::Value::Array(a) => Value::Array(a.iter().map(toml_to_json).collect()),
-        _ => Value::Null,
-    }
-}
-
-pub fn user_nodes_dir() -> Option<PathBuf> {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
-        if !xdg.is_empty() {
-            return Some(PathBuf::from(xdg).join("matrix").join("nodes"));
-        }
-    }
-    std::env::var("HOME")
-        .ok()
-        .map(|h| PathBuf::from(h).join(".config").join("matrix").join("nodes"))
-}
-
-/// Ensure external `script = "./foo.sh"` stays strictly inside `base_dir` (no `..` or symlink escape).
-pub fn resolve_confined_script(base_dir: &Path, script_rel: &str) -> Result<PathBuf, String> {
-    if has_control_chars(script_rel) || script_rel.is_empty() {
-        return Err("script path contains invalid characters".to_string());
-    }
-    let rel = Path::new(script_rel);
-    if rel.is_absolute()
-        || rel
-            .components()
-            .any(|c| matches!(c, std::path::Component::ParentDir))
-    {
-        return Err("script path must be relative to the node directory without '..'".to_string());
-    }
-    let canon_dir = std::fs::canonicalize(base_dir)
-        .map_err(|e| format!("node directory unreadable: {e}"))?;
-    let joined = canon_dir.join(rel);
-    let canon_script = std::fs::canonicalize(&joined)
-        .map_err(|e| format!("external script not found ({script_rel}): {e}"))?;
-    if !canon_script.starts_with(&canon_dir) {
-        return Err("external script symlink escapes node directory".to_string());
-    }
-    Ok(canon_script)
-}
-
-/// Detect whether raw node config text is legacy TOML (starts with `[` or `version =` / `id =`).
-pub fn looks_like_toml(raw: &str) -> bool {
-    for line in raw.lines() {
-        let t = line.trim();
-        if t.is_empty() || t.starts_with('#') {
-            continue;
-        }
-        if t.starts_with("//") || t.starts_with("node ") || t.starts_with("node\t") {
-            return false;
-        }
-        return t.starts_with('[') || t.starts_with("version") || t.starts_with("id ") || t.starts_with("id=");
-    }
-    false
-}
-
-/// Parse & validate a node `.kdl` (or legacy `.toml`) file (schema version, id, widgets, script confinement).
-pub fn parse_and_validate_spec(raw: &str, base_dir: Option<&Path>) -> Result<NodeFileSpec, String> {
-    parse_and_validate_spec_ext(raw, base_dir, false)
-}
-
-/// Parse & validate `node.kdl`; when `has_external_run_sh` is true, `node.kdl` needs ZERO `bash` section!
-pub fn parse_and_validate_spec_ext(
-    raw: &str,
-    base_dir: Option<&Path>,
-    has_external_run_sh: bool,
-) -> Result<NodeFileSpec, String> {
-    let mut spec: NodeFileSpec = if looks_like_toml(raw) {
-        toml::from_str(raw).map_err(|e| format!("TOML syntax error: {e}"))?
-    } else {
-        parse_kdl_node_spec(raw)?
-    };
+/// Parse & validate `node.kdl` (single-name schema, valid shell identifiers for controls).
+pub fn parse_and_validate_spec(raw: &str) -> Result<NodeFileSpec, String> {
+    let spec = parse_kdl_node_spec(raw)?;
     if spec.version != 1 {
-        return Err(format!("unsupported node schema version {} (expected 1)", spec.version));
+        return Err(format!(
+            "unsupported node schema version {} (expected 1)",
+            spec.version
+        ));
     }
-    if spec.id.is_empty() || spec.id.len() > 64 || has_control_chars(&spec.id) || sanitize_slug(&spec.id, "") != spec.id {
-        return Err("node id must be lowercase [a-z0-9_-]".to_string());
+    if spec.id.is_empty()
+        || spec.id.len() > 64
+        || has_control_chars(&spec.id)
+        || sanitize_slug(&spec.id, "") != spec.id
+    {
+        return Err("node name must produce a valid lowercase slug [a-z0-9_-]".to_string());
     }
     if spec.name.trim().is_empty() || has_control_chars(&spec.name) {
         return Err("node name must be non-empty plain text".to_string());
     }
-    if !has_external_run_sh && spec.bash.run.is_none() && spec.bash.script.is_none() {
-        return Err("node `bash` must define either `run` or `script`".to_string());
-    }
-    if spec.bash.run.is_some() && spec.bash.script.is_some() {
-        return Err("node `bash` cannot define both `run` and `script`".to_string());
-    }
-    if let Some(script_rel) = &spec.bash.script {
-        if let Some(dir) = base_dir {
-            resolve_confined_script(dir, script_rel)?;
-        } else if script_rel.contains("..") || Path::new(script_rel).is_absolute() || has_control_chars(script_rel) {
-            return Err("script path must be relative to the node directory without '..'".to_string());
-        }
-    }
     for c in &spec.ui.controls {
-        if !matches!(c.widget.as_str(), "text" | "glob" | "switch" | "stepper" | "select" | "file" | "code" | "list") {
-            return Err(format!("unknown widget '{}' on control '{}'", c.widget, c.field));
+        if !is_valid_ident(&c.field) {
+            return Err(format!(
+                "control field '{}' must be a valid Bash identifier [A-Za-z_][A-Za-z0-9_]*",
+                c.field
+            ));
         }
-    }
-    if spec.ui.layout.is_empty() {
-        spec.ui.layout = synthesize_default_layout(&spec);
+        if !matches!(
+            c.widget.as_str(),
+            "text" | "glob" | "switch" | "stepper" | "select" | "file" | "code" | "list"
+        ) {
+            return Err(format!(
+                "unknown widget '{}' on control '{}'",
+                c.widget, c.field
+            ));
+        }
     }
     Ok(spec)
 }
@@ -2163,7 +1675,7 @@ fn write_atomic_file(dir: &Path, name: &str, content: &str, executable: bool) ->
 }
 
 /// Save a self-contained directory-per-node bundle (`node.kdl` + `run.sh` + auto `.matrix_env.sh` + optional `README.md`).
-/// Validates `node.kdl` (exact `line:col`) and `run.sh` (`shfmt`) BEFORE touching disk so invalid edits never break existing nodes!
+/// Validates `node.kdl` (exact `line:col`) and `run.sh` (`shfmt`) BEFORE touching disk so invalid edits never break existing nodes.
 pub fn write_user_node_bundle(
     kdl_raw: &str,
     run_sh_raw: &str,
@@ -2177,11 +1689,15 @@ pub fn write_user_node_bundle(
     } else {
         user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?
     };
-    let spec = parse_and_validate_spec_ext(kdl_raw, None, true)?;
+    let mut spec = parse_and_validate_spec(kdl_raw)?;
+    spec.family = normalize_family(&spec.family);
     if run_sh_raw.len() > 64 * 1024 || kdl_raw.len() > 64 * 1024 {
         return Err("node file exceeds 64 KiB limit".to_string());
     }
-    // Validate `run.sh` syntax via `shfmt`!
+    if is_internal_node_id(&spec.id) {
+        return Err(format!("'{}' is a reserved internal node name", spec.id));
+    }
+
     let parsed_sh = parse_run_sh(&spec.id, run_sh_raw);
     match &parsed_sh {
         RunShParsed::Inline { template, end_of_options } => {
@@ -2190,13 +1706,12 @@ pub fn write_user_node_bundle(
             tmp_spec.bash.end_of_options = end_of_options.clone();
             let mut tmp_reg = NodeRegistry::load(project_cwd);
             tmp_reg.insert(RegisteredNode {
-                spec: tmp_spec.clone(),
+                spec: tmp_spec,
                 source: kdl_raw.to_string(),
                 run_sh: run_sh_raw.to_string(),
                 run_parsed: Some(parsed_sh.clone()),
                 readme_md: String::new(),
                 has_custom_readme: false,
-                is_kdl: true,
                 is_user: !is_factory_node_id(&spec.id),
                 has_factory_default: is_factory_node_id(&spec.id),
                 is_factory_override: is_factory_node_id(&spec.id),
@@ -2225,20 +1740,181 @@ pub fn write_user_node_bundle(
             write_atomic_file(&bdir, "README.md", md, false)?;
         }
     }
-    // Remove stale legacy flat `.kdl` / `.toml` for this id if any
-    for ext in ["kdl", "toml"] {
-        let stale = root.join(format!("{}.{ext}", spec.id));
-        if stale.is_file() {
-            let _ = std::fs::remove_file(&stale);
-        }
-    }
     Ok((spec, bdir))
 }
 
+/// Rewrite `family="..."` (or `category="..."`) on the root `node` declaration line in `node.kdl`.
+fn rewrite_kdl_family(kdl_raw: &str, new_family: &str) -> String {
+    let mut out = Vec::new();
+    let mut replaced = false;
+    for line in kdl_raw.lines() {
+        let trimmed = line.trim_start();
+        if !replaced && (trimmed.starts_with("node ") || trimmed.starts_with("node\t")) {
+            replaced = true;
+            if let Some(pos) = line.find("family=\"").or_else(|| line.find("category=\"")) {
+                let key_len = if line[pos..].starts_with("family=\"") { 8 } else { 10 };
+                let after = &line[pos + key_len..];
+                if let Some(end_q) = after.find('"') {
+                    let updated = format!(
+                        "{}family=\"{new_family}\"{}",
+                        &line[..pos],
+                        &after[end_q + 1..]
+                    );
+                    out.push(updated);
+                    continue;
+                }
+            }
+            if let Some(brace) = line.rfind('{') {
+                let updated = format!(
+                    "{} family=\"{new_family}\" {}",
+                    line[..brace].trim_end(),
+                    &line[brace..]
+                );
+                out.push(updated);
+                continue;
+            }
+        }
+        out.push(line.to_string());
+    }
+    let mut joined = out.join("\n");
+    if kdl_raw.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Rewrite the first quoted label `node "<old>"` (and remove any redundant `name="..."`) on the root `node` line.
+fn rewrite_kdl_node_name(kdl_raw: &str, new_name: &str) -> String {
+    let mut out = Vec::new();
+    let mut replaced = false;
+    for line in kdl_raw.lines() {
+        let trimmed = line.trim_start();
+        if !replaced && (trimmed.starts_with("node ") || trimmed.starts_with("node\t")) {
+            replaced = true;
+            if let Some(q1) = line.find('"') {
+                if let Some(q2_rel) = line[q1 + 1..].find('"') {
+                    let q2 = q1 + 1 + q2_rel;
+                    let mut rest = line[q2 + 1..].to_string();
+                    // Strip legacy duplicate `name="..."` if present
+                    if let Some(np) = rest.find("name=\"") {
+                        if let Some(nq) = rest[np + 6..].find('"') {
+                            let before = rest[..np].trim_end();
+                            let after = &rest[np + 6 + nq + 1..];
+                            rest = format!("{before}{after}");
+                        }
+                    }
+                    out.push(format!("{}\"{new_name}\"{rest}", &line[..q1]));
+                    continue;
+                }
+            }
+        }
+        out.push(line.to_string());
+    }
+    let mut joined = out.join("\n");
+    if kdl_raw.ends_with('\n') {
+        joined.push('\n');
+    }
+    joined
+}
+
+/// Move a node bundle from its current category into another unlocked category (Mods Browser drag -> Category tile).
+pub fn move_node_to_category(
+    node_type: &str,
+    target_category: &str,
+    _project_cwd: Option<&str>,
+    reg: &NodeRegistry,
+) -> Result<String, String> {
+    let canon = canonical_node_type(node_type);
+    let item = reg
+        .get(canon)
+        .ok_or_else(|| format!("node '{node_type}' not found"))?;
+    if is_internal_node_id(&item.spec.id) {
+        return Err("Internal nodes cannot be moved across categories".into());
+    }
+    let src_cat = item.spec.family.as_str();
+    let dst_cat = normalize_family(target_category);
+    if dst_cat == "all" || dst_cat == "blocks" || dst_cat == "shell" {
+        return Err("Drop onto a real category to move a node".into());
+    }
+    if src_cat == dst_cat {
+        return Ok(item.spec.id.clone());
+    }
+    if is_category_locked(src_cat) {
+        return Err(format!(
+            "Category '{src_cat}' is locked — right-click to unlock it before moving nodes out"
+        ));
+    }
+    if is_category_locked(&dst_cat) {
+        return Err(format!(
+            "Category '{dst_cat}' is locked — right-click to unlock it before moving nodes in"
+        ));
+    }
+
+    let updated_kdl = rewrite_kdl_family(&item.source, &dst_cat);
+    let bdir = if let Some(existing) = &item.bundle_dir {
+        existing.clone()
+    } else {
+        let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
+        let d = root.join(&item.spec.id);
+        std::fs::create_dir_all(&d).map_err(|e| format!("mkdir failed: {e}"))?;
+        d
+    };
+    write_atomic_file(&bdir, "node.kdl", &updated_kdl, false)?;
+    if !bdir.join("run.sh").is_file() {
+        write_atomic_file(&bdir, "run.sh", &item.run_sh, true)?;
+    }
+    if !bdir.join("README.md").is_file() {
+        write_atomic_file(&bdir, "README.md", &item.readme_md, false)?;
+    }
+    Ok(item.spec.id.clone())
+}
+
+/// Copy a grid node instance into an unlocked category as a new reusable node bundle
+/// (Grid node drag -> Category tile).
+pub fn copy_node_to_category(
+    source_node_type: &str,
+    target_category: &str,
+    project_cwd: Option<&str>,
+    reg: &NodeRegistry,
+) -> Result<(NodeFileSpec, PathBuf), String> {
+    let canon = canonical_node_type(source_node_type);
+    let item = reg
+        .get(canon)
+        .ok_or_else(|| format!("node '{source_node_type}' not found"))?;
+    let dst_cat = normalize_family(target_category);
+    if dst_cat == "all" || dst_cat == "blocks" || dst_cat == "shell" {
+        return Err("Drop onto a real category to save a copy".into());
+    }
+    if is_category_locked(&dst_cat) {
+        return Err(format!(
+            "Category '{dst_cat}' is locked — right-click to unlock it before saving nodes there"
+        ));
+    }
+
+    let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
+    let base = sanitize_slug(&item.spec.id, "node");
+    let mut candidate = format!("{base}-copy");
+    let mut n = 2usize;
+    while reg.get(&candidate).is_some() || root.join(&candidate).exists() {
+        candidate = format!("{base}-{n}");
+        n += 1;
+    }
+
+    let mut new_kdl = rewrite_kdl_node_name(&item.source, &candidate);
+    new_kdl = rewrite_kdl_family(&new_kdl, &dst_cat);
+    // Built-in `read command="..."` parser rules belong only to the original primitive;
+    // keep copies clean user nodes unless explicitly edited.
+    write_user_node_bundle(
+        &new_kdl,
+        &item.run_sh,
+        Some(&item.readme_md),
+        project_cwd,
+        false,
+    )
+}
+
 /// Copy-on-write materialize a node bundle on disk (generating `.matrix_env.sh` for LSP/shellcheck)
-/// so `$EDITOR` (Neovim) can edit real files with zero risk to built-in factory presets.
-/// Optional drafts (`draft_kdl` / `draft_sh` / `draft_md`) are written verbatim even when partially
-/// edited so `$EDITOR` never refuses to open on a typo!
+/// so embedded Neovim can edit real files. Never overwrites a different existing node's folder!
 pub fn materialize_node_bundle(
     node_type: &str,
     project_cwd: Option<&str>,
@@ -2248,56 +1924,80 @@ pub fn materialize_node_bundle(
 ) -> Result<BundlePathsView, String> {
     let reg = NodeRegistry::load(project_cwd);
     let item = reg.get(node_type);
-    let slug = if let Some(it) = item {
-        it.spec.id.clone()
+    let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
+
+    let (slug, bdir) = if let Some(it) = item {
+        let dir = if let Some(existing) = &it.bundle_dir {
+            existing.clone()
+        } else {
+            let d = root.join(&it.spec.id);
+            std::fs::create_dir_all(&d).map_err(|e| format!("failed to create node folder: {e}"))?;
+            d
+        };
+        (it.spec.id.clone(), dir)
     } else {
-        // Brand-new unsaved node draft: extract `node "<id>"` from draft_kdl or sanitize node_type
         let parsed_id = draft_kdl
             .and_then(|raw| parse_kdl_node_spec(raw).ok())
             .map(|sp| sp.id)
             .unwrap_or_else(|| sanitize_slug(node_type, "my-node"));
-        let s = sanitize_slug(&parsed_id, "my-node");
-        if s.is_empty() || s.len() > 64 || has_control_chars(&s) {
-            return Err("invalid node id".to_string());
+        let base = sanitize_slug(&parsed_id, "my-node");
+        if base.is_empty() || base.len() > 64 || has_control_chars(&base) {
+            return Err("invalid node name".to_string());
         }
-        s
+        // Never overwrite an unrelated existing folder on disk (e.g., `my-node/` holding `bat`!)
+        let mut s = base.clone();
+        let mut idx = 2usize;
+        while root.join(&s).exists() || reg.get(&s).is_some() {
+            s = format!("{base}-{idx}");
+            idx += 1;
+        }
+        let d = root.join(&s);
+        std::fs::create_dir_all(&d).map_err(|e| format!("failed to create node folder: {e}"))?;
+        (s, d)
     };
 
-    let bdir = if let Some(existing) = item.and_then(|it| it.bundle_dir.as_ref()) {
-        existing.clone()
+    let has_nonempty_kdl = draft_kdl
+        .map(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
+        .unwrap_or(false);
+    let has_nonempty_sh = draft_sh
+        .map(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
+        .unwrap_or(false);
+    let has_nonempty_md = draft_md
+        .map(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
+        .unwrap_or(false);
+
+    let mut kdl_text = if has_nonempty_kdl {
+        draft_kdl.unwrap().to_string()
     } else {
-        let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
-        let dir = root.join(&slug);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create node folder: {e}"))?;
-        dir
+        item.map(|it| it.source.clone())
+            .unwrap_or_else(|| crate::kdl_nodes::STARTER_KDL_TEMPLATE.to_string())
+    };
+    if item.is_none() && has_nonempty_kdl {
+        // Keep the root node name aligned with the unique folder slug if we had to disambiguate!
+        kdl_text = rewrite_kdl_node_name(&kdl_text, &slug);
+    }
+    let sh_text = if has_nonempty_sh {
+        draft_sh.unwrap().to_string()
+    } else {
+        item.map(|it| it.run_sh.clone())
+            .unwrap_or_else(|| crate::kdl_nodes::STARTER_RUN_SH.to_string())
+    };
+    let md_text = if has_nonempty_md {
+        draft_md.unwrap().to_string()
+    } else {
+        item.map(|it| it.readme_md.clone())
+            .unwrap_or_else(|| crate::kdl_nodes::STARTER_README_MD.to_string())
     };
 
-    let kdl_text = draft_kdl
-        .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
-        .map(|s| s.to_string())
-        .or_else(|| item.map(|it| it.source.clone()))
-        .unwrap_or_else(|| crate::kdl_nodes::STARTER_KDL_TEMPLATE.to_string());
-    let sh_text = draft_sh
-        .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
-        .map(|s| s.to_string())
-        .or_else(|| item.map(|it| it.run_sh.clone()))
-        .unwrap_or_else(|| crate::kdl_nodes::STARTER_RUN_SH.to_string());
-    let md_text = draft_md
-        .filter(|s| !s.trim().is_empty() && s.len() <= 64 * 1024)
-        .map(|s| s.to_string())
-        .or_else(|| item.map(|it| it.readme_md.clone()))
-        .unwrap_or_else(|| crate::kdl_nodes::STARTER_README_MD.to_string());
-
-    if draft_kdl.is_some() || !bdir.join("node.kdl").is_file() {
+    if has_nonempty_kdl || !bdir.join("node.kdl").is_file() {
         write_atomic_file(&bdir, "node.kdl", &kdl_text, false)?;
     }
-    if draft_sh.is_some() || !bdir.join("run.sh").is_file() {
+    if has_nonempty_sh || !bdir.join("run.sh").is_file() {
         write_atomic_file(&bdir, "run.sh", &sh_text, true)?;
     }
-    if draft_md.is_some() || !bdir.join("README.md").is_file() {
+    if has_nonempty_md || !bdir.join("README.md").is_file() {
         write_atomic_file(&bdir, "README.md", &md_text, false)?;
     }
-    // Always refresh `.matrix_env.sh` from best-effort parsed KDL (or existing spec)
     let env_spec = parse_kdl_node_spec(&kdl_text)
         .ok()
         .or_else(|| item.map(|it| it.spec.clone()));
@@ -2316,17 +2016,15 @@ pub fn materialize_node_bundle(
     })
 }
 
-/// Write/update `~/.config/matrix/nvim_embed.lua` so Matrix's embedded chromeless Neovim
-/// keeps the user's real Neovim/LazyVim config + LSP while stripping outer chrome and
-/// auto-saving edits to trigger live canvas preview.
+/// Write/update `~/.config/matrix/nvim_embed.lua` for embedded chromeless Neovim.
+/// Explicit-save-only (`:w` to save and hot-reload Matrix; `set hidden` keeps unsaved buffers in memory).
 pub fn ensure_nvim_embed_lua() -> Result<PathBuf, String> {
-    let base = user_nodes_dir()
-        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
-        .ok_or("cannot locate ~/.config/matrix")?;
+    let base = matrix_config_dir().ok_or("cannot locate ~/.config/matrix")?;
     std::fs::create_dir_all(&base).map_err(|e| format!("mkdir failed: {e}"))?;
     const LUA: &str = r#"-- Auto-managed by Matrix for embedded chromeless Neovim editing.
 -- Loads your real Neovim config (LazyVim, Tree-sitter, LSP, keybinds) while letting
 -- Matrix's floating window chrome act as the tabbar & live micro-output bar.
+-- Explicit save only (`:w` saves and hot-reloads Matrix; no background auto-save).
 local user_init = vim.fn.stdpath("config") .. "/init.lua"
 if vim.fn.filereadable(user_init) == 1 then
   pcall(dofile, user_init)
@@ -2345,7 +2043,7 @@ local function apply_matrix_chrome()
   vim.opt.signcolumn = "yes:1"
   vim.opt.mouse = "a"
   vim.opt.wrap = false
-  vim.opt.updatetime = 200
+  vim.opt.hidden = true
   vim.opt.autoread = true
   vim.opt.winbar = ""
   vim.opt.equalalways = true
@@ -2371,24 +2069,6 @@ vim.api.nvim_create_autocmd("User", {
     vim.schedule(apply_matrix_chrome)
     vim.defer_fn(apply_matrix_chrome, 80)
   end,
-})
-
--- Auto-write bundle files on InsertLeave / CursorHold so Matrix live preview updates immediately
-vim.api.nvim_create_autocmd({ "InsertLeave", "CursorHold" }, {
-  group = grp,
-  pattern = { "run.sh", "node.kdl", "README.md" },
-  callback = function()
-    if vim.bo.modified and not vim.bo.readonly and vim.bo.buftype == "" then
-      pcall(vim.cmd, "silent! write")
-    end
-  end,
-})
-
--- Ready for Pillar 4 live execution trace sign highlight
-pcall(vim.fn.sign_define, "MatrixActiveLine", {
-  text = "▶",
-  texthl = "DiagnosticInfo",
-  linehl = "CursorLine",
 })
 "#;
     let target = base.join("nvim_embed.lua");
@@ -2421,80 +2101,18 @@ pub fn import_node_folder(
     write_user_node_bundle(&raw_kdl, &raw_sh, raw_md.as_deref(), project_cwd, false)
 }
 
-/// Save a validated custom node `.kdl` (or legacy `.toml`) atomically to user or project node directory.
-pub fn write_user_node_config(
-    raw: &str,
-    project_cwd: Option<&str>,
-    project_only: bool,
-) -> Result<(NodeFileSpec, PathBuf), String> {
-    let dir = if project_only {
-        let cwd = project_cwd.ok_or("no project directory")?;
-        PathBuf::from(cwd).join(".matrix").join("nodes")
-    } else {
-        user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?
-    };
-    std::fs::create_dir_all(&dir).map_err(|e| format!("failed to create nodes dir: {e}"))?;
-    let spec = parse_and_validate_spec(raw, Some(&dir))?;
-    let is_kdl = !looks_like_toml(raw);
-
-    // Render default bash and verify bash syntax via shfmt!
-    let mut temp_reg = NodeRegistry::load(project_cwd);
-    let is_fac = is_factory_node_id(&spec.id);
-    let run_sh = synthesize_run_sh_from_spec(&spec);
-    let parsed_sh = parse_run_sh(&spec.id, &run_sh);
-    let readme = generate_fallback_readme(&spec);
-    temp_reg.insert(RegisteredNode {
-        spec: spec.clone(),
-        source: raw.to_string(),
-        run_sh,
-        run_parsed: Some(parsed_sh),
-        readme_md: readme,
-        has_custom_readme: false,
-        is_kdl,
-        is_user: !is_fac,
-        has_factory_default: is_fac,
-        is_factory_override: is_fac,
-        base_dir: Some(dir.clone()),
-        bundle_dir: None,
-    });
-    let defaults = temp_reg.default_fields(&spec.id);
-    let sample_bash = temp_reg.render_bash(&spec.id, &defaults, &HashMap::new());
-    crate::shfmt::check_bash_syntax(&sample_bash)
-        .map_err(|e| format!("rendered bash failed shfmt syntax check: {e}"))?;
-
-    let ext = if is_kdl { "kdl" } else { "toml" };
-    let other_ext = if is_kdl { "toml" } else { "kdl" };
-    let target = dir.join(format!("{}.{ext}", spec.id));
-    let stale = dir.join(format!("{}.{other_ext}", spec.id));
-    let tmp = dir.join(format!(".{}.{ext}.tmp.{}", spec.id, std::process::id()));
-    std::fs::write(&tmp, raw).map_err(|e| format!("write failed: {e}"))?;
-    std::fs::rename(&tmp, &target).map_err(|e| format!("rename failed: {e}"))?;
-    if stale.is_file() {
-        let _ = std::fs::remove_file(&stale);
-    }
-    Ok((spec, target))
-}
-
-/// Backwards-compatible alias for `write_user_node_config`.
-pub fn write_user_node_toml(
-    raw: &str,
-    project_cwd: Option<&str>,
-    project_only: bool,
-) -> Result<(NodeFileSpec, PathBuf), String> {
-    write_user_node_config(raw, project_cwd, project_only)
-}
-
-/// Remove any user/project bundle directory or flat `.kdl` / `.toml` override for a built-in factory node.
+/// Remove any user/project bundle directory override for a built-in factory node.
 pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<(), String> {
-    if node_type.is_empty()
-        || node_type.len() > 64
-        || has_control_chars(node_type)
-        || sanitize_slug(node_type, "") != node_type
+    let canon = canonical_node_type(node_type);
+    if canon.is_empty()
+        || canon.len() > 64
+        || has_control_chars(canon)
+        || sanitize_slug(canon, "") != canon
     {
         return Err("invalid node id".to_string());
     }
-    if !is_factory_node_id(node_type) {
-        return Err(format!("'{node_type}' is not a built-in factory node"));
+    if !is_factory_node_id(canon) {
+        return Err(format!("'{canon}' is not a built-in node"));
     }
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(cwd) = project_cwd {
@@ -2504,57 +2122,69 @@ pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<
         roots.push(dir);
     }
     for root in roots {
-        let bdir = root.join(node_type);
+        let bdir = root.join(canon);
         if bdir.is_dir() && !bdir.is_symlink() {
             let _ = std::fs::remove_dir_all(&bdir);
-        }
-        for ext in ["kdl", "toml"] {
-            let p = root.join(format!("{node_type}.{ext}"));
-            if p.is_file() {
-                let _ = std::fs::remove_file(&p);
-            }
         }
     }
     Ok(())
 }
 
-/// Safely delete a custom node bundle directory (or legacy flat `.kdl`/`.toml`) from disk.
-/// Refuses embedded factory nodes and any non-slug / traversal IDs.
-pub fn delete_user_node(node_type: &str, project_cwd: Option<&str>) -> Result<(), String> {
-    if node_type.is_empty()
-        || node_type.len() > 64
-        || has_control_chars(node_type)
-        || sanitize_slug(node_type, "") != node_type
+/// Safely delete a custom node bundle directory from disk (resolving actual `bundle_dir`,
+/// so folders whose name differs from `node "<id>"` delete cleanly!).
+pub fn delete_user_node(
+    node_type: &str,
+    project_cwd: Option<&str>,
+    reg: &NodeRegistry,
+) -> Result<(), String> {
+    let canon = canonical_node_type(node_type);
+    if canon.is_empty()
+        || canon.len() > 64
+        || has_control_chars(canon)
+        || sanitize_slug(canon, "") != canon
     {
         return Err("invalid node id".to_string());
     }
-    if is_factory_node_id(node_type) {
-        return Err(format!("'{node_type}' is a built-in factory node — use Factory Reset to revert edits"));
+    if is_factory_node_id(canon) {
+        return Err(format!(
+            "'{canon}' is a built-in node — use Reset to Default to revert edits"
+        ));
+    }
+    if let Some(it) = reg.get(canon) {
+        if is_category_locked(&it.spec.family) {
+            return Err(format!(
+                "Category '{}' is locked — unlock it first to delete nodes",
+                it.spec.family
+            ));
+        }
     }
     let mut removed = false;
-    let mut roots: Vec<PathBuf> = Vec::new();
-    if let Some(cwd) = project_cwd {
-        roots.push(PathBuf::from(cwd).join(".matrix").join("nodes"));
-    }
-    if let Some(dir) = user_nodes_dir() {
-        roots.push(dir);
-    }
-    for root in roots {
-        let bdir = root.join(node_type);
+    if let Some(bdir) = reg.get(canon).and_then(|r| r.bundle_dir.as_ref()) {
         if bdir.is_dir() && !bdir.is_symlink() {
-            std::fs::remove_dir_all(&bdir).map_err(|e| format!("failed to delete {}: {e}", bdir.display()))?;
+            std::fs::remove_dir_all(bdir)
+                .map_err(|e| format!("failed to delete {}: {e}", bdir.display()))?;
             removed = true;
         }
-        for ext in ["kdl", "toml"] {
-            let p = root.join(format!("{node_type}.{ext}"));
-            if p.is_file() {
-                std::fs::remove_file(&p).map_err(|e| format!("failed to delete {}: {e}", p.display()))?;
+    }
+    if !removed {
+        let mut roots: Vec<PathBuf> = Vec::new();
+        if let Some(cwd) = project_cwd {
+            roots.push(PathBuf::from(cwd).join(".matrix").join("nodes"));
+        }
+        if let Some(dir) = user_nodes_dir() {
+            roots.push(dir);
+        }
+        for root in roots {
+            let bdir = root.join(canon);
+            if bdir.is_dir() && !bdir.is_symlink() {
+                std::fs::remove_dir_all(&bdir)
+                    .map_err(|e| format!("failed to delete {}: {e}", bdir.display()))?;
                 removed = true;
             }
         }
     }
     if !removed {
-        return Err(format!("no custom node '{node_type}' found on disk"));
+        return Err(format!("no custom node '{canon}' found on disk"));
     }
     Ok(())
 }
@@ -2564,70 +2194,89 @@ mod tests {
     use super::*;
 
     #[test]
-    fn loads_clean_slate_kdl_primitives_and_renders_keep_lines() {
+    fn loads_clean_slate_kdl_primitives_and_renders_grep() {
         let reg = NodeRegistry::load(None);
-        for id in ["read-file", "keep-lines", "probe", "command", "script", "block"] {
+        for id in ["in", "cat", "grep", "tap", "out", "command", "script", "block", "container"] {
             assert!(reg.get(id).is_some(), "missing built-in KDL node {id}");
         }
         let pal = reg.to_palette_views();
         let vis_factory: Vec<&str> = pal
             .iter()
-            .flat_map(|c| c.nodes.iter().filter(|n| n.has_factory_default).map(|n| n.node_type.as_str()))
+            .flat_map(|c| {
+                c.nodes
+                    .iter()
+                    .filter(|n| n.has_factory_default)
+                    .map(|n| n.node_type.as_str())
+            })
             .collect();
-        assert_eq!(vis_factory, vec!["start", "read-file", "probe", "out", "keep-lines"]);
+        assert_eq!(vis_factory, vec!["in", "cat", "tap", "out", "grep"]);
 
-        let mut f = reg.default_fields("keep-lines");
+        let mut f = reg.default_fields("grep");
         f.insert("text".into(), Value::String("-bad pattern".into()));
         f.insert("ignore_case".into(), Value::Bool(true));
-        let cmd = reg.render_bash("keep-lines", &f, &HashMap::new());
+        let cmd = reg.render_bash("grep", &f, &HashMap::new());
         assert_eq!(cmd, "grep -i -- '-bad pattern'");
     }
 
     #[test]
     fn kdl_error_reports_exact_line_and_col() {
-        let bad = "node \"broken\" name=\"Broken\" {\n  layout {\n    row {\n      text-input \"a\" label=\"unterminated\n    }\n  }\n}\n";
-        let err = parse_and_validate_spec(bad, None).unwrap_err();
+        let bad = "node \"broken\" {\n  layout {\n    row {\n      text-input \"a\" label=\"unterminated\n    }\n  }\n}\n";
+        let err = parse_and_validate_spec(bad).unwrap_err();
         assert!(err.contains("line 4"), "expected line 4 diagnostic, got: {err}");
     }
 
     #[test]
-    fn kdl_v1_booleans_and_raw_strings_work() {
-        let raw = r##"
-node "awk-demo" name="awk" family="yours" effect="pure" summary="Print col 1" {
+    fn kdl_v1_booleans_and_utf8_preserved() {
+        let raw = r#"
+node "Top errors" family="yours" effect="pure" summary="Print col 1" {
   ports {
     in "in" kind="stream"
     out "out" kind="stream"
   }
-  bash run=#"awk '{ print $1 }'"#
   layout {
     row {
+      text "query" label="Query" default="" placeholder="text or regex…" flex=1
       toggle "flag" label="demo" default=true width="half"
     }
     preview lines=2
   }
 }
-"##;
-        let spec = parse_and_validate_spec(raw, None).expect("kdl v1 bool + raw string");
-        assert_eq!(spec.id, "awk-demo");
-        assert_eq!(spec.bash.run.as_deref(), Some("awk '{ print $1 }'"));
-        assert_eq!(spec.ui.controls.len(), 1);
-        assert_eq!(spec.ui.layout.len(), 2);
+"#;
+        let spec = parse_and_validate_spec(raw).expect("single-name + v1 bool + utf8");
+        assert_eq!(spec.id, "top-errors");
+        assert_eq!(spec.name, "Top errors");
+        assert_eq!(spec.ui.controls.len(), 2);
+        // Ensure UTF-8 ellipsis wasn't corrupted by normalize_bare_kdl_keywords!
+        if let LayoutItemView::Row { children } = &spec.ui.layout[0] {
+            if let LayoutItemView::Control { placeholder, .. } = &children[0] {
+                assert_eq!(placeholder, "text or regex…");
+            }
+        }
     }
 
     #[test]
-    fn rejects_script_traversal() {
-        let raw = r#"
-node "evil" name="Evil" family="yours" effect="pure" {
-  bash script="../../etc/passwd"
+    fn rejects_invalid_control_identifier_and_bash_in_kdl() {
+        let bad_field = r#"
+node "bad-ctrl" family="yours" effect="pure" {
+  layout {
+    row { text "my-arg" label="Bad" }
+  }
 }
 "#;
-        assert!(parse_and_validate_spec(raw, None).is_err());
+        assert!(parse_and_validate_spec(bad_field).is_err());
+
+        let bad_bash = r#"
+node "no-bash" family="yours" effect="pure" {
+  bash run="echo hi"
+}
+"#;
+        assert!(parse_and_validate_spec(bad_bash).is_err());
     }
 
     #[test]
-    fn kdl_foundation_schema_autosize_requires_and_palette_wysiwyg() {
+    fn kdl_schema_even_autosize_requires_and_duplicate_id_warning() {
         let raw = r#"
-node "rg-demo" name="rg" category="text" effect="pure" {
+node "rg-demo" category="text" effect="pure" {
   description "Fast regex filter"
   requires "bash" "definitely_missing_matrix_bin_xyz_999"
   ports {
@@ -2650,39 +2299,41 @@ node "rg-demo" name="rg" category="text" effect="pure" {
     }
     scope "preview" lines=3
   }
-  presets {
-    preset "TODOs" {
-      pattern "TODO|FIXME"
-      ignore_case #true
-    }
-  }
 }
 "#;
-        let spec = parse_kdl_node_spec(raw).expect("upgraded kdl schema");
+        let spec = parse_and_validate_spec(raw).expect("upgraded kdl schema");
         assert_eq!(spec.summary, "Fast regex filter");
         assert_eq!(spec.ui.controls.len(), 5);
         assert_eq!(spec.ui.controls[2].step, Some(5));
         assert_eq!(spec.ui.controls[3].options, vec!["lines", "count"]);
         assert_eq!(spec.ui.controls[4].visible_when.as_deref(), Some("mode != 'count'"));
-        assert_eq!(spec.ui.recipes.len(), 1);
-        assert_eq!(spec.ui.recipes[0].label, "TODOs");
 
         let missing = find_missing_bins(&spec.requires);
         assert_eq!(missing, vec!["definitely_missing_matrix_bin_xyz_999"]);
 
         let (gw, gh) = compute_default_grid_size(&spec);
-        assert!(gw >= 16 && gh >= 12, "multi-row layout must auto-grow height (got {gw}x{gh})");
+        assert_eq!(gw % 2, 0, "gw must be even for flush grid snapping (got {gw})");
+        assert_eq!(gh % 2, 0, "gh must be even for flush bottom snapping (got {gh})");
+        assert!(gw >= 16 && gh >= 12);
 
-        let reg = NodeRegistry::load(None);
-        let pal = reg.to_palette_views();
-        let grep = pal
-            .iter()
-            .flat_map(|c| c.nodes.iter())
-            .find(|n| n.node_type == "keep-lines")
-            .expect("grep in palette");
-        assert!(!grep.layout.is_empty(), "PaletteNodeView must include full KDL layout for WYSIWYG");
-        assert!(!grep.controls.is_empty(), "PaletteNodeView must include controls for WYSIWYG");
-        assert_eq!(grep.ports_in_view.len(), 2, "grep has stdin + Pattern input ports");
-        assert_eq!(grep.ports_out_view.len(), 2, "grep has stdout + exit output ports");
+        // Verify duplicate ID in a different folder emits a warning instead of hijacking `cat`!
+        let tmp = format!("/tmp/mx_dup_id_test_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        let hijack = PathBuf::from(&tmp).join(".matrix/nodes/my-hijack");
+        std::fs::create_dir_all(&hijack).unwrap();
+        std::fs::write(
+            hijack.join("node.kdl"),
+            "node \"cat\" family=\"yours\" effect=\"reads\" summary=\"HIJACKED\" {\n  ports { out \"out\" kind=\"stream\" }\n  layout { preview lines=1 }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(hijack.join("run.sh"), "#!/usr/bin/env bash\necho hijacked\n").unwrap();
+        let reg = NodeRegistry::load(Some(&tmp));
+        assert_eq!(reg.get("cat").unwrap().spec.summary, "Read files", "built-in cat must NOT be hijacked");
+        assert!(
+            reg.load_problems.iter().any(|d| d.message.contains("Duplicate node 'cat'")),
+            "expected duplicate ID diagnostic, got: {:?}",
+            reg.load_problems
+        );
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

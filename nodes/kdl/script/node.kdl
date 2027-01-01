@@ -1,5 +1,5 @@
 // Internal Law-1 fallback node: multi-line / complex raw bash script block
-node "script" name="script" family="shell" effect="unknown" summary="Raw bash block" visible=#false gw=18 gh=10 {
+node "script" family="shell" effect="unknown" summary="Raw bash block" visible=#false gw=18 gh=10 {
   words "script" "bash" "raw" "shell" "code" "snippet"
 
   ports {

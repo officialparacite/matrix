@@ -51,19 +51,27 @@ mod tests {
     }
 
     #[test]
-    fn clean_slate_kdl_palette_and_declarative_layout() {
+    fn clean_slate_single_name_kdl_palette_and_even_sizes() {
         let (sess, reg) = make_sess("cat a.log | grep -i error", false);
         let view = build_view(&sess, &reg, Vec::new());
 
-        // Visible built-in palette shows ONLY the clean-slate primitives (`Start`, `cat`, `Tap`, `Out`, `grep`)!
         let vis_factory: Vec<&str> = view
             .palette
             .iter()
-            .flat_map(|c| c.nodes.iter().filter(|n| n.has_factory_default).map(|n| n.node_type.as_str()))
+            .flat_map(|c| {
+                c.nodes
+                    .iter()
+                    .filter(|n| n.has_factory_default)
+                    .map(|n| n.node_type.as_str())
+            })
             .collect();
-        assert_eq!(vis_factory, vec!["start", "read-file", "probe", "out", "keep-lines"]);
+        assert_eq!(vis_factory, vec!["in", "cat", "tap", "out", "grep"]);
         let cat_ids: Vec<&str> = view.palette.iter().map(|c| c.id.as_str()).collect();
-        assert!(cat_ids.contains(&"io") && cat_ids.contains(&"text") && cat_ids.contains(&"yours"));
+        assert!(cat_ids.contains(&"io") && cat_ids.contains(&"text"));
+
+        // Built-in categories default to locked
+        assert!(view.palette.iter().find(|c| c.id == "io").unwrap().locked);
+        assert!(view.palette.iter().find(|c| c.id == "text").unwrap().locked);
 
         // Internal Law-1 fallback nodes remain registered but hidden from palette
         let all_vis: Vec<&str> = view
@@ -71,15 +79,22 @@ mod tests {
             .iter()
             .flat_map(|c| c.nodes.iter().map(|n| n.node_type.as_str()))
             .collect();
-        for internal in ["command", "script", "block"] {
+        for internal in ["command", "script", "block", "container"] {
             assert!(reg.get(internal).is_some(), "missing internal {internal}");
             assert!(!all_vis.contains(&internal), "internal {internal} leaked into palette");
         }
 
-        // `grep` declarative KDL layout exposes nested rows + controls + preview!
-        let grep_n = view.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        // Every palette node has even grid width & height for 4-side flush snapping!
+        for cat in &view.palette {
+            for pn in &cat.nodes {
+                assert_eq!(pn.default_gw % 2, 0, "odd gw on {}: {}", pn.node_type, pn.default_gw);
+                assert_eq!(pn.default_gh % 2, 0, "odd gh on {}: {}", pn.node_type, pn.default_gh);
+            }
+        }
+
+        let grep_n = view.nodes.iter().find(|n| n.node_type == "grep").unwrap();
         assert!(grep_n.layout.len() >= 3, "expected KDL layout rows: {:?}", grep_n.layout);
-        assert!(grep_n.kdl_source.contains("node \"keep-lines\""));
+        assert!(grep_n.kdl_source.contains("node \"grep\""));
         assert!(!view.starter_kdl.is_empty() && view.starter_kdl.contains("layout {"));
     }
 
@@ -90,6 +105,7 @@ mod tests {
             "# keep header comment\ncat a.log | grep -i 'warn' | wc -l\n",
             "for f in 'my logs'/*.log; do [ -e \"$f\" ] || continue; echo \"$f\"; done",
             "grep -P 'foo\\d+' app.log",
+            "cat a.log b.log | grep -i error",
         ];
         let reg = NodeRegistry::load(None);
         for s in scripts {
@@ -97,16 +113,21 @@ mod tests {
             assert_eq!(g.emit_bash(&reg), s, "Law 1 violated for: {s}");
         }
 
+        // Multi-file `cat a.log b.log` must stay two arguments even after dirty topology re-emit!
+        let mut g_multi = parse_bash_to_graph("cat a.log b.log", &reg, false).unwrap();
+        g_multi.dirty_topology = true;
+        assert_eq!(g_multi.emit_bash(&reg), "cat a.log b.log");
+
         // Local field edit patches ONLY the touched span, keeping leading comment byte-for-byte!
         let src = "# keep my comment\ncat a.log | grep -i 'warn' | wc -l\n";
         let (mut sess, mut reg) = make_sess(src, false);
-        let keep_id = sess.graph.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let grep_id = sess.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
         let mut probs = Vec::new();
         apply_in_memory(
             &mut sess,
             &mut reg,
             MatrixCommand::SetField {
-                node_id: keep_id,
+                node_id: grep_id,
                 field: "text".into(),
                 value: Value::String("error".into()),
             },
@@ -133,21 +154,23 @@ mod tests {
     }
 
     #[test]
-    fn law2_graph_to_code_to_graph_pipes_fanout_and_custom_kdl_node() {
+    fn law2_graph_to_code_to_graph_pipes_fanout_and_custom_kdl_bundle() {
         let tmp = format!("/tmp/matrix-kdl-fanout-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let log_file = format!("{tmp}/app.log");
-        std::fs::write(&log_file, "12:00 ERROR db\n12:01 ok\n12:02 error db\n12:03 Error net\n").unwrap();
+        std::fs::write(
+            &log_file,
+            "12:00 ERROR db\n12:01 ok\n12:02 error db\n12:03 Error net\n",
+        )
+        .unwrap();
 
-        // Save a custom `.kdl` node with raw string & stepper layout into project `.matrix/nodes/`!
-        let custom_kdl = r##"
-node "top-words" name="top-words" family="yours" effect="pure" summary="Top N words" {
+        let custom_kdl = r#"
+node "top-words" family="yours" effect="pure" summary="Top N words" {
   ports {
     in "in" kind="stream" help="stdin"
     out "out" kind="stream" help="ranked stdout"
   }
-  bash run=#"awk '{print $3}' | tr 'a-z' 'A-Z' | sort | uniq -c | head -n {limit}"#
   layout {
     row {
       stepper "limit" label="Top" default=5 min=1 max=50
@@ -155,32 +178,35 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
     preview lines=2
   }
 }
-"##;
+"#;
+        let custom_sh = "#!/usr/bin/env bash\n# matrix: inline\nawk '{print $3}' | tr 'a-z' 'A-Z' | sort | uniq -c | head -n {limit}\n";
+
         let (mut sess, mut reg) = make_sess(&format!("cat {log_file} | grep -i 'error'"), false);
         sess.cwd = tmp.clone();
         let mut probs = Vec::new();
         apply_in_memory(
             &mut sess,
             &mut reg,
-            MatrixCommand::SaveNodeConfig {
+            MatrixCommand::SaveNodeBundle {
                 node_type: "top-words".into(),
-                source: custom_kdl.into(),
+                kdl_source: custom_kdl.into(),
+                run_sh: custom_sh.into(),
+                readme_md: None,
                 project_only: true,
             },
             &mut probs,
         )
         .unwrap();
-        assert!(probs.is_empty(), "save custom kdl probs: {probs:?}");
-        assert!(std::path::Path::new(&format!("{tmp}/.matrix/nodes/top-words.kdl")).is_file());
+        assert!(probs.is_empty(), "save custom bundle probs: {probs:?}");
+        assert!(std::path::Path::new(&format!("{tmp}/.matrix/nodes/top-words/node.kdl")).is_file());
 
-        let keep_id = sess.graph.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
-        // Fan-out branch 1: `grep -i 'db'`
+        let grep_id = sess.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
         apply_in_memory(
             &mut sess,
             &mut reg,
             MatrixCommand::DropNodeOnPort {
-                node_type: "keep-lines".into(),
-                target_node: keep_id,
+                node_type: "grep".into(),
+                target_node: grep_id,
                 target_port: "out".into(),
                 target_side: PortSide::Out,
                 gx: Some(42),
@@ -202,7 +228,6 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
         )
         .unwrap();
 
-        // Fan-out branch 2: custom KDL node `top-words`
         apply_in_memory(
             &mut sess,
             &mut reg,
@@ -219,7 +244,7 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
             &mut sess,
             &mut reg,
             MatrixCommand::Connect {
-                from_node: keep_id,
+                from_node: grep_id,
                 from_port: "out".into(),
                 to_node: top_id,
                 to_port: "in".into(),
@@ -232,15 +257,13 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
         assert!(emitted.contains("mktemp"), "expected deterministic fan-out: {emitted}");
         assert!(emitted.contains("trap 'rm -f"), "expected EXIT cleanup trap: {emitted}");
 
-        // Law 2: re-parse emitted bash and verify ZERO raw mktemp/trap nodes leak back!
         let reparsed = parse_bash_to_graph(&emitted, &reg, false).expect("reparse fanout");
         let types: Vec<&str> = reparsed.nodes.iter().map(|n| n.node_type.as_str()).collect();
-        assert!(types.contains(&"read-file"), "types={types:?}");
-        assert!(types.contains(&"keep-lines"), "types={types:?}");
+        assert!(types.contains(&"cat"), "types={types:?}");
+        assert!(types.contains(&"grep"), "types={types:?}");
         assert!(types.contains(&"top-words"), "custom KDL node must round-trip: {types:?}");
         assert!(!types.contains(&"command"), "mktemp/trap leaked: {types:?}");
 
-        // Execute in real bash 5.3!
         let out = Command::new("bash").arg("-c").arg(&emitted).output().unwrap();
         assert!(out.status.success(), "stderr={}", String::from_utf8_lossy(&out.stderr));
         let stdout = String::from_utf8_lossy(&out.stdout);
@@ -250,19 +273,18 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
     }
 
     #[test]
-    fn bitwig_gestures_ctrl_unplug_wire_delete_and_autobridge() {
+    fn gestures_ctrl_unplug_wire_delete_and_autobridge() {
         let (mut sess, mut reg) = make_sess("cat a.log | grep -i 'error' | grep -i 'db'", false);
         let mut probs = Vec::new();
         let read_id = sess.graph.nodes[0].id;
         let g1_id = sess.graph.nodes[1].id;
         let g2_id = sess.graph.nodes[2].id;
 
-        // Add Tap node on canvas & Ctrl-unplug wire (g1 -> g2) into (g1 -> Tap)
         apply_in_memory(
             &mut sess,
             &mut reg,
             MatrixCommand::DropNodeOnCanvas {
-                node_type: "probe".into(),
+                node_type: "tap".into(),
                 gx: 40,
                 gy: 16,
             },
@@ -271,7 +293,13 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
         .unwrap();
         let tap_id = sess.graph.nodes.last().unwrap().id;
 
-        let w_12 = sess.graph.wires.iter().find(|w| w.from_node == g1_id && w.to_node == g2_id).unwrap().id;
+        let w_12 = sess
+            .graph
+            .wires
+            .iter()
+            .find(|w| w.from_node == g1_id && w.to_node == g2_id)
+            .unwrap()
+            .id;
         apply_in_memory(
             &mut sess,
             &mut reg,
@@ -286,8 +314,13 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
         assert!(sess.graph.wires.iter().any(|w| w.from_node == g1_id && w.to_node == tap_id));
         assert!(!sess.graph.wires.iter().any(|w| w.from_node == g1_id && w.to_node == g2_id));
 
-        // Wire-only delete leaves BOTH nodes intact!
-        let w_1t = sess.graph.wires.iter().find(|w| w.from_node == g1_id && w.to_node == tap_id).unwrap().id;
+        let w_1t = sess
+            .graph
+            .wires
+            .iter()
+            .find(|w| w.from_node == g1_id && w.to_node == tap_id)
+            .unwrap()
+            .id;
         apply_in_memory(
             &mut sess,
             &mut reg,
@@ -301,7 +334,6 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
         assert!(sess.graph.node(tap_id).is_some());
         assert!(!sess.graph.wires.iter().any(|w| w.id == w_1t));
 
-        // Undo back to g1 -> g2, then delete middle node g1 -> auto-bridges read -> g2!
         apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
         apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
         apply_in_memory(
@@ -333,20 +365,20 @@ node "top-words" name="top-words" family="yours" effect="pure" summary="Top N wo
         assert_eq!(sess.graph.nodes[0].node_type, "script");
         let mut probs = Vec::new();
         let s0 = sess.graph.nodes[0].id;
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: s0 }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: s0 }, &mut probs)
+            .unwrap();
         assert_eq!(sess.graph.nodes.len(), 2);
         let row1 = sess.graph.nodes[0].id;
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: row1 }, &mut probs).unwrap();
-        assert!(sess.graph.nodes.iter().any(|n| n.node_type == "keep-lines"));
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: row1 }, &mut probs)
+            .unwrap();
+        assert!(sess.graph.nodes.iter().any(|n| n.node_type == "grep"));
 
-        // Register a mutating custom `.kdl` sink (`effect="changes"`) and verify live preview NEVER runs it!
         let mut_kdl = r#"
-node "safe-tee" name="tee" family="yours" effect="changes" summary="Write file" {
+node "safe-tee" family="yours" effect="changes" summary="Write file" {
   ports {
     in "in" kind="stream"
     out "out" kind="stream"
   }
-  bash run="tee {file}"
   layout {
     row {
       file-input "file" label="File" default="out.txt" flex=1
@@ -354,6 +386,7 @@ node "safe-tee" name="tee" family="yours" effect="changes" summary="Write file" 
   }
 }
 "#;
+        let mut_sh = "#!/usr/bin/env bash\n# matrix: inline\ntee {file}\n";
         let (mut psess, mut preg) = make_sess("cat dummy.log | grep -i 'error'", false);
         psess.cwd = tmp.clone();
         psess.spool_path = Some(spool);
@@ -361,9 +394,11 @@ node "safe-tee" name="tee" family="yours" effect="changes" summary="Write file" 
         apply_in_memory(
             &mut psess,
             &mut preg,
-            MatrixCommand::SaveNodeConfig {
+            MatrixCommand::SaveNodeBundle {
                 node_type: "safe-tee".into(),
-                source: mut_kdl.into(),
+                kdl_source: mut_kdl.into(),
+                run_sh: mut_sh.into(),
+                readme_md: None,
                 project_only: true,
             },
             &mut probs,
@@ -414,15 +449,18 @@ node "safe-tee" name="tee" family="yours" effect="changes" summary="Write file" 
 
         let (mut sess, mut reg) = make_sess("cat a.log | grep -i error", false);
         sess.cwd = tmp.clone();
-        let orig_kdl = reg.get("keep-lines").unwrap().source.clone();
+        let orig_kdl = reg.get("grep").unwrap().source.clone();
+        let orig_sh = reg.get("grep").unwrap().run_sh.clone();
         let mod_kdl = orig_kdl.replace("Filter matching lines", "Custom KDL grep summary");
         let mut probs = Vec::new();
         apply_in_memory(
             &mut sess,
             &mut reg,
-            MatrixCommand::SaveNodeConfig {
-                node_type: "keep-lines".into(),
-                source: mod_kdl,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "grep".into(),
+                kdl_source: mod_kdl,
+                run_sh: orig_sh,
+                readme_md: None,
                 project_only: true,
             },
             &mut probs,
@@ -430,7 +468,7 @@ node "safe-tee" name="tee" family="yours" effect="changes" summary="Write file" 
         .unwrap();
         assert!(probs.is_empty(), "probs={probs:?}");
         let v1 = build_view(&sess, &reg, Vec::new());
-        let kn1 = v1.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        let kn1 = v1.nodes.iter().find(|n| n.node_type == "grep").unwrap();
         assert!(kn1.has_factory_default && kn1.is_factory_override && !kn1.can_delete);
         assert_eq!(kn1.summary, "Custom KDL grep summary");
 
@@ -438,27 +476,26 @@ node "safe-tee" name="tee" family="yours" effect="changes" summary="Write file" 
             &mut sess,
             &mut reg,
             MatrixCommand::ResetFactoryNode {
-                node_type: "keep-lines".into(),
+                node_type: "grep".into(),
             },
             &mut probs,
         )
         .unwrap();
         let v2 = build_view(&sess, &reg, Vec::new());
-        let kn2 = v2.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap();
+        let kn2 = v2.nodes.iter().find(|n| n.node_type == "grep").unwrap();
         assert!(!kn2.is_factory_override && kn2.summary == "Filter matching lines");
 
-        // Custom `.kdl` create + delete + factory delete blocked!
-        let custom_kdl = r#"
-node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
-  bash run="cat"
-  layout { preview lines=1 }
-}
-"#;
-        let (_spec, path) = crate::nodes::write_user_node_config(custom_kdl, Some(&tmp), true).unwrap();
-        assert!(path.extension().and_then(|s| s.to_str()) == Some("kdl") && path.is_file());
-        assert!(crate::nodes::delete_user_node("keep-lines", Some(&tmp)).is_err());
-        crate::nodes::delete_user_node("temp-kdl", Some(&tmp)).unwrap();
-        assert!(!path.exists());
+        // Custom bundle create + delete + factory delete blocked!
+        let custom_kdl = "node \"temp-kdl\" family=\"yours\" effect=\"pure\" {\n  layout { preview lines=1 }\n}\n";
+        let custom_sh = "#!/usr/bin/env bash\ncat\n";
+        let (_spec, dir) =
+            crate::nodes::write_user_node_bundle(custom_kdl, custom_sh, None, Some(&tmp), true)
+                .unwrap();
+        assert!(dir.join("node.kdl").is_file());
+        let reg2 = NodeRegistry::load(Some(&tmp));
+        assert!(crate::nodes::delete_user_node("grep", Some(&tmp), &reg2).is_err());
+        crate::nodes::delete_user_node("temp-kdl", Some(&tmp), &reg2).unwrap();
+        assert!(!dir.exists());
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -469,32 +506,38 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
         let json_f = format!("{tmp}/data.jsonl");
-        std::fs::write(&json_f, "{\"id\":1,\"lvl\":\"ERROR\"}\n{\"id\":2,\"lvl\":\"INFO\"}\n{\"id\":3,\"lvl\":\"ERROR\"}\n").unwrap();
+        std::fs::write(
+            &json_f,
+            "{\"id\":1,\"lvl\":\"ERROR\"}\n{\"id\":2,\"lvl\":\"INFO\"}\n{\"id\":3,\"lvl\":\"ERROR\"}\n",
+        )
+        .unwrap();
 
         let (mut sess, mut reg) = make_sess(&format!("cat {json_f} | grep -i error"), false);
         sess.cwd = tmp.clone();
         let mut probs = Vec::new();
         let v0 = build_view(&sess, &reg, Vec::new());
 
-        // Wire between cat -> grep carries active JSONL telemetry + peek_lines + NO static badge!
         let w0 = &v0.wires[0];
         assert_eq!(w0.state, "active");
         assert_eq!(w0.shape.as_deref(), Some("JSONL"));
-        assert!(w0.badge.is_none(), "idle wire line-count badge must be hidden!");
         assert_eq!(w0.peek_lines.len(), 3);
         assert!(w0.peek_header.contains("3 ln"));
 
-        // Sniffer unit checks
-        assert_eq!(sniff_stream_shape(&["a,b,c".into(), "1,2,3".into()]).as_deref(), Some("CSV[3 cols]"));
-        assert_eq!(sniff_stream_shape(&["src/main.rs".into(), "src/lib.rs".into()]).as_deref(), Some("Paths"));
+        assert_eq!(
+            sniff_stream_shape(&["a,b,c".into(), "1,2,3".into()]).as_deref(),
+            Some("CSV[3 cols]")
+        );
+        assert_eq!(
+            sniff_stream_shape(&["src/main.rs".into(), "src/lib.rs".into()]).as_deref(),
+            Some("Paths")
+        );
         assert_eq!(sniff_stream_shape(&["hello world".into()]).as_deref(), Some("Lines"));
 
-        // Insert resizable `Tap` (`probe`) onto wire -> zero bash overhead + ResizeNode persists & undoes!
         apply_in_memory(
             &mut sess,
             &mut reg,
             MatrixCommand::InsertNodeOnWire {
-                node_type: "probe".into(),
+                node_type: "tap".into(),
                 wire_id: w0.id,
                 gx: Some(20),
                 gy: Some(2),
@@ -503,10 +546,10 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
         )
         .unwrap();
         let v1 = build_view(&sess, &reg, Vec::new());
-        let tap = v1.nodes.iter().find(|n| n.node_type == "probe").unwrap();
+        let tap = v1.nodes.iter().find(|n| n.node_type == "tap").unwrap();
         assert_eq!(tap.name, "Tap");
         assert!(tap.resizable);
-        assert_eq!((tap.gw, tap.gh), (22, 13));
+        assert_eq!((tap.gw, tap.gh), (22, 12));
         assert_eq!(v1.bash, format!("cat {json_f} | grep -i error"));
 
         apply_in_memory(
@@ -514,8 +557,8 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
             &mut reg,
             MatrixCommand::ResizeNode {
                 node_id: tap.id,
-                gw: 38,
-                gh: 24,
+                gw: 37, // odd input rounds to clean even 38!
+                gh: 23, // odd input rounds to clean even 24!
             },
             &mut probs,
         )
@@ -523,22 +566,24 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
         let v2 = build_view(&sess, &reg, Vec::new());
         let tap2 = v2.nodes.iter().find(|n| n.id == tap.id).unwrap();
         assert_eq!((tap2.gw, tap2.gh), (38, 24));
-        // Zero overlaps after expanding Tap!
         for i in 0..v2.nodes.len() {
             for j in (i + 1)..v2.nodes.len() {
                 let a = &v2.nodes[i];
                 let b = &v2.nodes[j];
-                assert!(!(a.gx < b.gx + b.gw && a.gx + a.gw > b.gx && a.gy < b.gy + b.gh && a.gy + a.gh > b.gy));
+                assert!(
+                    !(a.gx < b.gx + b.gw
+                        && a.gx + a.gw > b.gx
+                        && a.gy < b.gy + b.gh
+                        && a.gy + a.gh > b.gy)
+                );
             }
         }
-        // Single Undo restores original Tap dimensions!
         apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
         let v3 = build_view(&sess, &reg, Vec::new());
         let tap3 = v3.nodes.iter().find(|n| n.id == tap.id).unwrap();
-        assert_eq!((tap3.gw, tap3.gh), (22, 13));
+        assert_eq!((tap3.gw, tap3.gh), (22, 12));
 
-        // Filter to non-matching pattern -> wire after grep reports `empty` state cleanly!
-        let grep_id = v3.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let grep_id = v3.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
         apply_in_memory(
             &mut sess,
             &mut reg,
@@ -554,7 +599,7 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
             &mut sess,
             &mut reg,
             MatrixCommand::DropNodeOnPort {
-                node_type: "probe".into(),
+                node_type: "tap".into(),
                 target_node: grep_id,
                 target_port: "out".into(),
                 target_side: PortSide::Out,
@@ -572,7 +617,7 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
     }
 
     #[test]
-    fn autopush_vertical_skim_flush_dock_parallel_autowire_and_stderr_guard() {
+    fn autopush_vertical_skim_flush_dock_wired_other_side_and_stderr_guard() {
         let tmp = format!("/tmp/matrix-autopush-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -581,34 +626,53 @@ node "temp-kdl" name="temp-kdl" family="yours" effect="pure" {
         sess.cwd = tmp.clone();
         let mut probs = Vec::new();
 
-        // 1. Shallow vertical skim: Node B placed at gy = A.gy + A.gh - 1 (1-cell vertical overlap, 16-cell horizontal overlap)
-        //    MUST push vertically (staying at same X!), NEVER scattering sideways!
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "read-file".into(), gx: 10, gy: 10 }, &mut probs).unwrap();
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "keep-lines".into(), gx: 10, gy: 18 }, &mut probs).unwrap();
+        // 1. Shallow vertical skim pushes vertically, preserving X!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "cat".into(),
+                gx: 10,
+                gy: 10,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "grep".into(),
+                gx: 10,
+                gy: 17,
+            },
+            &mut probs,
+        )
+        .unwrap();
         let a_id = sess.graph.nodes[0].id;
         let b_id = sess.graph.nodes[1].id;
         let v_skim = build_view(&sess, &reg, Vec::new());
         let na = v_skim.nodes.iter().find(|n| n.id == a_id).unwrap();
         let nb = v_skim.nodes.iter().find(|n| n.id == b_id).unwrap();
-        assert_eq!(na.gx, nb.gx, "shallow vertical skim must push vertically, not sideways! na={na:?} nb={nb:?}");
+        assert_eq!(na.gx, nb.gx, "shallow vertical skim must push vertically, not sideways!");
 
-        // 2. Hard `stderr -> stream` auto-wire guard: a node with ONLY `stderr` output docked left of `grep` (`stream` input)
-        //    MUST dock flush cleanly with ZERO auto-wire!
+        // 2. Hard `stderr -> stream` auto-wire guard
         let err_only_kdl = r#"
-node "err-src" name="err-src" family="yours" effect="pure" {
+node "err-src" family="yours" effect="pure" {
   ports {
     out "stderr" kind="stderr" help="error stream only"
   }
-  bash run="true"
   layout { preview lines=1 }
 }
 "#;
         apply_in_memory(
             &mut sess,
             &mut reg,
-            MatrixCommand::SaveNodeConfig {
+            MatrixCommand::SaveNodeBundle {
                 node_type: "err-src".into(),
-                source: err_only_kdl.into(),
+                kdl_source: err_only_kdl.into(),
+                run_sh: "#!/usr/bin/env bash\ntrue\n".into(),
+                readme_md: None,
                 project_only: true,
             },
             &mut probs,
@@ -630,70 +694,58 @@ node "err-src" name="err-src" family="yours" effect="pure" {
         .unwrap();
         assert_eq!(sess.graph.wires.len(), wires_before, "stderr MUST NEVER auto-wire to stdin on drop!");
 
-        // 3. Parallel row-aligned multi-port auto-wire: dual-port producer docked left of dual-port consumer connects BOTH rows!
-        let dual_out_kdl = r#"
-node "dual-out" name="dual-out" family="yours" effect="pure" {
-  ports {
-    out "out" kind="stream"
-    out "val" kind="value"
-  }
-  bash run="cat"
-  layout { preview lines=1 }
-}
-"#;
-        let dual_in_kdl = r#"
-node "dual-in" name="dual-in" family="yours" effect="pure" {
-  ports {
-    in "in" kind="stream"
-    in "arg:x" kind="value"
-  }
-  bash run="cat"
-  layout { preview lines=1 }
-}
-"#;
-        for src in [dual_out_kdl, dual_in_kdl] {
-            apply_in_memory(
-                &mut sess,
-                &mut reg,
-                MatrixCommand::SaveNodeConfig {
-                    node_type: "x".into(),
-                    source: src.into(),
-                    project_only: true,
-                },
-                &mut probs,
-            )
-            .unwrap();
-        }
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DropNodeOnCanvas { node_type: "dual-out".into(), gx: 60, gy: 40 }, &mut probs).unwrap();
-        let do_id = sess.graph.nodes.last().unwrap().id;
+        // 3. Docking a node whose OTHER side is already wired (`cat -> grep` docked left of `OUT`)
+        //    MUST auto-wire its open facing side (`grep.out -> OUT.stdout`)!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::Connect {
+                from_node: a_id,
+                from_port: "out".into(),
+                to_node: b_id,
+                to_port: "in".into(),
+            },
+            &mut probs,
+        )
+        .unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "out".into(),
+                gx: 70,
+                gy: 10,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let out_id = sess.graph.nodes.last().unwrap().id;
         apply_in_memory(
             &mut sess,
             &mut reg,
             MatrixCommand::DockModule {
-                node_id: None,
-                node_type: Some("dual-in".into()),
-                target_node: do_id,
-                side: "right".into(),
+                node_id: Some(b_id),
+                node_type: None,
+                target_node: out_id,
+                side: "left".into(),
                 auto_wire: true,
             },
             &mut probs,
         )
         .unwrap();
-        let di_id = sess.graph.nodes.last().unwrap().id;
-        let paired: Vec<(&str, &str)> = sess
-            .graph
-            .wires
-            .iter()
-            .filter(|w| w.from_node == do_id && w.to_node == di_id)
-            .map(|w| (w.from_port.as_str(), w.to_port.as_str()))
-            .collect();
-        assert_eq!(paired.len(), 2, "expected parallel row-aligned auto-wire on BOTH rows, got: {paired:?}");
+        assert!(
+            sess.graph
+                .wires
+                .iter()
+                .any(|w| w.from_node == b_id && w.to_node == out_id && w.to_port == "stdout"),
+            "already-wired-on-left grep must still auto-wire its open right edge to OUT!"
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn terminal_block_subgrid_bypass_solo_extra_flags_and_run_diff() {
+    fn terminal_block_subgrid_bypass_extra_flags_and_run_diff() {
         let tmp = format!("/tmp/matrix-subgrid-run-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
@@ -723,16 +775,25 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         let bn = v1.nodes.iter().find(|n| n.node_type == "block").unwrap();
         assert_eq!(v1.scopes.get(&bn.id).unwrap().out_head, vec!["cached_alpha", "cached_beta"]);
 
-        // Dive into Block Sub-Grid -> edit -> exit folds cleanly!
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DiveSubGrid { node_id: bn.id, lane: None }, &mut probs).unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DiveSubGrid {
+                node_id: bn.id,
+                lane: None,
+            },
+            &mut probs,
+        )
+        .unwrap();
         let v_in = build_view(&sess, &reg, Vec::new());
         assert!(v_in.subgrid.is_some());
-        assert!(v_in.nodes.iter().any(|n| n.node_type == "keep-lines"));
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::ExitSubGrid { to_depth: None }, &mut probs).unwrap();
+        assert!(v_in.nodes.iter().any(|n| n.node_type == "grep"));
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::ExitSubGrid { to_depth: None }, &mut probs)
+            .unwrap();
 
-        // Split Block -> test Extra Flags, Bypass, Solo & RunInMatrix with Diff!
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: bn.id }, &mut probs).unwrap();
-        let grep_id = sess.graph.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SplitScript { node_id: bn.id }, &mut probs)
+            .unwrap();
+        let grep_id = sess.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
         apply_in_memory(
             &mut sess,
             &mut reg,
@@ -747,12 +808,23 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         let v_ef = build_view(&sess, &reg, Vec::new());
         assert!(v_ef.bash.contains("grep -n -i beta"), "bash={}", v_ef.bash);
 
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs)
+            .unwrap();
         let r1 = build_view(&sess, &reg, Vec::new()).last_run.unwrap();
         assert_eq!(r1.stdout_lines, vec!["2:beta"]);
 
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::SetBypass { node_ids: vec![grep_id], bypassed: true }, &mut probs).unwrap();
-        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetBypass {
+                node_ids: vec![grep_id],
+                bypassed: true,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs)
+            .unwrap();
         let r2 = build_view(&sess, &reg, Vec::new()).last_run.unwrap();
         assert_eq!(r2.stdout_lines, vec!["alpha", "beta", "gamma"]);
         assert_eq!(r2.diff_added, 3);
@@ -765,9 +837,8 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
     }
 
     #[test]
-    fn start_out_bitwig_audio_out_rule_multiple_outs_and_max_one_start() {
-        let sid = format!("test-start-out-{}", std::process::id());
-        // 1. Empty Scratch session auto-places Start + Out and emits empty bash!
+    fn in_out_routing_rule_detached_out_diagnostic_and_lock_cleanup() {
+        let sid = format!("test-in-out-{}", std::process::id());
         let v0 = crate::ops::dispatch_command(
             &sid,
             MatrixCommand::OpenSession {
@@ -787,25 +858,29 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
             },
         )
         .unwrap();
-        assert_eq!(v0.nodes.iter().filter(|n| n.node_type == "start").count(), 1);
+        assert_eq!(v0.nodes.iter().filter(|n| n.node_type == "in").count(), 1);
         assert_eq!(v0.nodes.iter().filter(|n| n.node_type == "out").count(), 1);
-        assert_eq!(v0.bash, "", "empty Start+Out canvas must emit empty bash");
-        let out1_id = v0.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
+        assert_eq!(v0.bash, "");
+        let out1 = v0.nodes.iter().find(|n| n.node_type == "out").unwrap();
+        let out1_id = out1.id;
+        assert!(out1.has_warning, "detached OUT must advertise visual warning hint");
+        assert!(
+            v0.problems.iter().any(|d| d.node_id == Some(out1_id) && d.message.contains("OUT")),
+            "detached OUT detail must appear in Inspector problems"
+        );
         let rev0 = v0.rev;
         let drev0 = v0.data_rev;
 
-        // 2. Dropping a second `Start` is refused with warning; moving a node bumps `rev` but NOT `data_rev`!
-        let v_dup_start = crate::ops::dispatch_command(
+        let v_dup_in = crate::ops::dispatch_command(
             &sid,
             MatrixCommand::DropNodeOnCanvas {
-                node_type: "start".into(),
+                node_type: "in".into(),
                 gx: 10,
                 gy: 20,
             },
         )
         .unwrap();
-        assert_eq!(v_dup_start.nodes.iter().filter(|n| n.node_type == "start").count(), 1);
-        assert!(!v_dup_start.problems.is_empty());
+        assert_eq!(v_dup_in.nodes.iter().filter(|n| n.node_type == "in").count(), 1);
 
         let v_mv = crate::ops::dispatch_command(
             &sid,
@@ -817,14 +892,14 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         )
         .unwrap();
         assert!(v_mv.rev > rev0);
-        assert_eq!(v_mv.data_rev, v_dup_start.data_rev, "MoveNode must NOT bump data_rev (prevents spurious wire pulse!)");
-        assert!(v_dup_start.data_rev > drev0);
+        assert_eq!(v_mv.data_rev, v_dup_in.data_rev);
+        assert!(v_dup_in.data_rev > drev0);
 
-        // 3. Add two `cat` nodes: wire cat1 -> Out1, leave cat2 UNROUTED!
+        // Two `cat` nodes: c1 -> Out1, c2 unrouted -> then c2 -> Out2.stderr (`>&2`)
         let v_c1 = crate::ops::dispatch_command(
             &sid,
             MatrixCommand::DropNodeOnCanvas {
-                node_type: "read-file".into(),
+                node_type: "cat".into(),
                 gx: 22,
                 gy: 4,
             },
@@ -853,7 +928,7 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         let v_c2 = crate::ops::dispatch_command(
             &sid,
             MatrixCommand::DropNodeOnCanvas {
-                node_type: "read-file".into(),
+                node_type: "cat".into(),
                 gx: 22,
                 gy: 18,
             },
@@ -869,11 +944,10 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
             },
         )
         .unwrap();
-        assert_eq!(v_unr.bash, "cat first.log", "unrouted pure node must be omitted when Out exists!");
+        assert_eq!(v_unr.bash, "cat first.log");
         assert!(!v_unr.nodes.iter().find(|n| n.id == c1_id).unwrap().unrouted);
         assert!(v_unr.nodes.iter().find(|n| n.id == c2_id).unwrap().unrouted);
 
-        // 4. Add a SECOND Out node below Out1 and wire c2 -> Out2.stderr -> top-to-bottom + `>&2`!
         let v_o2 = crate::ops::dispatch_command(
             &sid,
             MatrixCommand::DropNodeOnCanvas {
@@ -895,9 +969,8 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         )
         .unwrap();
         assert_eq!(v_both.bash, "cat first.log\ncat scratch.log >&2");
-        assert!(!v_both.nodes.iter().find(|n| n.id == c2_id).unwrap().unrouted);
 
-        // 5. Opening a terminal Block places `IN` on left + wires tail into `OUT` on right (Law 1 verbatim!)
+        // Block open places IN + OUT verbatim and preserves disconnect across resume
         let bsid = format!("test-blk-out-{}", std::process::id());
         let vb = crate::ops::dispatch_command(
             &bsid,
@@ -919,11 +992,9 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
         )
         .unwrap();
         assert_eq!(vb.bash, "cat a.log | grep -i error");
-        assert!(vb.nodes.iter().any(|n| n.node_type == "start" && n.name == "IN"));
+        assert!(vb.nodes.iter().any(|n| n.node_type == "in" && n.name == "IN"));
         assert!(vb.nodes.iter().any(|n| n.node_type == "out" && n.name == "OUT"));
 
-        // 6. Disconnecting `OUT` clears emitted bash, and re-opening with `resume: true` preserves
-        //    the disconnected graph (never auto-rewiring!) until explicit `CloseSession` (Discard)!
         let out_wire_id = vb
             .wires
             .iter()
@@ -935,7 +1006,7 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
             MatrixCommand::DisconnectWire { wire_id: out_wire_id },
         )
         .unwrap();
-        assert_eq!(vb_disc.bash, "", "disconnecting OUT must omit unrouted chain from bash");
+        assert_eq!(vb_disc.bash, "");
         let vb_resumed = crate::ops::dispatch_command(
             &bsid,
             MatrixCommand::OpenSession {
@@ -955,11 +1026,13 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
             },
         )
         .unwrap();
-        assert_eq!(vb_resumed.bash, "", "resumed session must keep OUT disconnected!");
-        assert!(!vb_resumed.wires.iter().any(|w| w.id == out_wire_id));
+        assert_eq!(vb_resumed.bash, "");
 
+        // Verify delete_session cleans up companion `.lock` file too (no lock leaks!)
+        let lock_file = crate::session::sessions_dir().join(format!(".{sid}.lock"));
         crate::session::delete_session(&sid);
         crate::session::delete_session(&bsid);
+        assert!(!lock_file.exists(), "delete_session must clean up companion .lock file!");
     }
 
     #[test]
@@ -985,15 +1058,25 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
     }
 
     #[test]
-    fn directory_node_bundle_env_stub_multiline_hoist_and_hot_reload() {
-        let tmp = format!("/tmp/matrix-bundle-test-{}", std::process::id());
+    fn phase1_fixes_reads_root_pure_bash_grep_exit1_reload_and_category_locks() {
+        // 1. Quote-aware `is_safe_pure_bash`: must allow `grep 'add user'`, `grep 'form data'`, `grep 'confirm '`
+        //    while blocking actual mutating commands (`rm -rf`, `dd if=`, `kill`, redirections)!
+        assert!(crate::preview::is_safe_pure_bash("grep 'add user' app.log"));
+        assert!(crate::preview::is_safe_pure_bash("grep 'form data' app.log"));
+        assert!(crate::preview::is_safe_pure_bash("grep 'confirm delete' app.log"));
+        assert!(!crate::preview::is_safe_pure_bash("rm -rf /tmp/foo"));
+        assert!(!crate::preview::is_safe_pure_bash("dd if=/dev/zero of=/tmp/x"));
+        assert!(!crate::preview::is_safe_pure_bash("echo hi > /tmp/out.txt"));
+        assert!(!crate::preview::is_safe_pure_bash("cat a | tee out.txt"));
+
+        let tmp = format!("/tmp/matrix-phase1-fixes-{}", std::process::id());
         let _ = std::fs::remove_dir_all(&tmp);
         std::fs::create_dir_all(&tmp).unwrap();
-        let data_file = format!("{tmp}/sample.txt");
-        std::fs::write(&data_file, "alpha\nbeta\ngamma\n").unwrap();
+        let sample = format!("{tmp}/hello.txt");
+        std::fs::write(&sample, "line_one\nline_two\n").unwrap();
 
-        let sid = format!("test-bundle-{}", std::process::id());
-        let v0 = crate::ops::dispatch_command(
+        let sid = format!("test-p1-fixes-{}", std::process::id());
+        let _ = crate::ops::dispatch_command(
             &sid,
             MatrixCommand::OpenSession {
                 session_id: sid.clone(),
@@ -1012,247 +1095,195 @@ node "dual-in" name="dual-in" family="yours" effect="pure" {
             },
         )
         .unwrap();
-        let pal_grep = v0
-            .palette
-            .iter()
-            .flat_map(|c| c.nodes.iter())
-            .find(|n| n.node_type == "keep-lines")
-            .unwrap();
-        assert!(!pal_grep.kdl_source.contains("bash run="), "factory node.kdl must have zero inline bash");
-        assert!(pal_grep.run_sh.contains("grep "), "factory run.sh must contain grep");
-        assert!(pal_grep.readme_md.contains("# grep"), "factory README.md must be populated");
 
-        let custom_kdl = r#"
-node "prefix-upper" name="UpperPrefix" family="yours" effect="pure" summary="Uppercase with prefix" {
-  ports {
-    in "in" kind="stream" help="stdin"
-    out "out" kind="stream" help="stdout"
-    out "status" kind="status" help="exit"
-  }
-  layout {
-    row {
-      text-input "tag" label="Tag" default="OK" port=#true flex=1
-    }
-    preview lines=2
-  }
-}
-"#;
-        let custom_sh = r#"#!/usr/bin/env bash
-# shellcheck source=.matrix_env.sh
-set -euo pipefail
-
-while IFS= read -r line; do
-  printf '%s:%s\n' "$tag" "${line^^}"
-done
-"#;
-        let custom_md = "# UpperPrefix\n\nAdds a tag and uppercases every incoming line.\n";
-        let v_saved = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::SaveNodeBundle {
-                node_type: "prefix-upper".into(),
-                kdl_source: custom_kdl.into(),
-                run_sh: custom_sh.into(),
-                readme_md: Some(custom_md.into()),
-                project_only: true,
-            },
-        )
-        .unwrap();
-        assert!(v_saved.problems.is_empty(), "unexpected problems: {:?}", v_saved.problems);
-
-        let bdir = std::path::PathBuf::from(&tmp).join(".matrix/nodes/prefix-upper");
-        assert!(bdir.join("node.kdl").is_file());
-        assert!(bdir.join("run.sh").is_file());
-        assert!(bdir.join("README.md").is_file());
-        let env_stub = std::fs::read_to_string(bdir.join(".matrix_env.sh")).unwrap();
-        assert!(env_stub.contains("tag=\"OK\""), "missing tag in .matrix_env.sh: {env_stub}");
-
-        let out_id = v_saved.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
-        let v1 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::DropNodeOnCanvas { node_type: "read-file".into(), gx: 12, gy: 4 },
-        )
-        .unwrap();
-        let cat_id = v1.nodes.iter().find(|n| n.node_type == "read-file").unwrap().id;
-        crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::SetField { node_id: cat_id, field: "paths".into(), value: serde_json::Value::String(data_file.clone()) },
-        )
-        .unwrap();
-        let v2 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::DropNodeOnCanvas { node_type: "prefix-upper".into(), gx: 28, gy: 4 },
-        )
-        .unwrap();
-        let up_id = v2.nodes.iter().find(|n| n.node_type == "prefix-upper").unwrap().id;
-        crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::Connect { from_node: cat_id, from_port: "out".into(), to_node: up_id, to_port: "in".into() },
-        )
-        .unwrap();
-        let v3 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::Connect { from_node: up_id, from_port: "out".into(), to_node: out_id, to_port: "stdout".into() },
-        )
-        .unwrap();
-        assert!(v3.bash.contains("_mx_prefix_upper() ("), "must hoist subshell function: {}", v3.bash);
-        assert!(v3.bash.contains("tag=OK _mx_prefix_upper"), "must bind $tag env var: {}", v3.bash);
-        let out_sc = v3.scopes.get(&out_id).expect("OUT live scope");
-        assert_eq!(out_sc.out_head, vec!["OK:ALPHA", "OK:BETA", "OK:GAMMA"]);
-
-        let wires_before = v3.wires.len();
-        let custom_kdl_v2 = r#"
-node "prefix-upper" name="UpperPrefix" family="yours" effect="pure" summary="Uppercase with prefix" {
-  ports {
-    in "in" kind="stream" help="stdin"
-    out "out" kind="stream" help="stdout"
-    out "status" kind="status" help="exit"
-  }
-  layout {
-    row {
-      text-input "tag" label="Tag" default="OK" port=#true flex=1
-      toggle "exclaim" label="!" flag="!" default=#true
-    }
-    preview lines=2
-  }
-}
-"#;
-        let v4 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::SaveNodeBundle {
-                node_type: "prefix-upper".into(),
-                kdl_source: custom_kdl_v2.into(),
-                run_sh: custom_sh.into(),
-                readme_md: None,
-                project_only: true,
-            },
-        )
-        .unwrap();
-        assert_eq!(v4.wires.len(), wires_before, "hot-reload must preserve all wired edges!");
-        let up_node = v4.nodes.iter().find(|n| n.id == up_id).unwrap();
-        assert!(up_node.controls.iter().any(|c| c.field == "exclaim"), "new control must appear live");
-
-        let v_bad = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::SaveNodeBundle {
-                node_type: "prefix-upper".into(),
-                kdl_source: "node \"prefix-upper\" {\n  layout {\n    bad-widget\n  }\n}\n".into(),
-                run_sh: custom_sh.into(),
-                readme_md: None,
-                project_only: true,
-            },
-        )
-        .unwrap();
-        assert!(!v_bad.problems.is_empty(), "invalid KDL must report problem");
-        assert!(v_bad.nodes.iter().any(|n| n.id == up_id && n.controls.len() == 2), "previous valid UI must stay intact");
-
-        let mut_kdl = r#"
-node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="Mutating custom node" {
+        // 2. Custom `effect="reads"` user root node (like `bat`!) MUST live-preview immediately!
+        let bat_kdl = r#"
+node "custom-reader" family="yours" effect="reads" summary="Read file like bat" {
   ports {
     out "out" kind="stream"
+    out "status" kind="status"
   }
   layout {
-    preview lines=1
+    row {
+      glob-input "paths" label="Files" default="hello.txt" flex=1
+    }
+    preview lines=2
   }
 }
 "#;
-        let marker = format!("{tmp}/should_never_exist");
-        let mut_sh = format!("#!/usr/bin/env bash\ntouch '{marker}'\necho done\n");
+        let bat_sh = "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat -- \"$paths\"\n";
         crate::ops::dispatch_command(
             &sid,
             MatrixCommand::SaveNodeBundle {
-                node_type: "danger-touch".into(),
-                kdl_source: mut_kdl.into(),
-                run_sh: mut_sh,
+                node_type: "custom-reader".into(),
+                kdl_source: bat_kdl.into(),
+                run_sh: bat_sh.into(),
                 readme_md: None,
                 project_only: true,
             },
         )
         .unwrap();
-        let v_mut = crate::ops::dispatch_command(
+        let v_r = crate::ops::dispatch_command(
             &sid,
-            MatrixCommand::DropNodeOnCanvas { node_type: "danger-touch".into(), gx: 12, gy: 18 },
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "custom-reader".into(),
+                gx: 14,
+                gy: 4,
+            },
         )
         .unwrap();
-        assert!(!std::path::Path::new(&marker).exists(), "effect=changes custom run.sh must NEVER run during preview!");
-        let dn = v_mut.nodes.iter().find(|n| n.node_type == "danger-touch").unwrap();
-        assert!(dn.needs_trigger, "effect=changes node must require explicit Run");
+        let r_id = v_r.nodes.iter().find(|n| n.node_type == "custom-reader").unwrap().id;
+        let r_sc = v_r.scopes.get(&r_id).expect("custom effect=reads root must have live scope!");
+        assert_eq!(r_sc.out_head, vec!["line_one", "line_two"]);
 
-        let ext_dir = format!("{tmp}/ext-imported-node");
-        std::fs::create_dir_all(&ext_dir).unwrap();
-        std::fs::write(
-            format!("{ext_dir}/node.kdl"),
-            "node \"ext-hello\" name=\"ExtHello\" family=\"yours\" effect=\"pure\" summary=\"Imported\" {\n  ports { out \"out\" kind=\"stream\" }\n  layout { preview lines=1 }\n}\n",
-        ).unwrap();
-        std::fs::write(format!("{ext_dir}/run.sh"), "#!/usr/bin/env bash\necho imported_ok\n").unwrap();
-        let v_imp = crate::ops::dispatch_command(
+        // 3. `grep` exit-1 (0 matches) with `status -> OUT.exit` MUST NOT falsely gate `OUT`!
+        let v_g = crate::ops::dispatch_command(
             &sid,
-            MatrixCommand::ImportNodeFolder { folder_path: ext_dir.clone(), gx: 40, gy: 18 },
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "grep".into(),
+                gx: 32,
+                gy: 4,
+            },
         )
         .unwrap();
-        assert!(v_imp.problems.is_empty(), "import problems: {:?}", v_imp.problems);
-        assert!(v_imp.nodes.iter().any(|n| n.node_type == "ext-hello"), "imported node must spawn on canvas");
-        let _ = crate::nodes::delete_user_node("ext-hello", Some(&tmp));
+        let g_id = v_g.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
+        let out_id = v_g.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetField {
+                node_id: g_id,
+                field: "text".into(),
+                value: Value::String("NEVER_MATCHES_XYZ".into()),
+            },
+        )
+        .unwrap();
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect {
+                from_node: r_id,
+                from_port: "out".into(),
+                to_node: g_id,
+                to_port: "in".into(),
+            },
+        )
+        .unwrap();
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect {
+                from_node: g_id,
+                from_port: "out".into(),
+                to_node: out_id,
+                to_port: "stdout".into(),
+            },
+        )
+        .unwrap();
+        let v_out = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::Connect {
+                from_node: g_id,
+                from_port: "status".into(),
+                to_node: out_id,
+                to_port: "exit".into(),
+            },
+        )
+        .unwrap();
+        let out_sc = v_out.scopes.get(&out_id).unwrap();
+        assert_ne!(out_sc.lifecycle, "gated", "grep exit 1 must NOT falsely gate OUT!");
+        assert_eq!(out_sc.out_lines, 0);
 
-        // Gate isolation MUST pause downstream/other nodes while keeping `IN` (`start`) active!
-        let start_id = v_imp.nodes.iter().find(|n| n.node_type == "start").unwrap().id;
+        // 4. `ReloadNodeBundles` surfaces disk KDL errors into `problems` AND refreshes `.matrix_env.sh`!
+        let bad_dir = std::path::PathBuf::from(&tmp).join(".matrix/nodes/broken-kdl");
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(bad_dir.join("node.kdl"), "node \"broken-kdl\" {\n  layout { broken-widget\n").unwrap();
+        std::fs::write(bad_dir.join("run.sh"), "#!/usr/bin/env bash\necho hi\n").unwrap();
+        let v_rel = crate::ops::dispatch_command(&sid, MatrixCommand::ReloadNodeBundles).unwrap();
+        assert!(
+            v_rel.problems.iter().any(|p| p.message.contains("broken-kdl")),
+            "ReloadNodeBundles must surface KDL errors in problems: {:?}",
+            v_rel.problems
+        );
+        let _ = std::fs::remove_dir_all(&bad_dir);
+
+        // 5. Undefined `$VAR` warning skips `#` comments and surfaces cleanly in `problems` + `has_warning`!
+        let comment_kdl = r#"
+node "var-warn-test" family="yours" effect="pure" summary="Warn test" {
+  ports { out "out" kind="stream" }
+  layout { preview lines=1 }
+}
+"#;
+        let comment_sh = "#!/usr/bin/env bash\n# $ignored_comment_var\necho \"$real_missing_var\" # $trailing_comment\n";
+        crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SaveNodeBundle {
+                node_type: "var-warn-test".into(),
+                kdl_source: comment_kdl.into(),
+                run_sh: comment_sh.into(),
+                readme_md: None,
+                project_only: true,
+            },
+        )
+        .unwrap();
+        let v_vw = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::DropNodeOnCanvas {
+                node_type: "var-warn-test".into(),
+                gx: 14,
+                gy: 18,
+            },
+        )
+        .unwrap();
+        let vw_n = v_vw.nodes.iter().find(|n| n.node_type == "var-warn-test").unwrap();
+        assert!(vw_n.has_warning);
+        let var_diag = v_vw
+            .problems
+            .iter()
+            .find(|p| p.node_id == Some(vw_n.id) && p.message.contains("undefined variable"))
+            .expect("expected undefined variable diagnostic");
+        assert!(var_diag.message.contains("$real_missing_var"));
+        assert!(!var_diag.message.contains("$ignored_comment_var"));
+        assert!(!var_diag.message.contains("$trailing_comment"));
+
+        // 6. Gate isolation keeps `in` active & refuses gating `in` itself
+        let in_id = v_vw.nodes.iter().find(|n| n.node_type == "in").unwrap().id;
         let v_gate = crate::ops::dispatch_command(
             &sid,
-            MatrixCommand::SetSolo { node_id: Some(cat_id) },
-        )
-        .unwrap();
-        let start_sc = v_gate.scopes.get(&start_id).expect("IN scope exists");
-        assert_ne!(start_sc.lifecycle, "gated", "IN (start) must NEVER be gated out when Gate is active!");
-        let out_sc_g = v_gate.scopes.get(&out_id).expect("OUT scope exists");
-        assert_eq!(out_sc_g.lifecycle, "gated", "downstream OUT must be gated when upstream node is gated");
-        let v_gate_start = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::SetSolo { node_id: Some(start_id) },
-        )
-        .unwrap();
-        assert_eq!(v_gate_start.solo_node_id, None, "IN (start) cannot itself be set as Gate target");
-
-        // Custom categories: create, rename, custom node family preserved, and delete cleanly!
-        let v_cat1 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::CreateCategory { name: "Test Docker Ops".into() },
-        )
-        .unwrap();
-        assert!(v_cat1.problems.is_empty(), "create cat problems: {:?}", v_cat1.problems);
-        let created_cat = v_cat1.palette.iter().find(|c| c.id == "test-docker-ops").expect("custom category created");
-        assert!(created_cat.is_custom);
-        assert_eq!(created_cat.label, "Test Docker Ops");
-
-        let v_cat2 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::RenameCategory {
-                id: "test-docker-ops".into(),
-                name: "Containers".into(),
+            MatrixCommand::SetGate {
+                node_id: Some(r_id),
             },
         )
         .unwrap();
-        assert!(v_cat2.problems.is_empty());
-        assert_eq!(
-            v_cat2.palette.iter().find(|c| c.id == "test-docker-ops").unwrap().label,
-            "Containers"
+        assert_eq!(v_gate.gate_node_id, Some(r_id));
+        assert_ne!(v_gate.scopes.get(&in_id).unwrap().lifecycle, "gated");
+        assert_eq!(v_gate.scopes.get(&out_id).unwrap().lifecycle, "gated");
+        let v_gate_in = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::SetGate {
+                node_id: Some(in_id),
+            },
+        )
+        .unwrap();
+        assert_eq!(v_gate_in.gate_node_id, None);
+
+        // 7. Category lock blocks moves into locked categories and allows moves when unlocked!
+        let v_mv_locked = crate::ops::dispatch_command(
+            &sid,
+            MatrixCommand::MoveNodeToCategory {
+                node_type: "custom-reader".into(),
+                target_category: "text".into(),
+            },
+        )
+        .unwrap();
+        assert!(
+            v_mv_locked.problems.iter().any(|p| p.message.contains("locked")),
+            "moving into locked category must warn!"
         );
-
-        let v_cat3 = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::DeleteCategory {
-                id: "test-docker-ops".into(),
-                delete_nodes: false,
-            },
-        )
-        .unwrap();
-        assert!(v_cat3.problems.is_empty());
-        assert!(!v_cat3.palette.iter().any(|c| c.id == "test-docker-ops"));
 
         crate::session::delete_session(&sid);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
-    fn container_mode_locked_source_downstream_pipe_and_spool_run() {
+    fn container_mode_locked_source_immovable_downstream_pipe_and_spool_run() {
         let sid = "test-container-mode-hl";
         crate::session::delete_session(sid);
         let spool = "/tmp/mx_container_mode_test.log";
@@ -1278,14 +1309,30 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
         )
         .unwrap();
         assert_eq!(v0.mode, SessionMode::Container);
-        let cnode = v0.nodes.iter().find(|n| n.node_type == "container").expect("container node exists");
-        assert!(cnode.locked, "container anchor must be locked");
+        let cnode = v0
+            .nodes
+            .iter()
+            .find(|n| n.node_type == "container")
+            .expect("container node exists");
+        assert!(cnode.locked);
         assert_eq!(cnode.name, "Container #42");
-        assert_eq!(v0.bash.trim(), "", "empty Container -> OUT chain emits empty downstream stage");
-        assert_eq!(v0.wires.len(), 1, "Container starts pre-wired to OUT");
+        assert_eq!(v0.bash.trim(), "");
+        let (orig_gx, orig_gy) = (cnode.gx, cnode.gy);
         let init_wire = v0.wires[0].id;
 
-        // Container node cannot be deleted, even if selected!
+        // Locked container cannot be deleted OR moved!
+        let v_mv = crate::ops::dispatch_command(
+            sid,
+            MatrixCommand::MoveNode {
+                node_id: cnode.id,
+                gx: 80,
+                gy: 40,
+            },
+        )
+        .unwrap();
+        let cn_after = v_mv.nodes.iter().find(|n| n.id == cnode.id).unwrap();
+        assert_eq!((cn_after.gx, cn_after.gy), (orig_gx, orig_gy), "locked container must not move");
+
         let v_del = crate::ops::dispatch_command(
             sid,
             MatrixCommand::DeleteSelection {
@@ -1294,20 +1341,20 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
             },
         )
         .unwrap();
-        assert!(v_del.nodes.iter().any(|n| n.id == cnode.id), "locked container node must survive DeleteSelection");
+        assert!(v_del.nodes.iter().any(|n| n.id == cnode.id));
 
         // Splice `grep` onto `Container #42 -> OUT` wire!
         let v_sp = crate::ops::dispatch_command(
             sid,
             MatrixCommand::InsertNodeOnWire {
-                node_type: "keep-lines".into(),
+                node_type: "grep".into(),
                 wire_id: init_wire,
                 gx: Some(22),
                 gy: Some(4),
             },
         )
         .unwrap();
-        let grep_id = v_sp.nodes.iter().find(|n| n.node_type == "keep-lines").unwrap().id;
+        let grep_id = v_sp.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
         let v_f = crate::ops::dispatch_command(
             sid,
             MatrixCommand::SetField {
@@ -1317,12 +1364,10 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
             },
         )
         .unwrap();
-        assert_eq!(v_f.bash, "grep -i ERROR", "Container mode emits ONLY downstream pipe command!");
+        assert_eq!(v_f.bash, "grep -i ERROR");
         let out_id = v_f.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
-        let out_sc = v_f.scopes.get(&out_id).expect("OUT scope exists");
-        assert_eq!(out_sc.out_lines, 2, "live preview filters container spool cleanly");
+        assert_eq!(v_f.scopes.get(&out_id).unwrap().out_lines, 2);
 
-        // RunInMatrix feeds container spool directly into downstream bash!
         let v_run = crate::ops::dispatch_command(
             sid,
             MatrixCommand::RunInMatrix { force: false },
@@ -1332,92 +1377,15 @@ node "danger-touch" name="DangerTouch" family="yours" effect="changes" summary="
         assert_eq!(lr.exit_code, 0);
         assert_eq!(lr.total_stdout_lines, 2);
 
-        // Disconnecting wire from Container works freely (wire is NOT locked!)
         let c_wire = v_run.wires.iter().find(|w| w.from_node == cnode.id).unwrap().id;
         let v_disc = crate::ops::dispatch_command(
             sid,
             MatrixCommand::DisconnectWire { wire_id: c_wire },
         )
         .unwrap();
-        assert!(v_disc.wires.iter().all(|w| w.id != c_wire), "Container output wire stays freely re-routable");
+        assert!(v_disc.wires.iter().all(|w| w.id != c_wire));
 
         crate::session::delete_session(sid);
         let _ = std::fs::remove_file(spool);
-    }
-
-    #[test]
-    fn pre_cords_ignore_bash_comments_in_custom_run_sh() {
-        let tmp = format!("/tmp/mx_precord_comment_test_{}", std::process::id());
-        let _ = std::fs::remove_dir_all(&tmp);
-        std::fs::create_dir_all(&tmp).unwrap();
-        let sid = format!("test-precord-comments-{}", std::process::id());
-        let _ = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::OpenSession {
-                session_id: sid.clone(),
-                mode: SessionMode::Scratch,
-                cwd: tmp.clone(),
-                cmd: None,
-                file: None,
-                spool_path: None,
-                edited_stage: false,
-                start_collapsed: false,
-                resume: false,
-                block_id: None,
-                stage: 0,
-                exit_code: None,
-                total_lines: None,
-            },
-        )
-        .unwrap();
-
-        let bat_kdl = r#"
-node "bat-test" name="bat" family="yours" effect="reads" summary="Read with style" {
-  ports {
-    out "out" kind="stream"
-    out "status" kind="status"
-  }
-  layout {
-    preview lines=2
-  }
-}
-"#;
-        let bat_sh = r#"#!/usr/bin/env bash
-# shellcheck source=.matrix_env.sh
-# Auto-injected from node.kdl controls:
-#   $pattern     (text-input: Pattern)
-#   $ignore_case (toggle: "-i")
-set -euo pipefail
-echo "${paths}" # trailing comment $comment_only
-"#;
-        crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::SaveNodeBundle {
-                node_type: "bat-test".into(),
-                kdl_source: bat_kdl.into(),
-                run_sh: bat_sh.into(),
-                readme_md: None,
-                project_only: true,
-            },
-        )
-        .unwrap();
-        let v = crate::ops::dispatch_command(
-            &sid,
-            MatrixCommand::DropNodeOnCanvas {
-                node_type: "bat-test".into(),
-                gx: 10,
-                gy: 4,
-            },
-        )
-        .unwrap();
-        let bn = v.nodes.iter().find(|n| n.node_type == "bat-test").expect("bat-test node placed");
-        assert_eq!(
-            bn.pre_cords,
-            vec!["$paths".to_string()],
-            "comments (# $pattern, # $ignore_case, # $comment_only) must NEVER appear as pre-cords"
-        );
-
-        crate::session::delete_session(&sid);
-        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

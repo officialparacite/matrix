@@ -1,10 +1,10 @@
 // Matrix primitive node: OUT (explicit terminal container output sink)
-node "out" name="OUT" family="io" effect="pure" summary="stdout · stderr · exit" gw=16 gh=9 {
+node "OUT" family="io" effect="pure" summary="stdout · stderr · exit" gw=16 gh=8 {
   words "out" "end" "output" "stdout" "stderr" "terminal" "sink" "print" "io" "exit"
 
   ports {
     in "stdout" kind="stream" mode="stdin" help="writes to terminal stdout (FD 1)"
-    in "stderr" kind="stream" mode="stdin" help="writes to terminal stderr (>&2)"
+    in "stderr" kind="stderr" mode="stdin" help="writes to terminal stderr (FD 2)"
     in "exit" kind="status" mode="trigger" help="controls final container exit status"
   }
 
