@@ -384,6 +384,14 @@ impl GraphState {
                 return None;
             }
             let rendered = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
+            // Do not splice compound/comment/newline edits directly into a wired pipeline/list!
+            let is_wired = self.wires.iter().any(|w| w.from_node == nid || w.to_node == nid);
+            if is_wired {
+                let syn = scan_unquoted_syntax(&rendered);
+                if syn.has_nl || syn.has_comment || syn.has_semi || syn.has_and_or {
+                    return None;
+                }
+            }
             edits.push((s, e, rendered));
         }
         edits.sort_by_key(|a| std::cmp::Reverse(a.0));
@@ -487,6 +495,33 @@ impl<'a> BashEmitter<'a> {
             order
         };
 
+        // Pre-identify nodes that are part of an upstream Capture subgraph (e.g. `A -> B -> D(Cap)` + `A -> C`)
+        // so shared fan-out producers feeding both a Capture consumer and a regular branch are hoisted as `_vN`!
+        let mut feeds_capture: HashSet<u32> = HashSet::new();
+        {
+            let mut q: VecDeque<u32> = VecDeque::new();
+            for w in &self.graph.wires {
+                if w.role == WireRole::Capture
+                    && !self.consumed.contains(&w.from_node)
+                    && !self.consumed.contains(&w.to_node)
+                    && feeds_capture.insert(w.from_node)
+                {
+                    q.push_back(w.from_node);
+                }
+            }
+            while let Some(cid) = q.pop_front() {
+                for w in &self.graph.wires {
+                    if w.to_node == cid
+                        && matches!(w.role, WireRole::Pipe | WireRole::Stderr)
+                        && !self.consumed.contains(&w.from_node)
+                        && feeds_capture.insert(w.from_node)
+                    {
+                        q.push_back(w.from_node);
+                    }
+                }
+            }
+        }
+
         for nid in topo_hoist_ids {
             if self.consumed.contains(&nid) {
                 continue;
@@ -496,7 +531,8 @@ impl<'a> BashEmitter<'a> {
             };
             let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
             let other_deg = non_capture_out.get(&n.id).copied().unwrap_or(0);
-            let hoist_mixed = cap_deg >= 1 && other_deg >= 1;
+            let shared_capture_fanout = other_deg >= 2 && feeds_capture.contains(&n.id);
+            let hoist_mixed = (cap_deg >= 1 && other_deg >= 1) || shared_capture_fanout;
             if (cap_deg >= 2 || hoist_mixed)
                 && !matches!(n.node_type.as_str(), "in" | "container" | "out")
                 && !self.var_names.contains_key(&n.id)
@@ -519,7 +555,7 @@ impl<'a> BashEmitter<'a> {
                     self.prefix_stmts.push(format!("{vname}=$({expr})"));
                 }
                 self.var_names.insert(n.id, vname.clone());
-                // If this producer also feeds downstream pipes/OUT, keep it available to emit `printf '%s\n' "$_vN"`
+                // If this producer also feeds downstream pipes/OUT, keep it available to emit `${_vN}`
                 if hoist_mixed {
                     self.consumed.remove(&n.id);
                 }
@@ -621,11 +657,14 @@ impl<'a> BashEmitter<'a> {
                 if s.is_empty() {
                     continue;
                 }
-                // Route stdout -> stderr (`>&2`) or stderr -> stdout (`2>&1 >/dev/null`) cleanly
-                if iw.to_port == "stderr" && iw.from_port != "stderr" {
-                    s = attach_out_redir(&s, ">&2");
-                } else if iw.to_port == "stdout" && iw.from_port == "stderr" {
-                    s = attach_out_redir(&s, "2>&1 >/dev/null");
+                // Route stdout -> stderr (`>&2`) or stderr -> stdout (`2>&1 >/dev/null`) cleanly;
+                // `emit_chain_from` already applies `OUT` redirs directly onto the tail stage.
+                if !has_fanout_or_flow {
+                    if iw.to_port == "stderr" && iw.from_port != "stderr" {
+                        s = attach_out_redir(&s, ">&2");
+                    } else if iw.to_port == "stdout" && iw.from_port == "stderr" {
+                        s = attach_out_redir(&s, "2>&1 >/dev/null");
+                    }
                 }
                 stmts.push(s);
             }
@@ -685,10 +724,15 @@ impl<'a> BashEmitter<'a> {
             .wires
             .iter()
             .filter(|w| {
-                w.from_node == node_id
-                    && w.role == WireRole::Pipe
-                    && !self.consumed.contains(&w.to_node)
-                    && !self.graph.is_leaf_tap(w.to_node)
+                if w.from_node != node_id || w.role != WireRole::Pipe || self.graph.is_leaf_tap(w.to_node) {
+                    return false;
+                }
+                let is_out = self
+                    .graph
+                    .node(w.to_node)
+                    .map(|n| n.node_type == "out")
+                    .unwrap_or(false);
+                is_out || !self.consumed.contains(&w.to_node)
             })
             .count()
     }
@@ -854,7 +898,10 @@ impl<'a> BashEmitter<'a> {
             if self.consumed.contains(&cur) {
                 break;
             }
-            self.consumed.insert(cur);
+            let is_hoisted_var = self.var_names.contains_key(&cur);
+            if !is_hoisted_var || stop_at == Some(cur) {
+                self.consumed.insert(cur);
+            }
             let skip_stage = self
                 .graph
                 .node(cur)
@@ -862,7 +909,7 @@ impl<'a> BashEmitter<'a> {
                 .unwrap_or(false);
             if !skip_stage {
                 let mut cmd = if let Some(vname) = self.var_names.get(&cur).cloned() {
-                    format!("printf '%s\\n' \"${vname}\"")
+                    format!("printf '%s' \"${{{vname}:+${{{vname}}}$'\\n'}}\"")
                 } else {
                     self.render_single_node(cur)
                 };
@@ -940,10 +987,11 @@ impl<'a> BashEmitter<'a> {
                 .unwrap_or(false);
             if !skip_stage {
                 let mut cmd = if let Some(vname) = self.var_names.get(&cur).cloned() {
+                    let emit_var = format!("printf '%s' \"${{{vname}:+${{{vname}}}$'\\n'}}\"");
                     if let Some(rcname) = self.rc_names.get(&cur).cloned() {
-                        format!("{{ printf '%s\\n' \"${vname}\"; (exit \"${rcname}\"); }}")
+                        format!("{{ {emit_var}; (exit \"${rcname}\"); }}")
                     } else {
-                        format!("printf '%s\\n' \"${vname}\"")
+                        emit_var
                     }
                 } else {
                     self.render_single_node(cur)
@@ -961,15 +1009,22 @@ impl<'a> BashEmitter<'a> {
             let mut stderr_outs: Vec<GraphWire> = Vec::new();
             let mut leaf_taps: Vec<u32> = Vec::new();
             let mut out_stderr_sink = false;
+            let mut out_stdout_from_stderr = false;
+            let mut direct_out_pipe_sinks: Vec<GraphWire> = Vec::new();
             for w in self.graph.wires.iter() {
                 if w.from_node != cur || !matches!(w.role, WireRole::Pipe | WireRole::Stderr) {
                     continue;
                 }
-                // Even if Step 3 already marked `OUT` consumed, still honor `B.out -> OUT.stderr` (`>&2`)!
+                // Even if Step 3 already marked `OUT` consumed, track direct `OUT` sinks for redirs & `A->OUT + A->B` fan-outs!
                 if let Some(tn) = self.graph.node(w.to_node) {
                     if tn.node_type == "out" && self.consumed.contains(&w.to_node) {
                         if w.to_port == "stderr" && w.from_port != "stderr" {
                             out_stderr_sink = true;
+                        } else if w.to_port == "stdout" && w.from_port == "stderr" {
+                            out_stdout_from_stderr = true;
+                        }
+                        if w.role == WireRole::Pipe {
+                            direct_out_pipe_sinks.push(w.clone());
                         }
                         continue;
                     }
@@ -1057,17 +1112,20 @@ impl<'a> BashEmitter<'a> {
                 }
             }
 
-            if pipe_outs.len() == 1 {
+            if pipe_outs.len() == 1 && direct_out_pipe_sinks.is_empty() {
                 let next_id = pipe_outs[0].to_node;
                 if let Some(nn) = self.graph.node(next_id) {
                     if nn.node_type == "out" {
                         self.consumed.insert(next_id);
-                        if pipe_outs[0].to_port == "stderr"
-                            && pipe_outs[0].from_port != "stderr"
-                            && !pipe_parts.is_empty()
-                        {
-                            if let Some(last) = pipe_parts.last_mut() {
-                                *last = attach_out_redir(last, ">&2");
+                        if !pipe_parts.is_empty() {
+                            if pipe_outs[0].to_port == "stderr" && pipe_outs[0].from_port != "stderr" {
+                                if let Some(last) = pipe_parts.last_mut() {
+                                    *last = attach_out_redir(last, ">&2");
+                                }
+                            } else if pipe_outs[0].to_port == "stdout" && pipe_outs[0].from_port == "stderr" {
+                                if let Some(last) = pipe_parts.last_mut() {
+                                    *last = attach_out_redir(last, "2>&1 >/dev/null");
+                                }
                             }
                         }
                         // Keep `cur` as the last command node (NOT `OUT`) so outgoing triggers/lists still emit!
@@ -1078,7 +1136,13 @@ impl<'a> BashEmitter<'a> {
                 continue;
             }
 
-            // Filter out `out` sinks when checking true fan-out branches (two `out` nodes should not emit empty subshell!)
+            // Collect direct `OUT` sinks (both consumed and unconsumed) alongside non-OUT branches so `A->OUT + A->B` fans out cleanly!
+            let mut out_sinks_here: Vec<GraphWire> = direct_out_pipe_sinks;
+            for w in &pipe_outs {
+                if self.graph.node(w.to_node).map(|n| n.node_type == "out").unwrap_or(false) {
+                    out_sinks_here.push(w.clone());
+                }
+            }
             let non_out_branches: Vec<GraphWire> = pipe_outs
                 .iter()
                 .filter(|w| {
@@ -1090,7 +1154,11 @@ impl<'a> BashEmitter<'a> {
                 .cloned()
                 .collect();
 
-            if non_out_branches.len() >= 2 {
+            let total_fanout = non_out_branches.len() + if !out_sinks_here.is_empty() && !non_out_branches.is_empty() { 1 } else { 0 };
+            if total_fanout >= 2 {
+                for ow in &out_sinks_here {
+                    self.consumed.insert(ow.to_node);
+                }
                 self.temp_idx += 1;
                 let tvar = format!("_m{}", self.temp_idx);
                 // Support fan-out directly from `IN.stdin` / `Container` / bypassed stage via `cat`,
@@ -1109,13 +1177,24 @@ impl<'a> BashEmitter<'a> {
                     format!("trap 'rm -f \"${tvar}\"' EXIT"),
                     attach_out_redir(&prod, &format!("> \"${tvar}\"")),
                 ];
+                if let Some(ow) = out_sinks_here.first() {
+                    let cat_br = if ow.to_port == "stderr" && ow.from_port != "stderr" {
+                        format!("cat < \"${tvar}\" >&2")
+                    } else {
+                        format!("cat < \"${tvar}\"")
+                    };
+                    sub_stmts.push(cat_br);
+                }
                 for br in non_out_branches {
                     let br_cmd = self.emit_chain_from(br.to_node, Some(&tvar));
                     if !br_cmd.is_empty() {
                         sub_stmts.push(br_cmd);
                     }
                 }
-                let has_nl_or_comment = sub_stmts.iter().any(|s| s.contains('\n') || s.contains('#'));
+                let has_nl_or_comment = sub_stmts.iter().any(|s| {
+                    let syn = scan_unquoted_syntax(s);
+                    syn.has_nl || syn.has_comment
+                });
                 fanout_stmt = Some(if has_nl_or_comment {
                     format!("(\n{}\n)", sub_stmts.join("\n"))
                 } else {
@@ -1134,9 +1213,15 @@ impl<'a> BashEmitter<'a> {
                 cur = non_out_branches[0].to_node;
                 continue;
             }
-            if out_stderr_sink && !pipe_parts.is_empty() {
-                if let Some(last) = pipe_parts.last_mut() {
-                    *last = attach_out_redir(last, ">&2");
+            if !pipe_parts.is_empty() {
+                if out_stderr_sink {
+                    if let Some(last) = pipe_parts.last_mut() {
+                        *last = attach_out_redir(last, ">&2");
+                    }
+                } else if out_stdout_from_stderr {
+                    if let Some(last) = pipe_parts.last_mut() {
+                        *last = attach_out_redir(last, "2>&1 >/dev/null");
+                    }
                 }
             }
             break;
@@ -1213,16 +1298,161 @@ pub(crate) fn strip_unescaped_trailing_semicolon(s: &str) -> &str {
     cur
 }
 
-/// Wrap a command snippet in `{ ... }` when it contains newlines, comments, or compound operators
+#[derive(Default)]
+struct UnquotedSyntax {
+    has_nl: bool,
+    has_comment: bool,
+    has_semi: bool,
+    has_pipe: bool,
+    has_and_or: bool,
+    has_fd_redir: bool,
+}
+
+/// Quote-aware scan of unquoted shell syntax so quoted `#`, `;`, `|`, `&&`, `||`
+/// (e.g., `grep '#error' | wc -l`) never trigger spurious `{ ... }` wrapping!
+fn scan_unquoted_syntax(s: &str) -> UnquotedSyntax {
+    let mut out = UnquotedSyntax::default();
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut paren_depth: usize = 0;
+    let mut brace_depth: usize = 0;
+    let mut at_word_start = true;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_s {
+            if b == b'\'' {
+                in_s = false;
+            }
+            if b == b'\n' {
+                out.has_nl = true;
+            }
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if in_d {
+            if b == b'\\' && i + 1 < bytes.len() {
+                if bytes[i + 1] == b'\n' {
+                    out.has_nl = true;
+                }
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_d = false;
+            }
+            if b == b'\n' {
+                out.has_nl = true;
+            }
+            at_word_start = false;
+            i += 1;
+            continue;
+        }
+        if b == b'\\' && i + 1 < bytes.len() {
+            if bytes[i + 1] == b'\n' {
+                out.has_nl = true;
+            }
+            at_word_start = false;
+            i += 2;
+            continue;
+        }
+        match b {
+            b'\'' => {
+                in_s = true;
+                at_word_start = false;
+            }
+            b'"' => {
+                in_d = true;
+                at_word_start = false;
+            }
+            b'\n' => {
+                out.has_nl = true;
+                at_word_start = true;
+            }
+            b'#' if at_word_start => {
+                out.has_comment = true;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            b'(' => {
+                paren_depth += 1;
+                at_word_start = true;
+            }
+            b')' => {
+                paren_depth = paren_depth.saturating_sub(1);
+                at_word_start = false;
+            }
+            b'{' if at_word_start => {
+                brace_depth += 1;
+                at_word_start = true;
+            }
+            b'}' if at_word_start && brace_depth > 0 => {
+                brace_depth -= 1;
+                at_word_start = false;
+            }
+            b';' => {
+                if paren_depth == 0 && brace_depth == 0 {
+                    out.has_semi = true;
+                }
+                at_word_start = true;
+            }
+            b'|' => {
+                if paren_depth == 0 && brace_depth == 0 {
+                    if i + 1 < bytes.len() && bytes[i + 1] == b'|' {
+                        out.has_and_or = true;
+                        at_word_start = true;
+                        i += 2;
+                        continue;
+                    }
+                    out.has_pipe = true;
+                }
+                at_word_start = true;
+            }
+            b'&' if i + 1 < bytes.len() && bytes[i + 1] == b'&' => {
+                if paren_depth == 0 && brace_depth == 0 {
+                    out.has_and_or = true;
+                }
+                at_word_start = true;
+                i += 2;
+                continue;
+            }
+            b'>' => {
+                if paren_depth == 0
+                    && brace_depth == 0
+                    && ((i + 1 < bytes.len() && bytes[i + 1] == b'&')
+                        || (i > 0 && bytes[i - 1].is_ascii_digit()))
+                {
+                    out.has_fd_redir = true;
+                }
+                at_word_start = true;
+            }
+            b' ' | b'\t' | b'\r' => {
+                at_word_start = true;
+            }
+            _ => {
+                at_word_start = false;
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Wrap a command snippet in `{ ... }` when it contains unquoted newlines, comments, or compound operators
 /// so joining into a pipeline, trigger (`&&`/`||`), or redirection never corrupts Bash grammar.
 fn wrap_compound_stage(cmd: &str, for_pipe: bool) -> String {
     let clean = strip_unescaped_trailing_semicolon(cmd.trim());
     if clean.is_empty() {
         return String::new();
     }
-    if clean.contains('\n') || clean.contains('#') {
+    let syn = scan_unquoted_syntax(clean);
+    if syn.has_nl || syn.has_comment {
         format!("{{\n{clean}\n}}")
-    } else if clean.contains(';') || (for_pipe && (clean.contains("&&") || clean.contains("||"))) {
+    } else if syn.has_semi || (for_pipe && syn.has_and_or) {
         format!("{{ {clean}; }}")
     } else {
         clean.to_string()
@@ -1244,9 +1474,10 @@ fn join_pipeline_stages(parts: &[String]) -> String {
 /// so stdin feeds the FIRST stage and comments or trailing `;` never break Bash syntax!
 fn attach_stdin_redir(cmd: &str, in_var: &str) -> String {
     let clean = strip_unescaped_trailing_semicolon(cmd.trim());
-    if clean.contains('\n') || clean.contains('#') {
+    let syn = scan_unquoted_syntax(clean);
+    if syn.has_nl || syn.has_comment {
         format!("{{\n{clean}\n}} < \"${in_var}\"")
-    } else if clean.contains('|') || clean.contains(';') || clean.contains("&&") || clean.contains("||") {
+    } else if syn.has_pipe || syn.has_semi || syn.has_and_or {
         format!("{{ {clean}; }} < \"${in_var}\"")
     } else {
         format!("{clean} < \"${in_var}\"")
@@ -1260,10 +1491,10 @@ fn attach_out_redir(cmd: &str, redir: &str) -> String {
     if clean.is_empty() {
         return String::new();
     }
-    let has_inline_fd_redir = redir.starts_with("2>&1") && (clean.contains(">&2") || clean.contains("2>"));
-    if clean.contains('\n') || clean.contains('#') {
+    let syn = scan_unquoted_syntax(clean);
+    if syn.has_nl || syn.has_comment {
         format!("{{\n{clean}\n}} {redir}")
-    } else if clean.contains(';') || clean.contains("&&") || clean.contains("||") || has_inline_fd_redir {
+    } else if syn.has_semi || syn.has_and_or || syn.has_fd_redir {
         format!("{{ {clean}; }} {redir}")
     } else {
         format!("{clean} {redir}")

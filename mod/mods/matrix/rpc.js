@@ -135,9 +135,15 @@ export const rpcMethods = {
         if (
           (cmdObj?.op === "set_field" && last.cmdObj.node_id === cmdObj.node_id && last.cmdObj.field === cmdObj.field)
           || ((cmdObj?.op === "move_node" || cmdObj?.op === "resize_node") && last.cmdObj.node_id === cmdObj.node_id)
-          || cmdObj?.op === "move_nodes"
         ) {
           last.cmdObj = cmdObj;
+          return;
+        }
+        if (cmdObj?.op === "move_nodes" && Array.isArray(last.cmdObj.moves) && Array.isArray(cmdObj.moves)) {
+          const byId = new Map();
+          for (let i = 0; i < last.cmdObj.moves.length; i++) byId.set(last.cmdObj.moves[i].node_id, last.cmdObj.moves[i]);
+          for (let i = 0; i < cmdObj.moves.length; i++) byId.set(cmdObj.moves[i].node_id, cmdObj.moves[i]);
+          last.cmdObj = { ...cmdObj, moves: [...byId.values()] };
           return;
         }
       }
@@ -276,14 +282,25 @@ export const rpcMethods = {
     const nodeById = new Map();
     const rawNodes = view?.nodes || [];
     for (let i = 0; i < rawNodes.length; i++) nodeById.set(rawNodes[i].id, rawNodes[i]);
-    if (view && typeof view === "object") view._nodeById = nodeById;
+    if (view && typeof view === "object") {
+      view._nodeById = nodeById;
+      const fset = new Set();
+      const fpairs = view.snap_rules?.forbidden_pairs;
+      if (Array.isArray(fpairs)) {
+        for (let i = 0; i < fpairs.length; i++) fset.add(`${fpairs[i][0]}:${fpairs[i][1]}`);
+      }
+      view._forbiddenSet = fset;
+    }
     this.graph = view;
     this.guardConfirm = false;
     const liveNodes = new Set((view.nodes || []).map(n => n.id));
     const liveWires = new Set((view.wires || []).map(w => w.id));
     this.sel.nodeIds = this.sel.nodeIds.filter(id => liveNodes.has(id));
     this.sel.wireIds = this.sel.wireIds.filter(id => liveWires.has(id));
-    if (this.hoverTarget?.kind === "node" && !liveNodes.has(this.hoverTarget.node?.id)) {
+    if (this.textEdit?.kind === "field" && !liveNodes.has(this.textEdit.nodeId)) {
+      this.cancelActiveTextEdit(cx, true);
+    }
+    if ((this.hoverTarget?.kind === "node" || this.hoverTarget?.kind === "port" || this.hoverTarget?.kind === "resize") && !liveNodes.has(this.hoverTarget.node?.id)) {
       this.hoverTarget = null;
       this.hoverKey = "";
     } else if (this.hoverTarget?.kind === "wire") {
@@ -298,7 +315,7 @@ export const rpcMethods = {
       const dk = this.drag.kind;
       const dragStale =
         ((dk === "node" || dk === "resize_node") && this.drag.node && !liveNodes.has(this.drag.node.id))
-        || (dk === "scroll_tap" && !liveNodes.has(this.drag.nodeId))
+        || ((dk === "scroll_tap" || dk === "scrub_stepper") && !liveNodes.has(this.drag.nodeId))
         || (dk === "wire" && !liveNodes.has(this.drag.fromNodeId))
         || ((dk === "wire_click" || dk === "unplug" || dk === "pwire_move" || dk === "pwire_resize") && !liveWires.has(this.drag.wireId));
       if (dragStale) {

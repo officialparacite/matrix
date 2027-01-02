@@ -401,6 +401,9 @@ pub(super) fn rewire_port_insertion(
     match target_side {
         PortSide::Out => {
             if let (Some(ni), Some(no)) = (new_in.clone(), new_out) {
+                if !can_connect_ports(graph, target_node, target_port, inserted_id, &ni, reg) {
+                    return;
+                }
                 let existing: Vec<GraphWire> = graph
                     .wires
                     .iter()
@@ -412,7 +415,15 @@ pub(super) fn rewire_port_insertion(
                     .retain(|w| !(w.from_node == target_node && w.from_port == target_port));
                 add_wire_checked(graph, target_node, target_port, inserted_id, &ni, reg, problems);
                 for ew in existing {
+                    let prev_len = graph.wires.len();
                     add_wire_checked(graph, inserted_id, &no, ew.to_node, &ew.to_port, reg, problems);
+                    if ew.role == WireRole::TriggerFail && graph.wires.len() > prev_len {
+                        if let Some(last) = graph.wires.last_mut() {
+                            if last.role == WireRole::TriggerOk {
+                                last.role = WireRole::TriggerFail;
+                            }
+                        }
+                    }
                 }
             } else if let Some(ni) = new_in {
                 add_wire_checked(graph, target_node, target_port, inserted_id, &ni, reg, problems);
@@ -420,6 +431,9 @@ pub(super) fn rewire_port_insertion(
         }
         PortSide::In => {
             if let (Some(ni), Some(no)) = (new_in, new_out.clone()) {
+                if !can_connect_ports(graph, inserted_id, &no, target_node, target_port, reg) {
+                    return;
+                }
                 let existing: Vec<GraphWire> = graph
                     .wires
                     .iter()
@@ -430,10 +444,21 @@ pub(super) fn rewire_port_insertion(
                     .wires
                     .retain(|w| !(w.to_node == target_node && w.to_port == target_port));
                 for ew in existing {
+                    let prev_len = graph.wires.len();
                     add_wire_checked(graph, ew.from_node, &ew.from_port, inserted_id, &ni, reg, problems);
+                    if ew.role == WireRole::TriggerFail && graph.wires.len() > prev_len {
+                        if let Some(last) = graph.wires.last_mut() {
+                            if last.role == WireRole::TriggerOk {
+                                last.role = WireRole::TriggerFail;
+                            }
+                        }
+                    }
                 }
                 add_wire_checked(graph, inserted_id, &no, target_node, target_port, reg, problems);
             } else if let Some(no) = new_out {
+                if !can_connect_ports(graph, inserted_id, &no, target_node, target_port, reg) {
+                    return;
+                }
                 graph
                     .wires
                     .retain(|w| !(w.to_node == target_node && w.to_port == target_port));
@@ -580,15 +605,16 @@ pub(super) fn infer_wire_role(
 }
 
 pub(super) fn bridge_and_detach_node(graph: &mut GraphState, nid: u32, reg: &NodeRegistry) {
+    let is_tap = graph.node(nid).map(|n| n.node_type == "tap").unwrap_or(false);
     let in_stream = graph
         .wires
         .iter()
-        .find(|w| w.to_node == nid && matches!(w.role, WireRole::Pipe | WireRole::Stderr))
+        .find(|w| w.to_node == nid && (is_tap || matches!(w.role, WireRole::Pipe | WireRole::Stderr)))
         .cloned();
     let out_streams: Vec<GraphWire> = graph
         .wires
         .iter()
-        .filter(|w| w.from_node == nid && matches!(w.role, WireRole::Pipe | WireRole::Stderr))
+        .filter(|w| w.from_node == nid && (is_tap || matches!(w.role, WireRole::Pipe | WireRole::Stderr)))
         .cloned()
         .collect();
     graph
@@ -606,8 +632,13 @@ pub(super) fn bridge_and_detach_node(graph: &mut GraphState, nid: u32, reg: &Nod
                 && can_connect_ports(graph, iw.from_node, &iw.from_port, ow.to_node, &ow.to_port, reg)
                 && !graph.would_cycle(iw.from_node, ow.to_node)
             {
-                let (kind, role) =
+                let (kind, mut role) =
                     infer_wire_role(graph, iw.from_node, &iw.from_port, ow.to_node, &ow.to_port, reg);
+                if (iw.role == WireRole::TriggerFail || ow.role == WireRole::TriggerFail)
+                    && role == WireRole::TriggerOk
+                {
+                    role = WireRole::TriggerFail;
+                }
                 let wid = graph.alloc_wire_id();
                 graph.wires.push(GraphWire {
                     id: wid,

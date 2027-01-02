@@ -173,10 +173,8 @@ pub(super) fn apply_patch_cmd(
                     .map(|(_, k)| k)
                     .unwrap_or(PortKind::Stream),
             };
-            let new_in = best_compatible_in_port(&canon, target_kind, &target_port, reg)
-                .or_else(|| default_in_port(&canon, reg));
-            let new_out = best_compatible_out_port(&canon, target_kind, &target_port, reg)
-                .or_else(|| default_out_port(&canon, reg));
+            let new_in = best_compatible_in_port(&canon, target_kind, &target_port, reg);
+            let new_out = best_compatible_out_port(&canon, target_kind, &target_port, reg);
 
             rewire_port_insertion(
                 &mut sess.graph,
@@ -777,8 +775,9 @@ pub(super) fn apply_patch_cmd(
                 .retain(|w| w.from_node != target_node && w.to_node != target_node);
 
             cleanup_removed_node_refs(sess, &[target_node], Some(rep_id));
-            if sess.pinned_node_id == Some(target_node) {
-                sess.pinned_node_id = if rep_type == target.node_type {
+            let replacing_with_existing = node_id.is_some();
+            if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(target_node) {
+                sess.pinned_node_id = if !replacing_with_existing && rep_type == target.node_type {
                     Some(rep_id)
                 } else {
                     None
@@ -968,10 +967,8 @@ pub(super) fn apply_patch_cmd(
                     .map(|(_, k)| k)
                     .unwrap_or(PortKind::Stream),
             };
-            let ni = best_compatible_in_port(&ntype, target_kind, &target_port, reg)
-                .or_else(|| default_in_port(&ntype, reg));
-            let no = best_compatible_out_port(&ntype, target_kind, &target_port, reg)
-                .or_else(|| default_out_port(&ntype, reg));
+            let ni = best_compatible_in_port(&ntype, target_kind, &target_port, reg);
+            let no = best_compatible_out_port(&ntype, target_kind, &target_port, reg);
             rewire_port_insertion(
                 &mut sess.graph,
                 node_id,
@@ -1108,7 +1105,7 @@ pub(super) fn apply_patch_cmd(
                 bridge_and_detach_node(&mut sess.graph, nid, reg);
                 sess.graph.nodes.retain(|n| n.id != nid);
                 cleanup_removed_node_refs(sess, &[nid], None);
-                if sess.pinned_node_id == Some(nid) {
+                if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(nid) {
                     sess.pinned_node_id = None;
                 }
                 sess.graph.dirty_topology = true;
@@ -1124,9 +1121,11 @@ pub(super) fn apply_patch_cmd(
                     && !nset.contains(&w.to_node)
             });
             cleanup_removed_node_refs(sess, &node_ids, None);
-            if let Some(pid) = sess.pinned_node_id {
-                if nset.contains(&pid) {
-                    sess.pinned_node_id = None;
+            if sess.subgrid_stack.is_empty() {
+                if let Some(pid) = sess.pinned_node_id {
+                    if nset.contains(&pid) {
+                        sess.pinned_node_id = None;
+                    }
                 }
             }
             sess.graph.dirty_topology = true;
@@ -1146,7 +1145,6 @@ pub(super) fn apply_patch_cmd(
             if existing.fields.get(&field) == Some(&value) {
                 return Ok(());
             }
-            let is_container = existing.node_type == "container";
             sess.push_undo();
             if let Some(n) = sess.graph.node_mut(node_id) {
                 n.fields.insert(field, value);
@@ -1154,7 +1152,7 @@ pub(super) fn apply_patch_cmd(
                     sess.graph.dirty_nodes.push(node_id);
                 }
             }
-            if !is_container && sess.pinned_node_id == Some(node_id) {
+            if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(node_id) {
                 sess.pinned_node_id = None;
             }
         }
@@ -1179,7 +1177,7 @@ pub(super) fn apply_patch_cmd(
                     sess.graph.dirty_nodes.push(node_id);
                 }
             }
-            if sess.pinned_node_id == Some(node_id) {
+            if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(node_id) {
                 sess.pinned_node_id = None;
             }
         }
@@ -1195,7 +1193,7 @@ pub(super) fn apply_patch_cmd(
             if let Some(n) = sess.graph.node_mut(node_id) {
                 n.bypassed = !n.bypassed;
             }
-            if sess.pinned_node_id == Some(node_id) {
+            if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(node_id) {
                 sess.pinned_node_id = None;
             }
             sess.graph.dirty_topology = true;
@@ -1220,7 +1218,7 @@ pub(super) fn apply_patch_cmd(
                     && !matches!(n.node_type.as_str(), "tap" | "in" | "out" | "container")
                 {
                     n.bypassed = bypassed;
-                    if sess.pinned_node_id == Some(n.id) {
+                    if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(n.id) {
                         sess.pinned_node_id = None;
                     }
                 }
@@ -1406,12 +1404,14 @@ pub(super) fn apply_patch_cmd(
                         problems,
                     );
                 }
-                if sess.pinned_node_id == Some(node_id) {
-                    sess.pinned_node_id = Some(last_id);
-                } else if sess.spool_path.is_none() {
-                    if let Some(sp) = block_spool {
-                        sess.spool_path = Some(sp);
+                if sess.subgrid_stack.is_empty() {
+                    if sess.pinned_node_id == Some(node_id) {
                         sess.pinned_node_id = Some(last_id);
+                    } else if sess.spool_path.is_none() {
+                        if let Some(sp) = block_spool {
+                            sess.spool_path = Some(sp);
+                            sess.pinned_node_id = Some(last_id);
+                        }
                     }
                 }
             }
@@ -1511,9 +1511,11 @@ pub(super) fn apply_patch_cmd(
             }
             let removed_vec: Vec<u32> = sub_ids.into_iter().collect();
             cleanup_removed_node_refs(sess, &removed_vec, Some(sid));
-            if let Some(pid) = sess.pinned_node_id {
-                if removed_vec.contains(&pid) {
-                    sess.pinned_node_id = None;
+            if sess.subgrid_stack.is_empty() {
+                if let Some(pid) = sess.pinned_node_id {
+                    if removed_vec.contains(&pid) {
+                        sess.pinned_node_id = None;
+                    }
                 }
             }
             resolve_collisions(&mut sess.graph, &[sid], reg);
@@ -1756,10 +1758,12 @@ pub(super) fn apply_patch_cmd(
             if let Some(prev) = sess.undo.pop() {
                 sess.redo.push(sess.snapshot());
                 sess.graph = prev.graph;
-                sess.pinned_node_id = prev
-                    .pinned_node_id
-                    .filter(|&pid| sess.graph.node(pid).is_some());
-                sess.spool_path = prev.spool_path;
+                if sess.subgrid_stack.is_empty() {
+                    sess.pinned_node_id = prev
+                        .pinned_node_id
+                        .filter(|&pid| sess.graph.node(pid).is_some());
+                    sess.spool_path = prev.spool_path;
+                }
             }
         }
 
@@ -1767,10 +1771,12 @@ pub(super) fn apply_patch_cmd(
             if let Some(next) = sess.redo.pop() {
                 sess.undo.push(sess.snapshot());
                 sess.graph = next.graph;
-                sess.pinned_node_id = next
-                    .pinned_node_id
-                    .filter(|&pid| sess.graph.node(pid).is_some());
-                sess.spool_path = next.spool_path;
+                if sess.subgrid_stack.is_empty() {
+                    sess.pinned_node_id = next
+                        .pinned_node_id
+                        .filter(|&pid| sess.graph.node(pid).is_some());
+                    sess.spool_path = next.spool_path;
+                }
             }
         }
 

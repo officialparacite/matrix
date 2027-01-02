@@ -2365,3 +2365,64 @@ fn post_audit_v2_security_parser_and_debugger_regressions() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+
+#[test]
+fn audit_v3_matrix_parser_graph_and_bundle_regressions() {
+    let _cfg = TestConfigGuard::new("audit_v3_matrix");
+    let reg = NodeRegistry::load(None);
+
+    // MR-H1: `sleep 1 &` must preserve `&` (not stripped by Semicolon clamp)
+    let g_bg = crate::shfmt::parse_bash_to_graph("sleep 1 &", &reg, false).unwrap();
+    let out_bg = g_bg.emit_bash(&reg);
+    assert_eq!(out_bg.trim(), "sleep 1 &", "background & stripped: {out_bg:?}");
+
+    // MR-H2: Bare redirection statements (`> foo`) must not be dropped
+    let g_redir = crate::shfmt::parse_bash_to_graph("> /tmp/mx_bare_redir", &reg, false).unwrap();
+    let out_redir = g_redir.emit_bash(&reg);
+    assert_eq!(out_redir.trim(), "> /tmp/mx_bare_redir", "bare redir dropped: {out_redir:?}");
+
+    // MR-H5: `cat ~/notes.txt` and `cat a\ b/*.log` preserve tilde & unquoted glob
+    let g_tilde = crate::shfmt::parse_bash_to_graph("cat ~/notes.txt", &reg, false).unwrap();
+    assert_eq!(g_tilde.emit_bash(&reg).trim(), "cat ~/notes.txt");
+    let g_esc = crate::shfmt::parse_bash_to_graph(r"cat a\ b/*.log", &reg, false).unwrap();
+    let out_esc = g_esc.emit_bash(&reg);
+    assert!(
+        out_esc.contains("*.log") && !out_esc.contains("'a b/*.log'"),
+        "escaped-space glob corrupted: {out_esc:?}"
+    );
+    // Brace expansion falls back cleanly without breaking `{a,b}.log`
+    let g_brace = crate::shfmt::parse_bash_to_graph("cat {a,b}.log", &reg, false).unwrap();
+    assert_eq!(g_brace.emit_bash(&reg).trim(), "cat {a,b}.log");
+
+    // M2: Quote-aware compound stage detection keeps `grep '#error' | wc -l` unwrapped
+    let g_hash = crate::shfmt::parse_bash_to_graph("grep '#error' | wc -l", &reg, false).unwrap();
+    let mut g_hash_dirty = g_hash.clone();
+    g_hash_dirty.dirty_topology = true;
+    let out_hash = g_hash_dirty.emit_bash(&reg);
+    assert!(
+        !out_hash.contains("{\n") && out_hash.contains("grep") && out_hash.contains("wc -l"),
+        "quoted # triggered spurious brace wrapping: {out_hash:?}"
+    );
+
+    // MR-C11: `# matrix: inline` with `${pat}` inside compound double quotes falls back to Script
+    let mut declared = std::collections::HashSet::new();
+    declared.insert("pat".to_string());
+    let parsed_dbl = crate::nodes::parse_run_sh(
+        "dbl_test",
+        "#!/usr/bin/env bash\n# matrix: inline\ngrep \"pre_${pat}_suf\"\n",
+        &declared,
+    );
+    assert!(
+        matches!(parsed_dbl, crate::nodes::RunShParsed::Script { .. }),
+        "compound double-quoted ${{field}} must fall back to Script!"
+    );
+
+    // MR-H6: single-line `block` `wrap_cwd` wraps body in `{ ...; }`
+    let mut blk_fields = std::collections::HashMap::new();
+    blk_fields.insert("code".into(), serde_json::json!("echo a; echo b"));
+    blk_fields.insert("wrap_cwd".into(), serde_json::json!(true));
+    blk_fields.insert("block_cwd".into(), serde_json::json!("/tmp"));
+    let blk_cmd = reg.render_bash("block", &blk_fields, &std::collections::HashMap::new());
+    assert_eq!(blk_cmd, "( cd /tmp && { echo a; echo b; } )");
+}

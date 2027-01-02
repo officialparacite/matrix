@@ -578,8 +578,14 @@ pub fn cleanup_debug_files(session_id: &str, dbg: Option<&DebugSessionState>) {
         for e in entries.flatten() {
             let p = e.path();
             let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-            if name.starts_with(&prefix) {
-                let _ = std::fs::remove_file(p);
+            if let Some(tail) = name.strip_prefix(&prefix) {
+                let is_this_session = tail
+                    .split_once('.')
+                    .map(|(nid, _)| !nid.is_empty() && nid.bytes().all(|b| b.is_ascii_digit()))
+                    .unwrap_or(false);
+                if is_this_session {
+                    let _ = std::fs::remove_file(p);
+                }
             }
         }
     }

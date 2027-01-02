@@ -444,7 +444,7 @@ fn build_view_inner(
                     .map(|s| !s.is_empty())
                     .unwrap_or(false)
             } else {
-                sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some()
+                sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some()
             };
             let source_mode = if n.node_type == "block" {
                 Some(
@@ -485,7 +485,7 @@ fn build_view_inner(
                 } else {
                     None
                 }
-            } else if sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some() {
+            } else if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(n.id) && sess.spool_path.is_some() {
                 let ln = scope.map(|s| s.out_lines).unwrap_or(0);
                 Some(if sess.edited_stage {
                     format!("edited stage · {ln} lines")

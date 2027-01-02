@@ -209,11 +209,12 @@ export class PaletteView extends View {
     }
 
     const catEdit = h.catEdit || null;
-    const isCatDropDrag = Boolean(
+    const isCatDropDragNow = () => Boolean(
       h.drag &&
       h.drag.moved &&
       (h.drag.kind === "palette" || (h.drag.kind === "node" && (!h.drag.draggedNodes || h.drag.draggedNodes.length <= 1)))
     );
+    const isCatDropDrag = isCatDropDragNow();
     const dragSrcLocked = h.drag?.kind === "palette"
       ? Boolean(cats.find(c => c.id === h.drag.paletteNode?.family)?.locked)
       : false;
@@ -299,12 +300,12 @@ export class PaletteView extends View {
             h.openCategoryMenu(item, ev, cx);
           })
           .on_mouse_move((_ev, cx) => {
-            if (isCatDropDrag && h.dragHoverCat?.id !== item.id) {
+            if (isCatDropDragNow() && h.dragHoverCat?.id !== item.id) {
               h.setDragHoverCategory(item, cx);
             }
           })
           .on_hover((entering, cx) => {
-            if (isCatDropDrag) {
+            if (isCatDropDragNow()) {
               if (entering) h.setDragHoverCategory(item, cx);
               else if (h.dragHoverCat?.id === item.id) h.setDragHoverCategory(null, cx);
             }

@@ -234,14 +234,14 @@ export const dragControllerMethods = {
 
     if (target?.kind === "inspector") {
       const selNode = (this.graph?.nodes || []).find(n => this.sel.nodeIds.includes(n.id));
-      if (selNode?.node_type === "in") {
+      const node = target.node
+        || selNode
+        || (this.graph?.nodes || []).find(n => this.findPathFieldForNode(n) != null);
+      if (node?.node_type === "in") {
         if (this.textEdit?.kind === "session_cwd") this.cancelActiveTextEdit(cx, true);
         await this.dispatchCmdAwait({ op: "set_session_cwd", cwd: accepted[0] }, cx);
         return;
       }
-      const node = target.node
-        || selNode
-        || (this.graph?.nodes || []).find(n => this.findPathFieldForNode(n) != null);
       const field = target.field || (node ? this.findPathFieldForNode(node) : null);
       if (node && field) {
         if (this.textEdit?.kind === "field" && this.textEdit.nodeId === node.id && this.textEdit.field === field) {
@@ -465,6 +465,18 @@ export const dragControllerMethods = {
     d.dropIntent = intent;
     d.dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
     d.wireTarget = intent.kind === "wire_splice" ? intent.wireTarget : null;
+    if (intent.kind === "empty_canvas" && intent.snapGx != null && intent.snapGy != null) {
+      d.snapGx = intent.snapGx;
+      d.snapGy = intent.snapGy;
+      if (!isPal && d.node) {
+        d.dgx = d.snapGx - d.node.gx;
+        d.dgy = d.snapGy - d.node.gy;
+        if (d.draggedNodes?.[0]) {
+          d.draggedNodes[0].gx = d.snapGx;
+          d.draggedNodes[0].gy = d.snapGy;
+        }
+      }
+    }
     this.updateDragIntentHint(intent);
     if ((d.wireTarget?.wire?.id ?? null) !== prevWireId) {
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
@@ -1321,12 +1333,20 @@ export const dragControllerMethods = {
     if (d.kind === "scrub_stepper") {
       const fine = Boolean(ev?.modifiers?.shift);
       const pxPerStep = fine ? 24 : 8;
-      const ticks = Math.round(-wdy / pxPerStep);
-      const step = d.step || 1;
-      const next = clamp(Math.round((d.origVal + ticks * step) * 10000) / 10000, d.min, d.max);
-      if (next !== d.lastVal) {
-        d.lastVal = next;
-        this.setNodeField(d.nodeId, d.field, next, cx);
+      const prevY = d.lastScrubY ?? d.startWinY;
+      const dyStep = prevY - wp.y;
+      d.lastScrubY = wp.y;
+      d.scrubAccum = (d.scrubAccum || 0) + dyStep / pxPerStep;
+      const ticks = Math.trunc(d.scrubAccum);
+      if (ticks !== 0) {
+        d.scrubAccum -= ticks;
+        const step = d.step || 1;
+        const base = d.lastVal ?? d.origVal;
+        const next = clamp(Math.round((base + ticks * step) * 10000) / 10000, d.min, d.max);
+        if (next !== d.lastVal) {
+          d.lastVal = next;
+          this.setNodeField(d.nodeId, d.field, next, cx);
+        }
       }
       return;
     }
@@ -1418,7 +1438,11 @@ export const dragControllerMethods = {
 
     if (d.kind === "palette") {
       const sp = this.winToStage(wp);
+      const wasMoved = Boolean(d.moved);
       if (wdx * wdx + wdy * wdy >= 25) d.moved = true;
+      if (d.moved && !wasMoved) {
+        try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+      }
       d.sx = sp.x;
       d.sy = sp.y;
       if (this.dragHoverCat && sp.y >= 0) {
@@ -1484,10 +1508,14 @@ export const dragControllerMethods = {
     }
 
     if (d.kind === "node") {
+      const wasMoved = Boolean(d.moved);
       if (wdx * wdx + wdy * wdy >= 16) {
         d.moved = true;
         this.lastClickNodeId = null;
         this.lastClickAt = 0;
+      }
+      if (d.moved && !wasMoved) {
+        try { if (this.palette) cx.notify(this.palette); } catch (_) {}
       }
       const sp = this.winToStage(wp);
       d.sx = sp.x;
@@ -1680,7 +1708,7 @@ export const dragControllerMethods = {
     }
     const dropCat = this.dragHoverCat;
     this.dragHoverCat = null;
-    if (dropCat) {
+    if (dropCat || d.kind === "palette" || d.kind === "node") {
       try { if (this.palette) cx.notify(this.palette); } catch (_) {}
     }
     // Optimistically apply ONLY multi-select drag / resize positions before clearing `this.drag`
@@ -1981,11 +2009,11 @@ export const dragControllerMethods = {
 
   cancelDrag(cx) {
     if (!this.drag) return;
-    if (this.dragHoverCat) {
+    const kind = this.drag.kind;
+    if (this.dragHoverCat || kind === "palette" || kind === "node") {
       this.dragHoverCat = null;
       try { if (this.palette) cx.notify(this.palette); } catch (_) {}
     }
-    const kind = this.drag.kind;
     const clearedScrollbar = kind === "scroll_tap" || kind === "scroll_insp_out";
     if (clearedScrollbar) this.hoveredScrollbar = null;
     const needCanvas =

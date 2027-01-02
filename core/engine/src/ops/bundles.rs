@@ -129,15 +129,7 @@ pub(super) fn apply_bundle_cmd(
             ) {
                 Ok((spec, _dir)) => {
                     *reg = NodeRegistry::load(Some(&sess.cwd));
-                    let defs = reg.default_fields(&spec.id);
-                    for n in &mut sess.graph.nodes {
-                        if n.node_type == spec.id {
-                            for (k, v) in &defs {
-                                n.fields.entry(k.clone()).or_insert_with(|| v.clone());
-                            }
-                        }
-                    }
-                    prune_dangling_wires(&mut sess.graph, reg);
+                    sync_and_prune_all_graphs(sess, reg, Some(&spec.id));
                     sess.graph.dirty_topology = true;
                 }
                 Err(msg) => {
@@ -155,13 +147,7 @@ pub(super) fn apply_bundle_cmd(
 
         MatrixCommand::ReloadNodeBundles => {
             reg.validate_and_refresh_bundles();
-            for n in &mut sess.graph.nodes {
-                let defs = reg.default_fields(&n.node_type);
-                for (k, v) in defs {
-                    n.fields.entry(k).or_insert(v);
-                }
-            }
-            prune_dangling_wires(&mut sess.graph, reg);
+            sync_and_prune_all_graphs(sess, reg, None);
         }
 
         MatrixCommand::ImportNodeFolder {
@@ -256,6 +242,7 @@ pub(super) fn apply_bundle_cmd(
             match reset_factory_node(&node_type, Some(&sess.cwd)) {
                 Ok(()) => {
                     *reg = NodeRegistry::load(Some(&sess.cwd));
+                    sync_and_prune_all_graphs(sess, reg, None);
                 }
                 Err(msg) => {
                     problems.push(Diagnostic {
@@ -272,6 +259,7 @@ pub(super) fn apply_bundle_cmd(
             match delete_user_node(&node_type, Some(&sess.cwd), reg) {
                 Ok(()) => {
                     *reg = NodeRegistry::load(Some(&sess.cwd));
+                    sync_and_prune_all_graphs(sess, reg, None);
                 }
                 Err(msg) => {
                     problems.push(Diagnostic {
@@ -332,6 +320,9 @@ pub(super) fn apply_bundle_cmd(
             match delete_custom_category(&id, delete_nodes, Some(&sess.cwd), reg) {
                 Ok(()) => {
                     *reg = NodeRegistry::load(Some(&sess.cwd));
+                    if delete_nodes {
+                        sync_and_prune_all_graphs(sess, reg, None);
+                    }
                 }
                 Err(msg) => {
                     problems.push(Diagnostic {
@@ -459,6 +450,9 @@ pub(super) fn apply_bundle_cmd(
                         sess.graph.wires[i].role = r;
                     }
                 }
+                if sess.subgrid_stack.is_empty() && sess.pinned_node_id == Some(node_id) {
+                    sess.pinned_node_id = None;
+                }
                 resolve_collisions(&mut sess.graph, &[node_id], reg);
                 sess.graph.dirty_topology = true;
             }
@@ -467,6 +461,25 @@ pub(super) fn apply_bundle_cmd(
         _ => {}
     }
     Ok(())
+}
+
+fn sync_and_prune_all_graphs(sess: &mut SessionData, reg: &NodeRegistry, only_type: Option<&str>) {
+    let sync_one = |graph: &mut GraphState| {
+        for n in &mut graph.nodes {
+            if only_type.is_some_and(|t| n.node_type != t) {
+                continue;
+            }
+            let defs = reg.default_fields(&n.node_type);
+            for (k, v) in defs {
+                n.fields.entry(k).or_insert(v);
+            }
+        }
+        prune_dangling_wires(graph, reg);
+    };
+    sync_one(&mut sess.graph);
+    for fr in &mut sess.subgrid_stack {
+        sync_one(&mut fr.parent_graph);
+    }
 }
 
 fn prune_dangling_wires(graph: &mut GraphState, reg: &NodeRegistry) {

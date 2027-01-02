@@ -111,7 +111,23 @@ pub(super) fn write_atomic_file(dir: &Path, name: &str, content: &str, executabl
     Ok(target)
 }
 
-fn ensure_safe_bundle_dir(bdir: &Path, expected_id: &str) -> Result<(), String> {
+fn is_real_dir_no_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_dir())
+        .unwrap_or(false)
+}
+
+fn project_nodes_dir_safe(cwd: &str) -> Option<PathBuf> {
+    let dot_matrix = PathBuf::from(cwd).join(".matrix");
+    let proj = dot_matrix.join("nodes");
+    if is_real_dir_no_symlink(&dot_matrix) && is_real_dir_no_symlink(&proj) {
+        Some(proj)
+    } else {
+        None
+    }
+}
+
+fn ensure_safe_bundle_dir(bdir: &Path, expected_id: &str, allow_repair: bool) -> Result<(), String> {
     if let Ok(meta) = std::fs::symlink_metadata(bdir) {
         if meta.file_type().is_symlink() || !meta.is_dir() {
             return Err(format!("refusing to overwrite unsafe path {}", bdir.display()));
@@ -126,7 +142,7 @@ fn ensure_safe_bundle_dir(bdir: &Path, expected_id: &str) -> Result<(), String> 
                             expected_id, prev_spec.id
                         ));
                     }
-                    Err(_) => {
+                    Err(_) if !allow_repair => {
                         return Err(format!(
                             "folder '{}' contains an unparseable bundle — fix or delete it first",
                             expected_id
@@ -151,7 +167,21 @@ pub fn write_user_node_bundle(
 ) -> Result<(NodeFileSpec, PathBuf), String> {
     let root = if project_only {
         let cwd = project_cwd.ok_or("no project directory")?;
-        PathBuf::from(cwd).join(".matrix").join("nodes")
+        let dot_matrix = PathBuf::from(cwd).join(".matrix");
+        if std::fs::symlink_metadata(&dot_matrix)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err("refusing to write into symlinked .matrix directory".to_string());
+        }
+        let proj = dot_matrix.join("nodes");
+        if std::fs::symlink_metadata(&proj)
+            .map(|m| m.file_type().is_symlink())
+            .unwrap_or(false)
+        {
+            return Err("refusing to write into symlinked .matrix/nodes directory".to_string());
+        }
+        proj
     } else {
         user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?
     };
@@ -160,6 +190,11 @@ pub fn write_user_node_bundle(
     spec.family = normalize_family_in(&store, &spec.family);
     if run_sh_raw.len() > 64 * 1024 || kdl_raw.len() > 64 * 1024 {
         return Err("node file exceeds 64 KiB limit".to_string());
+    }
+    if let Some(md) = readme_raw {
+        if md.len() > 64 * 1024 {
+            return Err("README.md exceeds 64 KiB limit".to_string());
+        }
     }
     if is_internal_node_id(&spec.id) {
         return Err(format!("'{}' is a reserved internal node name", spec.id));
@@ -179,7 +214,7 @@ pub fn write_user_node_bundle(
     }
 
     let bdir = root.join(&spec.id);
-    ensure_safe_bundle_dir(&bdir, &spec.id)?;
+    ensure_safe_bundle_dir(&bdir, &spec.id, true)?;
 
     let declared_fields: HashSet<String> =
         spec.ui.controls.iter().map(|c| c.field.clone()).collect();
@@ -220,9 +255,6 @@ pub fn write_user_node_bundle(
     let env_stub = render_matrix_env_stub(&spec);
     write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false)?;
     if let Some(md) = readme_raw {
-        if md.len() > 64 * 1024 {
-            return Err("README.md exceeds 64 KiB limit".to_string());
-        }
         if !md.trim().is_empty() {
             write_atomic_file(&bdir, "README.md", md, false)?;
         }
@@ -401,12 +433,12 @@ pub fn move_node_to_category(
 
     let updated_kdl = rewrite_kdl_family(&item.source, &dst_cat)?;
     let (bdir, created_for_factory) = if let Some(existing) = &item.bundle_dir {
-        ensure_safe_bundle_dir(existing, &item.spec.id)?;
+        ensure_safe_bundle_dir(existing, &item.spec.id, false)?;
         (existing.clone(), false)
     } else {
         let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
         let d = root.join(&item.spec.id);
-        ensure_safe_bundle_dir(&d, &item.spec.id)?;
+        ensure_safe_bundle_dir(&d, &item.spec.id, false)?;
         std::fs::create_dir_all(&d).map_err(|e| format!("mkdir failed: {e}"))?;
         (d, true)
     };
@@ -577,7 +609,7 @@ pub fn materialize_node_bundle_with_reg(
             .unwrap_or_else(|| crate::kdl_nodes::STARTER_README_MD.to_string())
     };
 
-    ensure_safe_bundle_dir(&bdir, &slug)?;
+    ensure_safe_bundle_dir(&bdir, &slug, false)?;
     std::fs::create_dir_all(&bdir).map_err(|e| format!("failed to create node folder: {e}"))?;
 
     if has_nonempty_kdl || !is_regular_file_no_symlink(&bdir.join("node.kdl")) {
@@ -717,9 +749,12 @@ pub fn reset_factory_node(node_type: &str, project_cwd: Option<&str>) -> Result<
         _ => {}
     }
     for root in roots {
+        if !is_real_dir_no_symlink(&root) {
+            continue;
+        }
         for cname in &candidates {
             let bdir = root.join(cname);
-            if bdir.is_dir() && !bdir.is_symlink() {
+            if is_real_dir_no_symlink(&bdir) {
                 let _ = std::fs::remove_dir_all(&bdir);
             }
         }
@@ -755,25 +790,33 @@ pub fn delete_user_node(
             ));
         }
     }
+    let mut allowed_roots: Vec<PathBuf> = Vec::new();
+    if let Some(cwd) = project_cwd {
+        if let Some(proj) = project_nodes_dir_safe(cwd) {
+            allowed_roots.push(proj);
+        }
+    }
+    if let Some(dir) = user_nodes_dir() {
+        if is_real_dir_no_symlink(&dir) {
+            allowed_roots.push(dir);
+        }
+    }
     let mut removed = false;
     if let Some(bdir) = reg.get(canon).and_then(|r| r.bundle_dir.as_ref()) {
-        if bdir.is_dir() && !bdir.is_symlink() {
+        let under_allowed = bdir
+            .parent()
+            .map(|p| allowed_roots.iter().any(|r| r.as_path() == p))
+            .unwrap_or(false);
+        if under_allowed && is_real_dir_no_symlink(bdir) {
             std::fs::remove_dir_all(bdir)
                 .map_err(|e| format!("failed to delete {}: {e}", bdir.display()))?;
             removed = true;
         }
     }
     if !removed {
-        let mut roots: Vec<PathBuf> = Vec::new();
-        if let Some(cwd) = project_cwd {
-            roots.push(PathBuf::from(cwd).join(".matrix").join("nodes"));
-        }
-        if let Some(dir) = user_nodes_dir() {
-            roots.push(dir);
-        }
-        for root in roots {
+        for root in &allowed_roots {
             let bdir = root.join(canon);
-            if bdir.is_dir() && !bdir.is_symlink() {
+            if is_real_dir_no_symlink(&bdir) {
                 std::fs::remove_dir_all(&bdir)
                     .map_err(|e| format!("failed to delete {}: {e}", bdir.display()))?;
                 removed = true;

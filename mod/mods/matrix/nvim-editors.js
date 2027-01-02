@@ -264,16 +264,19 @@ export const nvimEditorMethods = {
     const isNew = Boolean(opts.isNew || !node);
     const tab = opts.tab === "kdl" ? "kdl" : opts.tab === "help" ? "help" : "bash";
 
-    // If this exact node is ALREADY open in any floating editor, unhide, focus & switch its tab instead of duplicating!
+    // If this exact node is ALREADY open in any floating editor, unhide, raise, focus & switch its tab instead of duplicating!
     if (!isNew && node && this.nvimEditors) {
       for (const existing of this.nvimEditors.values()) {
-        if (!existing.closed && existing.nodeType === node.node_type) {
+        if (!existing.closed && !existing.closing && existing.nodeType === node.node_type) {
+          const needRaise = this.nvimEditors.size > 1 && this.activeNvimId !== existing.editorId && !existing.hiddenByTab;
           this.activeNvimId = existing.editorId;
           if (node.id != null) existing.nodeId = node.id;
           if (opts.error) existing.error = opts.error;
           if (existing.hiddenByTab) {
             existing.hiddenByTab = false;
             try { existing.overlayId = this.openNvimOverlayWindow(existing); } catch (_) {}
+          } else if (needRaise) {
+            await this.reattachNvimOverlayAwait(existing, cx);
           }
           // Preserve split view when re-clicking Edit (`run.sh` / `node.kdl` are both already open in split)
           if (existing.split && tab !== "help") {
@@ -346,12 +349,20 @@ export const nvimEditorMethods = {
       try {
         const dr = await exec(
           "sh",
-          ["-c", 'd="${XDG_RUNTIME_DIR:-/tmp/matrix-uid-$(id -u)}/matrix-nvim"; mkdir -p "$d" && chmod 700 "$d" && printf "%s" "$d"'],
+          [
+            "-c",
+            'umask 077; root="${XDG_RUNTIME_DIR:-/tmp/matrix-uid-$(id -u)}"; d="$root/matrix-nvim"; [ ! -L "$root" ] && [ ! -L "$d" ] && mkdir -p "$d" && chmod 700 "$root" "$d" && [ -O "$d" ] && printf "%s" "$d"',
+          ],
           { timeout: 1000 }
         );
         if (dr?.code === 0 && dr.stdout?.trim()) nvimDir = dr.stdout.trim();
       } catch (_) {}
-      if (!nvimDir) nvimDir = "/tmp";
+      if (!nvimDir) {
+        if (isNew) await this.cleanupUnsavedDraftDir({ isNew: true, everSaved: false, paths }, true);
+        this.statusMsg = { err: true, text: "Could not create private Neovim socket directory" };
+        this.notifyAll(cx);
+        return null;
+      }
 
       const editorId = `ed${++this.nvimSeq}`;
       const slot = this.allocateNvimSlot();
@@ -663,67 +674,70 @@ export const nvimEditorMethods = {
     const quiet = typeof opts === "boolean" ? opts : Boolean(opts.quiet);
     const targetId = typeof opts === "object" ? (opts.editorId || null) : null;
     const ed = this.resolveNvimEditor(targetId);
-    if (!ed || ed.closed) return;
-    const preSt = save ? await this.readNvimStateFileAwait(ed) : null;
-    const preSaveSeq = preSt?.saveSeq || 0;
-    if (ed.closed) return;
-    ed.closed = true;
-    this.nvimEditors?.delete(ed.editorId);
-    if (this.activeNvimId === ed.editorId) this.activeNvimId = null;
-    if (!save && ed.overlayId) {
-      const ov = ed.overlayId;
-      ed.overlayId = null;
-      try { closeOverlay(ov); } catch (_) {}
-    }
-    this.syncNvimState();
-
-    // Explicit-save-only: ONLY write (`:wa`) when user explicitly chose "Save & Close"!
-    // Wait cleanly up to 2000ms for Neovim (and any format-on-save LSP) to finish writing & exit BEFORE `hc kill`!
-    const quitCmd = save ? "<C-\\><C-n>:silent! wa<CR>:qa!<CR>" : "<C-\\><C-n>:qa!<CR>";
-    let sendOk = false;
-    try {
-      const sr = await exec("nvim", ["--server", ed.sock, "--remote-send", quitCmd], { timeout: 1200 });
-      sendOk = sr?.code === 0;
-    } catch (_) {}
-
-    let confirmedSaved = false;
+    if (!ed || ed.closed || ed.closing) return;
+    ed.closing = true;
     let exited = false;
-    if (cx?.sleep) {
-      const maxWaitMs = save ? 2000 : 120;
-      const deadline = Date.now() + maxWaitMs;
-      while (Date.now() < deadline) {
-        await cx.sleep(50);
-        const liveTerms = terminals() || [];
-        const stillLive = liveTerms.some(t => (t.id === ed.tid || t.address === ed.tid) && t.state !== "exited");
-        if (save) {
-          const curSt = await this.readNvimStateFileAwait(ed);
-          if (curSt && (curSt.saveSeq > preSaveSeq || (!curSt.dirty && sendOk))) {
-            confirmedSaved = true;
+    let confirmedSaved = false;
+    try {
+      const preSt = save ? await this.readNvimStateFileAwait(ed) : null;
+      const preSaveSeq = preSt?.saveSeq || 0;
+      if (ed.closed) return;
+
+      if (!save && ed.overlayId) {
+        const ov = ed.overlayId;
+        ed.overlayId = null;
+        try { closeOverlay(ov); } catch (_) {}
+      }
+
+      // Explicit-save-only: ONLY write (`:wa`) when user explicitly chose "Save & Close"!
+      // Avoid `:silent! wa` / `:qa!` when saving so write errors are never silently treated as saved.
+      const quitCmd = save ? "<C-\\><C-n>:wa<CR>:qa<CR>" : "<C-\\><C-n>:qa!<CR>";
+      try {
+        await exec("nvim", ["--server", ed.sock, "--remote-send", quitCmd], { timeout: 1200 });
+      } catch (_) {}
+
+      if (cx?.sleep) {
+        const maxWaitMs = save ? 2000 : 120;
+        const deadline = Date.now() + maxWaitMs;
+        while (Date.now() < deadline) {
+          await cx.sleep(50);
+          const liveTerms = terminals() || [];
+          const stillLive = liveTerms.some(t => (t.id === ed.tid || t.address === ed.tid) && t.state !== "exited");
+          if (save) {
+            const curSt = await this.readNvimStateFileAwait(ed);
+            if (curSt && curSt.saveSeq > preSaveSeq) {
+              confirmedSaved = true;
+            }
+          }
+          if (!stillLive) {
+            exited = true;
+            break;
           }
         }
-        if (!stillLive) {
-          exited = true;
-          break;
-        }
       }
-    }
-    if (save && (confirmedSaved || (sendOk && exited))) {
-      ed.everSaved = true;
-    }
-    if (ed.overlayId) {
-      const ov = ed.overlayId;
-      ed.overlayId = null;
-      try { closeOverlay(ov); } catch (_) {}
-    }
-    if (!exited) {
-      try { await hc(["kill", ed.tid]); } catch (_) {}
-    }
-    const sf = ed.stateFile || "";
-    try { await exec("rm", ["-f", ed.sock, sf, sf ? `${sf}.tmp` : ""].filter(Boolean), { timeout: 500 }); } catch (_) {}
-
-    // If discarding a brand-new `+ New Node` draft that was never explicitly saved, clean up the draft folder!
-    if ((discardNew && !save) || (save && !ed.everSaved && ed.isNew)) {
-      await this.cleanupUnsavedDraftDir(ed, true);
+      if (save && confirmedSaved) {
+        ed.everSaved = true;
+      }
+    } finally {
+      ed.closed = true;
+      ed.closing = false;
+      this.nvimEditors?.delete(ed.editorId);
+      if (this.activeNvimId === ed.editorId) this.activeNvimId = null;
+      if (ed.overlayId) {
+        const ov = ed.overlayId;
+        ed.overlayId = null;
+        try { closeOverlay(ov); } catch (_) {}
+      }
+      this.syncNvimState();
+      if (!exited) {
+        try { await hc(["kill", ed.tid]); } catch (_) {}
+      }
+      const sf = ed.stateFile || "";
+      try { await exec("rm", ["-f", ed.sock, sf, sf ? `${sf}.tmp` : ""].filter(Boolean), { timeout: 500 }); } catch (_) {}
+      // If discarding a brand-new `+ New Node` draft that was never explicitly saved, clean up the draft folder!
+      if ((discardNew && !save) || (save && !ed.everSaved && ed.isNew)) {
+        await this.cleanupUnsavedDraftDir(ed, true);
+      }
     }
 
     if (this.alive && !quiet) {

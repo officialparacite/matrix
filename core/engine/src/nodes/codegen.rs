@@ -96,6 +96,7 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
         let mut in_single = false;
         let mut in_double = false;
         let mut escaped = false;
+        let mut can_inline = true;
         while i < bytes.len() {
             if escaped {
                 let ch = tmpl[i..].chars().next().unwrap();
@@ -143,8 +144,14 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
             if !in_single && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 if let Some(rel_close) = tmpl[i + 2..].find('}') {
                     let inner = &tmpl[i + 2..i + 2 + rel_close];
-                    // Only rewrite `${IDENT}` -> `{IDENT}` for declared control fields; preserve `${HOME}`, `${PWD}`, etc.!
+                    // Only rewrite `${IDENT}` -> `{IDENT}` for declared control fields outside double quotes;
+                    // if a declared field appears inside a compound `"prefix_${field}_suffix"` string,
+                    // fall back to RunShParsed::Script so single-quoted `quote_arg` is never interpolated inside `"..."`!
                     if is_valid_ident(inner) && declared_fields.contains(inner) {
+                        if in_double {
+                            can_inline = false;
+                            break;
+                        }
                         normalized.push('{');
                         normalized.push_str(inner);
                         normalized.push('}');
@@ -157,10 +164,12 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
             normalized.push(ch);
             i += ch.len_utf8();
         }
-        return RunShParsed::Inline {
-            template: if normalized.is_empty() { "true".into() } else { normalized },
-            end_of_options: eoo,
-        };
+        if can_inline {
+            return RunShParsed::Inline {
+                template: if normalized.is_empty() { "true".into() } else { normalized },
+                end_of_options: eoo,
+            };
+        }
     }
 
     while code_lines.first().map(|l| l.trim().is_empty()).unwrap_or(false) {

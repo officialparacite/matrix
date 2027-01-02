@@ -68,6 +68,9 @@ export function findInvalidPortTarget(graph, cam, sx, sy, opts) {
 
 export function isForbiddenPair(graph, fromNodeId, toNodeId) {
   if (!graph || fromNodeId === toNodeId) return true;
+  if (graph._forbiddenSet instanceof Set) {
+    return graph._forbiddenSet.has(`${fromNodeId}:${toNodeId}`);
+  }
   const pairs = graph.snap_rules?.forbidden_pairs;
   if (!Array.isArray(pairs)) return false;
   for (let i = 0; i < pairs.length; i++) {

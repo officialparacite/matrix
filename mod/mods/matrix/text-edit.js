@@ -36,7 +36,7 @@ export const textEditMethods = {
     if (!node) return;
     const ctrl = (node.controls || []).find(c => c.field === fieldName);
     if (!ctrl || ctrl.wired) return;
-    const isMulti = (node.node_type === "script" || node.node_type === "block") && fieldName === "code";
+    const isMulti = ctrl.widget === "code" || ((node.node_type === "script" || node.node_type === "block") && fieldName === "code");
     this.sel = { nodeIds: [node.id], wireIds: [] };
     if (isMulti) {
       this.inspectorOpen = true;
@@ -94,6 +94,7 @@ export const textEditMethods = {
 
     const ed = {
       ...spec,
+      origValue: val,
       value: val,
       state,
       focused: true,
@@ -145,6 +146,12 @@ export const textEditMethods = {
           c.spawn(async c2 => {
             await c2.sleep(90);
             if (!this.alive || ed.done || ed.focused || this.textEdit !== ed) return;
+            // Never auto-reparse the whole graph just because the user clicked away from the Bash bar!
+            if (ed.kind === "bash") {
+              this.cancelActiveTextEdit(c2, true);
+              this.notifyAll(c2);
+              return;
+            }
             this.commitActiveTextEdit(c2, true);
           });
         });
@@ -189,16 +196,20 @@ export const textEditMethods = {
       this.paletteQuery = val;
       this.paletteScrollX = 0;
     } else if (ed.kind === "field") {
-      this.dispatchCmd({
-        op: "set_field",
-        node_id: ed.nodeId,
-        field: ed.field,
-        value: val,
-      }, cx);
+      if (val !== ed.origValue) {
+        this.dispatchCmd({
+          op: "set_field",
+          node_id: ed.nodeId,
+          field: ed.field,
+          value: val,
+        }, cx);
+      }
     } else if (ed.kind === "session_cwd") {
-      this.dispatchCmd({ op: "set_session_cwd", cwd: val }, cx);
+      if (val !== ed.origValue) {
+        this.dispatchCmd({ op: "set_session_cwd", cwd: val }, cx);
+      }
     } else if (ed.kind === "bash") {
-      if (val.trim()) {
+      if (val.trim() && val.trim() !== String(ed.origValue || "").trim()) {
         this.dispatchCmd({ op: "parse_bash_line", text: val, commit: true }, cx, () => {
           this.fitView();
         });

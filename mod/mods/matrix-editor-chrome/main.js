@@ -159,6 +159,13 @@ export default class MatrixEditorChrome extends View {
   onResizeMove(ev, cx) {
     const r = this.resizing;
     if (!r) return;
+    const raw = shared(NVIM_STATE_KEY) || {};
+    const st = (raw?.byId && r.editorId ? raw.byId[r.editorId] : raw) || {};
+    if (st.confirmClose || st.fullscreen) {
+      this.resizing = null;
+      cx.notify();
+      return;
+    }
     if (ev?.pressed_button !== "left") {
       this.finishResize(cx);
       return;
@@ -268,8 +275,9 @@ export default class MatrixEditorChrome extends View {
             // Never gate Stop on active tab — MatrixView must kill the live PTY process cleanly!
             const sent = sendMatrixAction({ action: "run_pty", op: "stop" }, st, true);
             if (!sent) {
+              const ovId = st.overlayId || props()?.overlay;
               if (st.tid) { try { hc(["kill", st.tid]).catch(() => {}); } catch (_) {} }
-              if (st.overlayId) { try { closeOverlay(st.overlayId); } catch (_) {} }
+              if (ovId) { try { closeOverlay(ovId); } catch (_) {} }
             }
           })
           .child("■ Stop")
@@ -428,8 +436,9 @@ export default class MatrixEditorChrome extends View {
                 // Never gate Close on active tab — MatrixView must clean up the live nvim process!
                 const sent = sendMatrixAction({ action: "nvim_editor", op: "close", editorId: edId }, st, true);
                 if (!sent) {
+                  const ovId = st.overlayId || props()?.overlay;
                   if (st.tid) { try { hc(["kill", st.tid]).catch(() => {}); } catch (_) {} }
-                  try { if (st.overlayId) closeOverlay(st.overlayId); } catch (_) {}
+                  try { if (ovId) closeOverlay(ovId); } catch (_) {}
                 }
               }
             )
@@ -442,6 +451,9 @@ export default class MatrixEditorChrome extends View {
     const isFull = Boolean(st.fullscreen);
     const isDirty = Boolean(st.dirty);
     const confirmClose = Boolean(st.confirmClose);
+    if ((confirmClose || isFull) && this.resizing) {
+      this.resizing = null;
+    }
 
     if (confirmClose) {
       const btn = (id, label, col, bgA, onClick) =>

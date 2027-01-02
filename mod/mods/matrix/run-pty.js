@@ -333,7 +333,6 @@ export const runPtyMethods = {
         wr = null;
       }
       if (isStale() || wr?.code !== 0) {
-        await cleanupTemps();
         if (this.alive && this.sessionId === launchSid && this.runPtyLaunchGen === launchGen && wr?.code !== 0) {
           this.statusMsg = { err: true, text: "Failed to prepare interactive script" };
           this.notifyAll(cx);
@@ -341,16 +340,18 @@ export const runPtyMethods = {
         return;
       }
 
-      // Hardened PTY wrapper: 0700 private dir, trap EXIT/TERM only (never kill capture FIFOs on Ctrl+C!),
-      // `tee -i` + `trap '' INT` inside reader subshells, checked `mkfifo`, SIGPIPE-safe 1 MiB / 32 KiB
-      // capture caps, atomic .rc publish, and command-position TUI detection BEFORE FIFO wrapping!
+      // Hardened PTY wrapper: 0700 private dir, handle Ctrl+C via `trap 'rc=130' INT` so Bash WCE never
+      // aborts into cleanup mid-flush, `tee -i` + `trap '' INT` inside reader subshells, checked `mkfifo`,
+      // SIGPIPE-safe 1 MiB / 32 KiB capture caps, atomic .rc publish, and command-position TUI detection!
       const wrapper = [
         'S="$1"; O="$2"; E="$3"; R="$4"; IN="$5"; OF="$6"; EF="$7"; OF2="$8"; EF2="$9"',
         'umask 077; : > "$O"; : > "$E"; rc=130; t1=""; t2=""; c1=""; c2=""',
         'cleanup() { [ -n "$t1" ] && kill "$t1" 2>/dev/null || true; [ -n "$t2" ] && kill "$t2" 2>/dev/null || true; [ -n "$c1" ] && kill "$c1" 2>/dev/null || true; [ -n "$c2" ] && kill "$c2" 2>/dev/null || true; rm -f "$OF" "$EF" "$OF2" "$EF2" "$R.tmp"; }',
-        'trap cleanup EXIT TERM',
+        'trap cleanup EXIT',
+        'trap \'cleanup; exit 143\' TERM',
+        'trap \'rc=130\' INT',
         'is_tui=0',
-        'if grep -Ev \'^[[:space:]]*#\' "$S" | grep -Eq \'(^[[:space:]]*|[;&|][[:space:]]*)([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]+[[:space:]]+)*(nvim|vim|vi|nano|hx|helix|emacs|less|more|man|htop|btop|top|lazygit|ranger|yazi|mc|ssh|tig|fzf|lf|nnn|ncdu)([[:space:]]|$)\'; then is_tui=1; fi',
+        'if grep -Ev \'^[[:space:]]*#\' "$S" | grep -Eq \'(^[[:space:]]*|[;&|][[:space:]]*)([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]+[[:space:]]+)*(nvim|vim|vi|nano|hx|helix|emacs|less|more|man|htop|btop|top|lazygit|ranger|yazi|mc|ssh|tig|lf|nnn|ncdu)([[:space:]]|$)\'; then is_tui=1; fi',
         'if [ "$is_tui" -eq 1 ]; then',
         '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN"; rc=$?; else bash "$S"; rc=$?; fi',
         'else',
@@ -376,13 +377,10 @@ export const runPtyMethods = {
       } catch (_) {}
 
       if (isStale()) {
-        if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
-        await cleanupTemps();
         return;
       }
 
       if (!tid) {
-        await cleanupTemps();
         this.statusMsg = { err: true, text: "Failed to launch interactive terminal" };
         this.notifyAll(cx);
         return;
@@ -413,6 +411,9 @@ export const runPtyMethods = {
       if (!launched) {
         if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
         await cleanupTemps();
+        if (opts?.isStep && this.alive && this.sessionId === launchSid) {
+          this.dispatchCmd({ op: "debug_cancel_interactive" }, cx);
+        }
       }
     }
 
@@ -541,7 +542,7 @@ export const runPtyMethods = {
     }
     if (this.textEdit) this.commitActiveTextEdit(cx, true);
 
-    const hasMutating = this.graph?.gate_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
+    const hasMutating = Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
     if (hasMutating && !this.runHereConfirm) {
       this.runHereConfirm = true;
       this.statusMsg = {
@@ -571,13 +572,16 @@ export const runPtyMethods = {
 
     // 2. If any active routed node is `effect="interactive"` (read/fzf/gum/nvim), launch floating Interactive PTY!
     if (this.graph?.has_interactive) {
+      const containerSpool = this.graph?.mode === "container" && this.openReq?.spoolPath
+        ? String(this.openReq.spoolPath)
+        : "";
       this.launchRunPty({
         cmd: this.graph?.bash || "",
         cwd: this.graph?.cwd || ".",
         title: this.graph?.title ? `Run · ${this.graph.title}` : "Interactive Run",
         isStep: false,
         nodeId: null,
-        stdinFile: "",
+        stdinFile: containerSpool,
         continueAfter: false,
       }, cx);
       return;

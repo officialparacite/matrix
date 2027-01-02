@@ -147,7 +147,8 @@ fn max_end_offset(node: &Value, cur: usize) -> usize {
     match node {
         Value::Object(map) => {
             // Skip `Semicolon` and `Comments` so Law-1 local span patches never swallow `;` or `# comments`!
-            let is_stmt = map.contains_key("Cmd") && map.contains_key("Position");
+            let is_stmt = map.contains_key("Position")
+                && (map.contains_key("Cmd") || map.contains_key("Redirs"));
             if !is_stmt {
                 if let Some(end_off) = map.get("End").and_then(|e| e.get("Offset")).and_then(|o| o.as_u64()) {
                     best = best.max(end_off as usize);
@@ -172,14 +173,19 @@ fn max_end_offset(node: &Value, cur: usize) -> usize {
 fn span_of(node: &Value) -> Option<(usize, usize)> {
     let start = node.get("Pos")?.get("Offset")?.as_u64()? as usize;
     let base_end = node.get("End")?.get("Offset")?.as_u64()? as usize;
-    let is_stmt = node.get("Cmd").is_some() && node.get("Position").is_some();
+    let is_stmt = node.get("Position").is_some()
+        && (node.get("Cmd").is_some() || node.get("Redirs").is_some());
+    let is_bg = node.get("Background").and_then(|v| v.as_bool()) == Some(true);
     let semi_off = node
         .get("Semicolon")
         .and_then(|s| s.get("Offset"))
         .and_then(|o| o.as_u64())
         .map(|o| o as usize)
         .filter(|&o| o >= start);
-    let mut end = if is_stmt {
+    let mut end = if is_bg {
+        // Keep trailing `&` (which shfmt stores in `Semicolon`) intact on background jobs!
+        max_end_offset(node, base_end)
+    } else if is_stmt {
         // Compute Stmt end from Cmd + Redirs (excluding Semicolon and trailing Comments).
         let child_end = max_end_offset(node, start);
         if child_end > start {
@@ -190,8 +196,13 @@ fn span_of(node: &Value) -> Option<(usize, usize)> {
     } else {
         max_end_offset(node, base_end)
     };
-    if let Some(so) = semi_off {
-        end = end.min(so);
+    if !is_bg {
+        if let Some(so) = semi_off {
+            // Do not truncate heredoc bodies that extend past an inline `;` (`cat <<EOF; echo x\n...\nEOF`).
+            if !(stmt_has_heredoc(node) && end > so) {
+                end = end.min(so);
+            }
+        }
     }
     if start <= end {
         Some((start, end))
@@ -755,7 +766,14 @@ impl<'a> AstToGraph<'a> {
             }
         }
 
-        let cmd = st.get("Cmd")?;
+        let Some(cmd) = st.get("Cmd") else {
+            // Preserve bare redirection statements (`> foo`, `< file`) losslessly instead of dropping them!
+            return if has_redirs {
+                self.make_script_node(st, gx, gy)
+            } else {
+                None
+            };
+        };
         let ctype = cmd.get("Type")?.as_str()?;
 
         if has_redirs && ctype != "Subshell" {
@@ -885,24 +903,64 @@ impl<'a> AstToGraph<'a> {
         if !stmt_has_redir_to_var(prod_stmt, ">", &var_name) {
             return None;
         }
-        // Transactional phase: strip matching `>`/`<` redir directly on the JSON AST (zero shfmt forks!)
-        // and parse producer + every consumer with inherited `_vN` variable bindings BEFORE mutating `self.graph`!
-        let prod_stmts = strip_redir_from_ast(prod_stmt, ">", &var_name)?;
-        let prod_sub = self.parse_sub_ast_stmts(&prod_stmts)?;
+        // Transactional phase: strip matching `>`/`<` redir directly on the JSON AST (zero shfmt forks when
+        // the stripped redir was at the end of the statement; splice+reparse if another redir/`&&`/`||` follows it!)
+        let parse_stripped_branch = |st: &Value, op: &str| -> Option<GraphState> {
+            let (stmts_out, removed_span, final_end) = strip_redir_from_ast(st, op, &var_name)?;
+            if let (Some((st_s, st_e)), Some((rs, re))) = (span_of(st), removed_span) {
+                if re < final_end
+                    && rs >= st_s
+                    && re <= st_e
+                    && st_e <= self.src.len()
+                    && self.src.is_char_boundary(st_s)
+                    && self.src.is_char_boundary(rs)
+                    && self.src.is_char_boundary(re)
+                    && self.src.is_char_boundary(st_e)
+                {
+                    let spliced = format!("{}{}", &self.src[st_s..rs], &self.src[re..st_e]);
+                    let trimmed = spliced.trim();
+                    if !trimmed.is_empty() {
+                        if let Ok(ast) = parse_to_json(trimmed) {
+                            if let Some(s_arr) = ast.get("Stmts").and_then(|v| v.as_array()) {
+                                let mut sub = GraphState::new();
+                                let mut inherited = self.outer_vars.clone();
+                                for (k, &v) in &self.var_producers {
+                                    inherited.insert(k.clone(), v);
+                                }
+                                let mut p = AstToGraph {
+                                    src: trimmed,
+                                    reg: self.reg,
+                                    graph: &mut sub,
+                                    var_producers: HashMap::new(),
+                                    outer_vars: inherited,
+                                };
+                                p.parse_stmt_list(s_arr, 2, 2);
+                                if !sub.nodes.is_empty() {
+                                    return Some(sub);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            self.parse_sub_ast_stmts(&stmts_out)
+        };
+        let prod_sub = parse_stripped_branch(prod_stmt, ">")?;
         let mut cons_subs: Vec<GraphState> = Vec::with_capacity(stmts.len() - 3);
         for cons_st in &stmts[3..] {
-            let cons_stmts = strip_redir_from_ast(cons_st, "<", &var_name)?;
-            let cons_sub = self.parse_sub_ast_stmts(&cons_stmts)?;
+            let cons_sub = parse_stripped_branch(cons_st, "<")?;
             cons_subs.push(cons_sub);
         }
 
         // All parsed cleanly — now merge atomically into `self.graph`
+        let prod_entry_local = prod_sub.first_pipeline_entry_idx();
         let prod_idx_before = self.graph.nodes.len();
         let prod_out_id = self.merge_subgraph(prod_sub, gx, gy)?;
         let prod_first_id = self
             .graph
             .nodes
-            .get(prod_idx_before)
+            .get(prod_idx_before + prod_entry_local)
+            .or_else(|| self.graph.nodes.get(prod_idx_before))
             .map(|n| n.id)
             .unwrap_or(prod_out_id);
         let branch_x = self
@@ -1162,31 +1220,33 @@ fn recompute_stmt_end_mut(st: &mut Value) {
     }
 }
 
-/// Remove the matching `< "$_mN"` / `> "$_mN"` redirection directly from a cloned shfmt AST node
-/// (recomputing `Stmt.End` / `BinaryCmd.End` so fallback `Command.raw` never retains `< "$_mN"`!)
-fn strip_redir_from_stmt_mut(st: &mut Value, op: &str, var_name: &str) -> bool {
+/// Remove the matching `< "$_mN"` / `> "$_mN"` redirection directly from a cloned shfmt AST node,
+/// returning the removed redirection's byte span `(start, end)` so callers can splice the source
+/// if another redirection or `&&`/`||` follows it.
+fn strip_redir_from_stmt_mut(st: &mut Value, op: &str, var_name: &str) -> Option<(usize, usize)> {
     if let Some(redirs) = st.get_mut("Redirs").and_then(|r| r.as_array_mut()) {
         if let Some(idx) = redirs.iter().position(|r| redir_matches_var(r, op, var_name)) {
-            redirs.remove(idx);
+            let removed = redirs.remove(idx);
+            let rspan = span_of(&removed).unwrap_or((0, 0));
             recompute_stmt_end_mut(st);
-            return true;
+            return Some(rspan);
         }
     }
-    let mut changed = false;
+    let mut removed_span = None;
     if let Some(cmd) = st.get_mut("Cmd") {
         if cmd.get("Type").and_then(|t| t.as_str()) == Some("BinaryCmd")
             && matches!(cmd.get("Op").and_then(|o| o.as_str()), Some("|" | "&&" | "||"))
         {
             if op == ">" {
                 if let Some(y) = cmd.get_mut("Y") {
-                    changed = strip_redir_from_stmt_mut(y, op, var_name);
+                    removed_span = strip_redir_from_stmt_mut(y, op, var_name);
                 }
             } else if op == "<" {
                 if let Some(x) = cmd.get_mut("X") {
-                    changed = strip_redir_from_stmt_mut(x, op, var_name);
+                    removed_span = strip_redir_from_stmt_mut(x, op, var_name);
                 }
             }
-            if changed {
+            if removed_span.is_some() {
                 if let Some(y_end) = cmd.get("Y").and_then(|y| y.get("End")).cloned() {
                     if let Some(cobj) = cmd.as_object_mut() {
                         cobj.insert("End".into(), y_end);
@@ -1195,17 +1255,18 @@ fn strip_redir_from_stmt_mut(st: &mut Value, op: &str, var_name: &str) -> bool {
             }
         }
     }
-    if changed {
+    if removed_span.is_some() {
         recompute_stmt_end_mut(st);
     }
-    changed
+    removed_span
 }
 
-fn strip_redir_from_ast(st: &Value, op: &str, var_name: &str) -> Option<Vec<Value>> {
+type StrippedRedirAst = (Vec<Value>, Option<(usize, usize)>, usize);
+
+fn strip_redir_from_ast(st: &Value, op: &str, var_name: &str) -> Option<StrippedRedirAst> {
     let mut cloned = st.clone();
-    if !strip_redir_from_stmt_mut(&mut cloned, op, var_name) {
-        return None;
-    }
+    let rspan = strip_redir_from_stmt_mut(&mut cloned, op, var_name)?;
+    let final_end = span_of(&cloned).map(|(_, e)| e).unwrap_or(0);
     let has_other_redirs = cloned
         .get("Redirs")
         .and_then(|r| r.as_array())
@@ -1216,11 +1277,11 @@ fn strip_redir_from_ast(st: &Value, op: &str, var_name: &str) -> Option<Vec<Valu
     {
         if let Some(inner) = cloned.get("Cmd").and_then(|c| c.get("Stmts")).and_then(|s| s.as_array()) {
             if !inner.is_empty() {
-                return Some(inner.clone());
+                return Some((inner.clone(), Some(rspan), final_end));
             }
         }
     }
-    Some(vec![cloned])
+    Some((vec![cloned], Some(rspan), final_end))
 }
 
 enum WiredArgSource {
@@ -1243,39 +1304,73 @@ fn has_glob_meta_chars(s: &str) -> bool {
 }
 
 fn is_path_bare_safe(tok: &str) -> bool {
-    !tok.is_empty()
-        && !tok.bytes().any(|b| {
-            b.is_ascii_whitespace()
-                || matches!(
-                    b,
-                    b'\'' | b'"' | b'\\' | b'$' | b'`' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'!' | b'#' | b'~'
-                )
-        })
+    if tok.is_empty() {
+        return false;
+    }
+    // Allow unquoted leading `~/` (expanded by bash & preserved by `quote_glob`).
+    let check = tok.strip_prefix("~/").unwrap_or(tok);
+    !check.bytes().any(|b| {
+        b.is_ascii_whitespace()
+            || matches!(
+                b,
+                b'\'' | b'"' | b'\\' | b'$' | b'`' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'!' | b'#' | b'~'
+            )
+    })
 }
 
 fn format_path_token_for_list(tok: &str, was_quoted: bool) -> String {
-    if !is_path_bare_safe(tok) || (was_quoted && has_glob_meta_chars(tok)) {
+    if !is_path_bare_safe(tok) || (was_quoted && (has_glob_meta_chars(tok) || tok.starts_with("~/"))) {
         quote_arg(tok)
     } else {
         tok.to_string()
     }
 }
 
-/// Format a shfmt `Word` for a `paths` field preserving per-part quoting (`'my logs'/*.log`, `'$HOME'`, `'b;id'`).
+/// Format a shfmt `Word` for a `paths` field preserving per-part quoting (`'my logs'/*.log`, `a\ b/*.log`, `~/notes.txt`, `'$HOME'`).
+/// Returns `None` for unquoted brace expansions (`{a,b}.log`) so they fall back losslessly to `command`.
 fn format_word_for_paths(word: &Value) -> Option<String> {
     let parts = word.get("Parts")?.as_array()?;
     if parts.is_empty() {
         return Some("''".to_string());
     }
-    // Check if parts mix quoted and unquoted segments (e.g. `'my logs'/*.log`).
     let mut segs: Vec<(String, bool)> = Vec::with_capacity(parts.len());
     for p in parts {
         match p.get("Type")?.as_str()? {
             "Lit" => {
                 let raw = p.get("Value")?.as_str()?;
-                let lit = unescape_posix_lit(raw, false);
-                let had_escape = raw.contains('\\');
-                segs.push((lit, had_escape));
+                // Split backslash-escaped chars into quoted segments while keeping unescaped globs unquoted!
+                let mut cur_unquoted = String::new();
+                let mut cur_escaped = String::new();
+                let mut chars = raw.chars().peekable();
+                while let Some(ch) = chars.next() {
+                    if ch == '\\' {
+                        if let Some(next) = chars.next() {
+                            if !cur_unquoted.is_empty() {
+                                if cur_unquoted.contains('{') && cur_unquoted.contains('}') {
+                                    return None;
+                                }
+                                segs.push((std::mem::take(&mut cur_unquoted), false));
+                            }
+                            cur_escaped.push(next);
+                        } else {
+                            cur_escaped.push('\\');
+                        }
+                    } else {
+                        if !cur_escaped.is_empty() {
+                            segs.push((std::mem::take(&mut cur_escaped), true));
+                        }
+                        cur_unquoted.push(ch);
+                    }
+                }
+                if !cur_escaped.is_empty() {
+                    segs.push((cur_escaped, true));
+                }
+                if !cur_unquoted.is_empty() {
+                    if cur_unquoted.contains('{') && cur_unquoted.contains('}') {
+                        return None;
+                    }
+                    segs.push((cur_unquoted, false));
+                }
             }
             "SglQuoted" => {
                 if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
@@ -1304,8 +1399,9 @@ fn format_word_for_paths(word: &Value) -> Option<String> {
     let has_unquoted = segs.iter().any(|(_, q)| !*q);
     if has_quoted && has_unquoted {
         let mut out = String::new();
-        for (s, q) in segs {
-            if q || !is_path_bare_safe(&s) {
+        for (idx, (s, q)) in segs.into_iter().enumerate() {
+            let allow_tilde = idx == 0 && !q && s.starts_with("~/");
+            if q || (!allow_tilde && !is_path_bare_safe(&s)) || (allow_tilde && !is_path_bare_safe(&s)) {
                 out.push_str(&quote_arg(&s));
             } else {
                 out.push_str(&s);
@@ -1400,7 +1496,12 @@ fn try_match_item(
                     }
                     wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
                     fields.insert(fname.clone(), Value::String(String::new()));
-                } else if fname == "paths" {
+                } else if fname == "paths"
+                    && (crate::quoting::is_valid_ident(&vref)
+                        || vref == "@"
+                        || vref == "*"
+                        || (!vref.is_empty() && vref.bytes().all(|b| b.is_ascii_digit())))
+                {
                     let expr = if vref.len() > 1 && vref.bytes().all(|b| b.is_ascii_digit()) {
                         format!("${{{vref}}}")
                     } else {

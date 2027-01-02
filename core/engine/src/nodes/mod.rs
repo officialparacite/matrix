@@ -377,8 +377,15 @@ impl NodeRegistry {
             reg.load_dir(&dir, false);
         }
         if let Some(cwd) = project_cwd {
-            let proj = Path::new(cwd).join(".matrix").join("nodes");
-            if proj.is_dir() {
+            let dot_matrix = Path::new(cwd).join(".matrix");
+            let proj = dot_matrix.join("nodes");
+            let safe_proj_dir = std::fs::symlink_metadata(&dot_matrix)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false)
+                && std::fs::symlink_metadata(&proj)
+                    .map(|m| m.file_type().is_dir())
+                    .unwrap_or(false);
+            if safe_proj_dir {
                 reg.load_dir(&proj, true);
             }
         }
@@ -601,20 +608,13 @@ impl NodeRegistry {
             // Any other duplicate ID (two user folders declaring the same ID, or `my-node/` declaring `node "cat"`)
             // is rejected with a clear warning instead of silently hijacking the existing node!
             if let Some(existing) = self.nodes.get(&spec.id) {
-                // Untrusted repo-local `.matrix/nodes/` may NEVER silently hijack built-in factory nodes!
+                // Untrusted repo-local `.matrix/nodes/` may NEVER silently hijack built-in factory nodes
+                // or override personal user nodes in `~/.config/matrix/nodes/`!
                 let is_matching_factory_override = !is_project
                     && existing.has_factory_default
                     && existing.bundle_dir.is_none()
                     && (folder_name == spec.id || canonical_node_type(&folder_name) == spec.id);
-                let is_project_override_of_user = is_project
-                    && !existing.has_factory_default
-                    && existing
-                        .bundle_dir
-                        .as_ref()
-                        .map(|p| p.parent() != Some(dir))
-                        .unwrap_or(false)
-                    && folder_name == spec.id;
-                if !is_matching_factory_override && !is_project_override_of_user {
+                if !is_matching_factory_override {
                     let owner_hint = existing
                         .bundle_dir
                         .as_ref()
@@ -723,11 +723,16 @@ impl NodeRegistry {
                 .and_then(|s| s.to_str())
                 .unwrap_or(&id)
                 .to_string();
-            // Refresh `.matrix_env.sh` whenever controls changed in `node.kdl`
-            let env_stub = render_matrix_env_stub(&item.spec);
-            let env_path = bdir.join(".matrix_env.sh");
-            if std::fs::read_to_string(&env_path).ok().as_deref() != Some(env_stub.as_str()) {
-                let _ = write_atomic_file(bdir, ".matrix_env.sh", &env_stub, false);
+            // Refresh `.matrix_env.sh` only inside `~/.config/matrix/nodes/` (never dirty project git repos!)
+            let in_user_dir = user_nodes_dir()
+                .map(|ud| bdir.parent() == Some(ud.as_path()))
+                .unwrap_or(false);
+            if in_user_dir {
+                let env_stub = render_matrix_env_stub(&item.spec);
+                let env_path = bdir.join(".matrix_env.sh");
+                if std::fs::read_to_string(&env_path).ok().as_deref() != Some(env_stub.as_str()) {
+                    let _ = write_atomic_file(bdir, ".matrix_env.sh", &env_stub, false);
+                }
             }
             // Key validation cache on run.sh (plus node.kdl len+sec+nsec for inline templates)
             let sh_path = bdir.join("run.sh");
@@ -994,7 +999,7 @@ impl NodeRegistry {
                     return format!("(\n  cd {} && {{\n{body}\n  }}\n)", quote_arg(block_cwd));
                 }
                 let clean = crate::graph::strip_unescaped_trailing_semicolon(body);
-                return format!("( cd {} && {clean} )", quote_arg(block_cwd));
+                return format!("( cd {} && {{ {clean}; }} )", quote_arg(block_cwd));
             }
             if scope_mode == "group" {
                 let clean = crate::graph::strip_unescaped_trailing_semicolon(body);

@@ -56,14 +56,37 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             let reg = NodeRegistry::load(Some(&cwd));
             if resume {
                 if let Ok(mut existing) = load_session(&sid) {
+                    let container_matches = if mode == SessionMode::Container {
+                        let cur_container = existing.graph.nodes.iter().find(|n| n.node_type == "container").or_else(|| {
+                            existing
+                                .subgrid_stack
+                                .first()
+                                .and_then(|fr| fr.parent_graph.nodes.iter().find(|n| n.node_type == "container"))
+                        });
+                        let same_bid = match (block_id, cur_container.and_then(|n| n.fields.get("block_id")).and_then(|v| v.as_u64())) {
+                            (Some(want), Some(have)) => want == have,
+                            _ => true,
+                        };
+                        let same_stage = match cur_container.and_then(|n| n.fields.get("stage")).and_then(|v| v.as_u64()) {
+                            Some(have) => stage as u64 == have,
+                            None => true,
+                        };
+                        same_bid && same_stage
+                    } else {
+                        true
+                    };
                     let same_origin = existing.mode == mode
                         && (existing.cwd == cwd || existing.orig_cwd == cwd)
                         && existing.file == file
+                        && container_matches
                         && (!matches!(mode, SessionMode::Block | SessionMode::Scratch)
                             || existing.origin_cmd == cmd);
                     if same_origin {
+                        let mut meta_changed = false;
                         if let Some(sp) = spool_path {
-                            let changed = existing.spool_path.as_deref() != Some(sp.as_str());
+                            if existing.spool_path.as_deref() != Some(sp.as_str()) {
+                                meta_changed = true;
+                            }
                             existing.spool_path = Some(sp.clone());
                             for n in &mut existing.graph.nodes {
                                 if n.node_type == "container" {
@@ -77,11 +100,31 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                                     }
                                 }
                             }
-                            if changed {
-                                existing.clear_debug();
-                                existing.data_rev = existing.data_rev.saturating_add(1);
-                                existing.view_cache = None;
+                        }
+                        if mode == SessionMode::Container {
+                            for n in existing.graph.nodes.iter_mut().chain(
+                                existing.subgrid_stack.iter_mut().flat_map(|fr| fr.parent_graph.nodes.iter_mut()),
+                            ) {
+                                if n.node_type == "container" {
+                                    if let Some(ec) = exit_code {
+                                        if n.fields.get("exit_code").and_then(|v| v.as_i64()) != Some(ec as i64) {
+                                            n.fields.insert("exit_code".into(), Value::Number(ec.into()));
+                                            meta_changed = true;
+                                        }
+                                    }
+                                    if let Some(tl) = total_lines {
+                                        if n.fields.get("total_lines").and_then(|v| v.as_u64()) != Some(tl as u64) {
+                                            n.fields.insert("total_lines".into(), Value::Number((tl as u64).into()));
+                                            meta_changed = true;
+                                        }
+                                    }
+                                }
                             }
+                        }
+                        if meta_changed {
+                            existing.clear_debug();
+                            existing.data_rev = existing.data_rev.saturating_add(1);
+                            existing.view_cache = None;
                         }
                         let bash = fold_full_bash(&existing, &reg);
                         if !bash.trim().is_empty() {
@@ -479,14 +522,14 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     | MatrixCommand::WriteScratch { .. }
                     | MatrixCommand::CreateCategory { .. }
                     | MatrixCommand::RenameCategory { .. }
-                    | MatrixCommand::DeleteCategory { .. }
+                    | MatrixCommand::DeleteCategory { delete_nodes: false, .. }
                     | MatrixCommand::ToggleCategoryLock { .. }
             );
             let preserve_debug = layout_only;
+            apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
             if !preserve_debug {
                 sess.clear_debug();
             }
-            apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
             // If `MoveNode`/`MoveNodes`/`ResizeNode` changed statement/branch `(gy, gx)` order and altered emitted Bash,
             // invalidate `data_rev`/`view_cache`/`scratch`/`debug` so nothing stays stale!
             let mut folded_bash: Option<String> = None;

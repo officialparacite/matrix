@@ -68,15 +68,23 @@ if state_file and state_file ~= "" then
     local uv = vim.uv or vim.loop
     local fd = uv and uv.fs_open and uv.fs_open(tmp, "w", 384) -- 0600 private mode
     if fd then
-      pcall(uv.fs_write, fd, tostring(dirty) .. " " .. tostring(save_seq) .. "\n", 0)
+      local ok_w, w_res = pcall(uv.fs_write, fd, tostring(dirty) .. " " .. tostring(save_seq) .. "\n", 0)
       pcall(uv.fs_close, fd)
-      pcall(os.rename, tmp, state_file)
+      if ok_w and w_res then
+        pcall(os.rename, tmp, state_file)
+      else
+        pcall(os.remove, tmp)
+      end
     else
       local f = io.open(tmp, "w")
       if f then
-        f:write(tostring(dirty) .. " " .. tostring(save_seq) .. "\n")
+        local ok_w = pcall(f.write, f, tostring(dirty) .. " " .. tostring(save_seq) .. "\n")
         f:close()
-        pcall(os.rename, tmp, state_file)
+        if ok_w then
+          pcall(os.rename, tmp, state_file)
+        else
+          pcall(os.remove, tmp)
+        end
       end
     end
   end
@@ -117,7 +125,7 @@ function _G.MatrixSwitchTab(path)
   local cur = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p")
   local tgt = vim.fn.fnamemodify(path, ":p")
   if cur ~= tgt then
-    pcall(vim.cmd.edit, { args = { tgt }, mods = { silent = true, hide = true } })
+    pcall(vim.cmd.edit, { args = { vim.fn.fnameescape(tgt) }, mods = { silent = true, hide = true } })
   end
   write_matrix_state(false)
 end
@@ -130,9 +138,9 @@ function _G.MatrixOpenSplit(sh_path, kdl_path)
   local kdl = vim.fn.fnamemodify(kdl_path, ":p")
   local cur = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p")
   if cur ~= sh then
-    pcall(vim.cmd.edit, { args = { sh }, mods = { silent = true, hide = true } })
+    pcall(vim.cmd.edit, { args = { vim.fn.fnameescape(sh) }, mods = { silent = true, hide = true } })
   end
-  pcall(vim.cmd.vsplit, { args = { kdl }, mods = { silent = true, split = "botright" } })
+  pcall(vim.cmd.vsplit, { args = { vim.fn.fnameescape(kdl) }, mods = { silent = true, split = "botright" } })
   pcall(vim.cmd, "wincmd =")
   pcall(vim.cmd, "wincmd h")
   write_matrix_state(false)
