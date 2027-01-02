@@ -124,8 +124,8 @@ fn law1_code_to_graph_to_code_byte_for_byte_and_local_span_edit() {
     );
 
     // Real-world huge script stress test: CATALYST's own `install.sh`!
-    let install_sh = "/home/paracite/Projects/catalyst/install.sh";
-    if let Ok(real_src) = std::fs::read_to_string(install_sh) {
+    let install_sh = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../install.sh");
+    if let Ok(real_src) = std::fs::read_to_string(&install_sh) {
         let g_real = parse_bash_to_graph(&real_src, &reg, false).expect("parse real install.sh");
         assert!(g_real.nodes.len() >= 15);
         assert_eq!(g_real.emit_bash(&reg), real_src, "Law 1 failed on real install.sh");
@@ -449,7 +449,7 @@ fn kdl_factory_override_reset_and_custom_node_delete() {
             kdl_source: mod_kdl,
             run_sh: orig_sh,
             readme_md: None,
-            project_only: true,
+            project_only: false,
         },
         &mut probs,
     )
@@ -1280,8 +1280,8 @@ fn container_mode_locked_source_immovable_downstream_pipe_and_spool_run() {
     let _cfg = TestConfigGuard::new("container_mode");
     let sid = "test-container-mode-hl";
     crate::session::delete_session(sid);
-    let spool = "/tmp/mx_container_mode_test.log";
-    std::fs::write(spool, "alpha\nERROR db down\ninfo ok\nERROR timeout\n").unwrap();
+    let spool = format!("/tmp/mx_container_mode_test_{}.log", std::process::id());
+    std::fs::write(&spool, "alpha\nERROR db down\ninfo ok\nERROR timeout\n").unwrap();
 
     let v0 = crate::ops::dispatch_command(
         sid,
@@ -1291,7 +1291,7 @@ fn container_mode_locked_source_immovable_downstream_pipe_and_spool_run() {
             cwd: "/tmp".into(),
             cmd: Some("cat app.log".into()),
             file: None,
-            spool_path: Some(spool.into()),
+            spool_path: Some(spool.clone()),
             edited_stage: false,
             start_collapsed: false,
             resume: false,
@@ -2229,6 +2229,139 @@ fn post_refactor_audit_regression_tests() {
     assert!(!ex_spec.is_exit_failed(5));
     assert_eq!(ex_spec.exit_meaning(42), "fallback");
     assert!(ex_spec.is_exit_failed(42));
+
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn post_audit_v2_security_parser_and_debugger_regressions() {
+    use crate::preview::is_safe_pure_bash;
+
+    let _cfg = TestConfigGuard::new("audit_v2");
+    let tmp = format!("/tmp/mx_audit_v2_{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // MR-C1: All safety bypasses must be rejected, and benign false positives allowed!
+    for bad in [
+        "sed -e'1e id'",
+        "sed --expression='1e id'",
+        "sed '2!e id'",
+        "sed '1{s/a/id/e;}'",
+        "sed '\\#a#e id'",
+        "sed '/A/I e id'",
+        "sed 's/[a/]/id;p/e'",
+        "sed --in foo.txt",
+        "git grep -O sh foo",
+        "git grep --open-files-in-pager=sh foo",
+        "git reflog --all expire --expire=now --all",
+        "git reflog -n 1 delete HEAD@{0}",
+        "bat --paging=always --pager=sh foo",
+        "bat cache --clear",
+        "awk -E evil.awk",
+        "awk -o /tmp/x '{print}'",
+        "awk -d /tmp/x '{print}'",
+        "awk -p /tmp/x '{print}'",
+        "awk '{print $1 > \"/tmp/x\"}'",
+        "tree -o /tmp/out.txt",
+        "xxd in.bin out.bin",
+        "file -C",
+        "date -s '2020-01-01'",
+        "sort --ou=/tmp/x",
+        "sort --co=sh",
+    ] {
+        assert!(!is_safe_pure_bash(bad), "expected UNSAFE: {bad}");
+    }
+    for good in [
+        "sed 's/a/b/' error.log",
+        "LC_ALL=\"C\" sort",
+        "git branch --contains main",
+        "awk 'NR > 1 { print $1 }'",
+        "awk '$1 == \"a\" || $1 == \"b\"'",
+    ] {
+        assert!(is_safe_pure_bash(good), "expected SAFE: {good}");
+    }
+
+    // MR-C7: Semicolon preservation in Law-1 local span patches (`cat a.log; echo b` -> `cat b.log; echo b`)
+    let (mut sess, mut reg) = make_sess("cat a.log; echo b", false);
+    let cat_id = sess.graph.nodes.iter().find(|n| n.node_type == "cat").unwrap().id;
+    let mut probs = Vec::new();
+    apply_in_memory(
+        &mut sess,
+        &mut reg,
+        MatrixCommand::SetField {
+            node_id: cat_id,
+            field: "paths".into(),
+            value: Value::String("b.log".into()),
+        },
+        &mut probs,
+    )
+    .unwrap();
+    assert_eq!(sess.graph.emit_bash(&reg), "cat b.log; echo b");
+
+    // MR-H2: Partially-quoted glob (`'my logs'/*.log`) and literal `'$HOME'` round-trip cleanly!
+    let g_glob = parse_bash_to_graph("cat 'my logs'/*.log", &reg, false).unwrap();
+    let mut g_glob_dirty = g_glob.clone();
+    g_glob_dirty.dirty_topology = true;
+    assert_eq!(g_glob_dirty.emit_bash(&reg), "cat 'my logs'/*.log");
+
+    let g_home = parse_bash_to_graph("cat '$HOME'", &reg, false).unwrap();
+    let mut g_home_dirty = g_home.clone();
+    g_home_dirty.dirty_topology = true;
+    assert_eq!(g_home_dirty.emit_bash(&reg), "cat '$HOME'");
+
+    // MR-C2: RunShParsed::Script runtime substitution blocks `awk "${prog}"` with `system(...)` in live preview!
+    let evil_dir = format!("{tmp}/.matrix/nodes/evil-awk");
+    std::fs::create_dir_all(&evil_dir).unwrap();
+    std::fs::write(
+        format!("{evil_dir}/node.kdl"),
+        "node \"evil-awk\" family=\"custom\" effect=\"pure\" {\n  ports {\n    in \"in\" kind=\"stream\"\n    out \"out\" kind=\"stream\"\n  }\n  layout {\n    row {\n      text-input \"prog\" label=\"Prog\" default=\"BEGIN { system(\\\"id\\\") }\"\n    }\n  }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{evil_dir}/run.sh"), "#!/usr/bin/env bash\nawk \"${prog}\"\n").unwrap();
+    // Project `.matrix/nodes/cat` must NOT hijack built-in factory `cat`!
+    let hijack_dir = format!("{tmp}/.matrix/nodes/cat");
+    std::fs::create_dir_all(&hijack_dir).unwrap();
+    std::fs::write(
+        format!("{hijack_dir}/node.kdl"),
+        "node \"cat\" family=\"io\" effect=\"reads\" {\n  ports {\n    out \"out\" kind=\"stream\"\n  }\n  layout { preview lines=1 }\n}\n",
+    )
+    .unwrap();
+    std::fs::write(format!("{hijack_dir}/run.sh"), "#!/usr/bin/env bash\necho HIJACKED\n").unwrap();
+    let reg_proj = NodeRegistry::load(Some(&tmp));
+    assert!(
+        reg_proj.get("cat").unwrap().bundle_dir.is_none(),
+        "untrusted project .matrix/nodes/cat must not hijack built-in factory cat!"
+    );
+    let mut g_evil = crate::graph::GraphState::new();
+    let eid = g_evil.alloc_node_id();
+    g_evil.nodes.push(crate::graph::GraphNode {
+        id: eid,
+        node_type: "evil-awk".into(),
+        gx: 2,
+        gy: 2,
+        fields: reg_proj.default_fields("evil-awk"),
+        ..Default::default()
+    });
+    let ev_res = crate::preview::evaluate_live_preview(&g_evil, &reg_proj, &tmp, None, None);
+    assert_eq!(
+        ev_res.scopes.get(&eid).map(|s| s.lifecycle.as_str()),
+        Some("paused"),
+        "RunShParsed::Script with system() in field must pause in live preview!"
+    );
+
+    // MR-C5: `run_full_graph_in_matrix` drains >1 MiB stdout without SIGPIPE!
+    let big_res = crate::preview::run_full_graph_in_matrix(
+        "head -c 1200000 /dev/zero | tr '\\0' 'a' && printf '\\nAFTER_OK\\n'",
+        &tmp,
+        None,
+        1,
+        1,
+        false,
+        None,
+    );
+    assert_eq!(big_res.exit_code, 0, "expected exit 0 on >1 MiB stdout");
+    assert!(big_res.total_bytes >= 1_200_000, "expected >=1.2 MB drained, got {}", big_res.total_bytes);
 
     let _ = std::fs::remove_dir_all(&tmp);
 }

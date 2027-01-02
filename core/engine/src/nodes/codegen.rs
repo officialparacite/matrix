@@ -2,7 +2,7 @@
 use super::ControlSpec;
 use crate::quoting::{
     is_valid_ident, quote_arg, quote_glob, sanitize_slug, split_extra_flags,
-    split_shell_tokens_quoted,
+    split_shell_token_segments,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -45,9 +45,42 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
         code_lines.push(line);
     }
     if is_inline {
+        let strip_unquoted_comment = |line: &str| -> String {
+            let mut in_s = false;
+            let mut in_d = false;
+            let mut esc = false;
+            let mut prev_ws = true;
+            for (idx, ch) in line.char_indices() {
+                if esc {
+                    esc = false;
+                    prev_ws = false;
+                    continue;
+                }
+                if ch == '\\' && !in_s {
+                    esc = true;
+                    prev_ws = false;
+                    continue;
+                }
+                if ch == '\'' && !in_d {
+                    in_s = !in_s;
+                    prev_ws = false;
+                    continue;
+                }
+                if ch == '"' && !in_s {
+                    in_d = !in_d;
+                    prev_ws = false;
+                    continue;
+                }
+                if ch == '#' && !in_s && !in_d && prev_ws {
+                    return line[..idx].trim().to_string();
+                }
+                prev_ws = ch.is_whitespace();
+            }
+            line.trim().to_string()
+        };
         let tmpl = code_lines
             .iter()
-            .map(|l| l.trim())
+            .map(|l| strip_unquoted_comment(l))
             .filter(|l| {
                 !l.is_empty()
                     && !l.starts_with('#')
@@ -60,9 +93,31 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
         let mut normalized = String::with_capacity(tmpl.len());
         let bytes = tmpl.as_bytes();
         let mut i = 0;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut escaped = false;
         while i < bytes.len() {
-            // Rewrite `"${field}"` -> `{field}` for declared fields so inline `quote_arg` never double-quotes!
-            if bytes[i] == b'"' && i + 3 < bytes.len() && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
+            if escaped {
+                let ch = tmpl[i..].chars().next().unwrap();
+                normalized.push(ch);
+                i += ch.len_utf8();
+                escaped = false;
+                continue;
+            }
+            if bytes[i] == b'\\' && !in_single {
+                normalized.push('\\');
+                i += 1;
+                escaped = true;
+                continue;
+            }
+            if bytes[i] == b'\'' && !in_double {
+                in_single = !in_single;
+                normalized.push('\'');
+                i += 1;
+                continue;
+            }
+            // Rewrite `"${field}"` -> `{field}` for declared fields outside single quotes!
+            if !in_single && !in_double && bytes[i] == b'"' && i + 3 < bytes.len() && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
                 if let Some(rel_close) = tmpl[i + 3..].find('}') {
                     let close_idx = i + 3 + rel_close;
                     let inner = &tmpl[i + 3..close_idx];
@@ -79,7 +134,13 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
                     }
                 }
             }
-            if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
+            if bytes[i] == b'"' && !in_single {
+                in_double = !in_double;
+                normalized.push('"');
+                i += 1;
+                continue;
+            }
+            if !in_single && bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 if let Some(rel_close) = tmpl[i + 2..].find('}') {
                     let inner = &tmpl[i + 2..i + 2 + rel_close];
                     // Only rewrite `${IDENT}` -> `{IDENT}` for declared control fields; preserve `${HOME}`, `${PWD}`, etc.!
@@ -141,55 +202,68 @@ pub(super) fn quote_glob_list(raw: &str) -> (String, bool) {
     if t.is_empty() {
         return ("''".to_string(), false);
     }
-    let var_inner = t
-        .trim_matches('"')
-        .strip_prefix("${")
-        .and_then(|s| s.strip_suffix('}'))
-        .or_else(|| t.trim_matches('"').strip_prefix('$'));
-    if let Some(v) = var_inner {
-        if is_valid_ident(v)
-            || v == "@"
-            || v == "*"
-            || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
-        {
-            let expr = if v.len() > 1 && v.bytes().all(|b| b.is_ascii_digit()) {
-                format!("\"${{{v}}}\"")
-            } else {
-                format!("\"${v}\"")
-            };
-            return (expr, false);
+    // Only treat `$var` / `"$var"` as a variable expansion — NEVER single-quoted `'$HOME'`!
+    if !t.starts_with('\'') {
+        let var_inner = t
+            .trim_matches('"')
+            .strip_prefix("${")
+            .and_then(|s| s.strip_suffix('}'))
+            .or_else(|| t.trim_matches('"').strip_prefix('$'));
+        if let Some(v) = var_inner {
+            if is_valid_ident(v)
+                || v == "@"
+                || v == "*"
+                || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+            {
+                let expr = if v.len() > 1 && v.bytes().all(|b| b.is_ascii_digit()) {
+                    format!("\"${{{v}}}\"")
+                } else {
+                    format!("\"${v}\"")
+                };
+                return (expr, false);
+            }
         }
     }
     let has_explicit_quotes = t.contains('\'') || t.contains('"') || t.contains('\\');
     let has_ws = t.contains(' ') || t.contains('\t');
     if has_explicit_quotes || has_ws {
-        if let Ok(toks) = split_shell_tokens_quoted(t) {
-            if !toks.is_empty() {
-                let any_dash = toks.iter().any(|(tok, _)| tok.starts_with('-'));
-                let rendered = toks
-                    .iter()
-                    .map(|(tok, was_quoted)| {
-                        if *was_quoted {
-                            quote_arg(tok)
+        if let Ok(seg_toks) = split_shell_token_segments(t) {
+            if !seg_toks.is_empty() {
+                let mut any_dash = false;
+                let mut rendered_toks = Vec::with_capacity(seg_toks.len());
+                for segs in &seg_toks {
+                    let first_ch = segs.iter().find_map(|(s, _)| s.chars().next());
+                    if first_ch == Some('-') {
+                        any_dash = true;
+                    }
+                    let tok_str = if segs.len() == 1 {
+                        let (s, q) = &segs[0];
+                        if *q {
+                            quote_arg(s)
                         } else {
-                            quote_glob(tok)
+                            quote_glob(s)
                         }
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                return (rendered, any_dash);
+                    } else {
+                        // Mixed quoting in one token (e.g. `'my logs'/*.log`): quote literal segments, keep unquoted glob segments!
+                        let mut piece = String::new();
+                        for (s, q) in segs {
+                            if *q {
+                                piece.push_str(&quote_arg(s));
+                            } else {
+                                piece.push_str(&quote_glob(s));
+                            }
+                        }
+                        piece
+                    };
+                    rendered_toks.push(tok_str);
+                }
+                return (rendered_toks.join(" "), any_dash);
             }
         }
     }
     let rendered = quote_glob(t);
     let starts_dash = t.starts_with('-') || rendered.starts_with('-') || rendered.starts_with("'-");
     (rendered, starts_dash)
-}
-
-/// Emit custom `run.sh` body verbatim inside `_mx_<slug>() (\n...\n)` without mutating line
-/// prefixes (which would corrupt multi-line strings, heredocs, and embedded Python/Awk!).
-pub(super) fn indent_multiline(body: &str) -> String {
-    body.to_string()
 }
 
 pub(super) fn extra_flags_str(fields: &HashMap<String, Value>) -> String {
@@ -212,21 +286,45 @@ pub(super) fn inject_extra_flags_after_cmd(cmd: &str, extra: &str) -> String {
     if trimmed.starts_with('(') || trimmed.starts_with('{') {
         return trimmed.to_string();
     }
-    if let Some(sp) = trimmed.find(char::is_whitespace) {
-        let first = &trimmed[..sp];
-        let rest = trimmed[sp..].trim_start();
+    // Skip leading `NAME=VALUE` env assignments so `LC_ALL=C grep foo` becomes `LC_ALL=C grep -n foo`!
+    let mut prefix_end = 0usize;
+    loop {
+        let rem = &trimmed[prefix_end..];
+        let ws_skip = rem.len() - rem.trim_start().len();
+        let tok_start = prefix_end + ws_skip;
+        if tok_start >= trimmed.len() {
+            return format!("{trimmed} {extra}");
+        }
+        let tok_end = trimmed[tok_start..]
+            .find(char::is_whitespace)
+            .map(|o| tok_start + o)
+            .unwrap_or(trimmed.len());
+        let tok = &trimmed[tok_start..tok_end];
+        let is_env_assign = tok
+            .find('=')
+            .map(|eq| eq > 0 && is_valid_ident(&tok[..eq]))
+            .unwrap_or(false);
+        if is_env_assign && tok_end < trimmed.len() {
+            prefix_end = tok_end;
+            continue;
+        }
+        let env_prefix = &trimmed[..tok_start];
+        let verb = tok;
+        let after_verb = &trimmed[tok_end..];
+        if after_verb.is_empty() {
+            return format!("{trimmed} {extra}");
+        }
+        let rest = after_verb.trim_start();
         // Keep subcommand verbs intact (`git log` -> `git log -n 5`, not `git -n 5 log`).
-        if matches!(first, "git" | "cargo" | "docker" | "kubectl" | "systemctl" | "npm" | "pnpm") {
+        if matches!(verb, "git" | "cargo" | "docker" | "kubectl" | "systemctl" | "npm" | "pnpm") {
             let sub_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
             let sub = &rest[..sub_end];
             if !sub.is_empty() && !sub.starts_with('-') && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
                 let tail = &rest[sub_end..];
-                return format!("{first} {sub} {extra}{tail}");
+                return format!("{env_prefix}{verb} {sub} {extra}{tail}");
             }
         }
-        format!("{first} {extra}{}", &trimmed[sp..])
-    } else {
-        format!("{trimmed} {extra}")
+        return format!("{env_prefix}{verb} {extra}{after_verb}");
     }
 }
 
@@ -256,7 +354,8 @@ pub(super) fn format_run_sh_env_value(
     }
     match c.widget.as_str() {
         "switch" => {
-            let on = fields.get(&c.field).and_then(|v| v.as_bool()).unwrap_or(false);
+            let def = c.default.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+            let on = fields.get(&c.field).and_then(|v| v.as_bool()).unwrap_or(def);
             if on {
                 quote_arg(c.flag.as_deref().unwrap_or("1"))
             } else {
@@ -272,7 +371,8 @@ pub(super) fn format_run_sh_env_value(
             n.to_string()
         }
         "select" => {
-            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
+            let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def);
             let chosen = if c.options.iter().any(|o| o == raw) {
                 raw
             } else {
@@ -280,7 +380,10 @@ pub(super) fn format_run_sh_env_value(
             };
             quote_arg(chosen)
         }
-        _ => quote_arg(fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("")),
+        _ => {
+            let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+            quote_arg(fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def))
+        }
     }
 }
 

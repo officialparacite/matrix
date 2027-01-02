@@ -92,11 +92,12 @@ fn build_view_inner(
         .last_run
         .as_ref()
         .map(|r| {
-            if r.data_rev > 0 {
+            let fresh = if r.data_rev > 0 {
                 r.data_rev == sess.data_rev
             } else {
                 r.rev == sess.rev
-            }
+            };
+            fresh && r.exit_code == 0
         })
         .unwrap_or(false)
     {
@@ -198,41 +199,41 @@ fn build_view_inner(
             });
         }
 
-        // Data-driven runtime stderr / exit diagnostics (reads `exit ... failed=#false` from node.kdl!)
+        // Data-driven runtime stderr / exit diagnostics (skip pass-through `tap`, `out`, and muted nodes
+        // so one failure never emits 3 duplicate diagnostics or turns `Tap` red on legitimate `grep` exit 1!)
         if let Some(sc) = scope {
-            let exit_failed = sc
-                .exit_code
-                .map(|c| spec.map(|sp| sp.is_exit_failed(c)).unwrap_or(c != 0))
-                .unwrap_or(false);
-            if !sc.stderr_head.is_empty() {
-                let first_err = sc.stderr_head[0].trim();
-                let sev = if exit_failed { "error" } else { "warn" };
-                problems.push(Diagnostic {
-                    severity: sev.into(),
-                    message: if first_err.is_empty() {
-                        format!("Command wrote {} line(s) to stderr", sc.stderr_head.len())
-                    } else {
-                        first_err.to_string()
-                    },
-                    node_id: Some(n.id),
-                    help: sc.exit_code.map(|c| {
-                        let meaning = spec
-                            .map(|sp| sp.exit_meaning(c))
-                            .unwrap_or_else(|| format!("exit {c}"));
-                        format!("Exit {c}: {meaning} (see Live Output / stderr below)")
-                    }),
-                });
-            } else if let Some(code) = sc.exit_code {
-                if exit_failed && n.node_type != "out" {
-                    let meaning = spec
-                        .map(|sp| sp.exit_meaning(code))
-                        .unwrap_or_else(|| format!("Exited with status {code}"));
+            if !n.bypassed && !matches!(n.node_type.as_str(), "tap" | "out") {
+                let exit_failed = sc.exit_failed;
+                if !sc.stderr_head.is_empty() {
+                    let first_err = sc.stderr_head[0].trim();
+                    let sev = if exit_failed { "error" } else { "warn" };
                     problems.push(Diagnostic {
-                        severity: "error".into(),
-                        message: format!("Exit {code} — {meaning}"),
+                        severity: sev.into(),
+                        message: if first_err.is_empty() {
+                            format!("Command wrote {} line(s) to stderr", sc.stderr_head.len())
+                        } else {
+                            first_err.to_string()
+                        },
                         node_id: Some(n.id),
-                        help: Some("Check the node's arguments, file paths, or run.sh".into()),
+                        help: sc.exit_code.map(|c| {
+                            let meaning = spec
+                                .map(|sp| sp.exit_meaning(c))
+                                .unwrap_or_else(|| format!("exit {c}"));
+                            format!("Exit {c}: {meaning} (see Live Output / stderr below)")
+                        }),
                     });
+                } else if let Some(code) = sc.exit_code {
+                    if exit_failed {
+                        let meaning = spec
+                            .map(|sp| sp.exit_meaning(code))
+                            .unwrap_or_else(|| format!("Exited with status {code}"));
+                        problems.push(Diagnostic {
+                            severity: "error".into(),
+                            message: format!("Exit {code} — {meaning}"),
+                            node_id: Some(n.id),
+                            help: Some("Check the node's arguments, file paths, or run.sh".into()),
+                        });
+                    }
                 }
             }
         }
@@ -240,6 +241,7 @@ fn build_view_inner(
 
     let mut mutating_nodes = Vec::new();
     let mut touched_files = Vec::new();
+    let gate_allowed = sess.graph.gate_node_id.map(|gid| sess.graph.ancestors_of(gid));
     let routed_set = sess.graph.active_routed_nodes(reg);
     let mut has_interactive = false;
     let mut has_breakpoints = false;
@@ -271,11 +273,14 @@ fn build_view_inner(
 
             let in_list = wires_in.get(&n.id).map(|v| v.as_slice()).unwrap_or(&[]);
             let out_list = wires_out.get(&n.id).map(|v| v.as_slice()).unwrap_or(&[]);
+            let in_gate = gate_allowed.as_ref().map(|g| g.contains(&n.id)).unwrap_or(true);
             let in_routed = routed_set.as_ref().map(|r| r.contains(&n.id)).unwrap_or(true);
-            if in_routed && effect != NodeEffect::Interactive && crate::preview::is_node_risky(n, reg) {
-                mutating_nodes.push(name.clone());
+            if in_gate && in_routed && effect != NodeEffect::Interactive && crate::preview::is_node_risky(n, reg) {
+                if !mutating_nodes.contains(&name) {
+                    mutating_nodes.push(name.clone());
+                }
                 if let Some(f) = n.fields.get("file").and_then(|v| v.as_str()) {
-                    if !f.is_empty() {
+                    if !f.is_empty() && !touched_files.iter().any(|x| x == f) {
                         touched_files.push(f.to_string());
                     }
                 }
@@ -512,10 +517,7 @@ fn build_view_inner(
                 })
                 .unwrap_or(false)
                 || dbg_opt.map(|d| d.completed.contains_key(&n.id)).unwrap_or(false);
-            let is_routed_active = routed_set
-                .as_ref()
-                .map(|r| r.contains(&n.id))
-                .unwrap_or(true);
+            let is_routed_active = in_gate && in_routed;
             if !n.bypassed && is_routed_active && effect == NodeEffect::Interactive {
                 has_interactive = true;
             }
@@ -675,16 +677,22 @@ fn build_view_inner(
         })
         .collect();
 
-    // Populate clean `has_error` / `has_warning` hint booleans on each NodeView from `problems`.
-    for nv in &mut nodes {
-        for d in &problems {
-            if d.node_id == Some(nv.id) {
-                if d.severity == "error" {
-                    nv.has_error = true;
-                } else {
-                    nv.has_warning = true;
-                }
+    // Populate clean `has_error` / `has_warning` hint booleans on each NodeView in O(P + N).
+    let mut node_flags: HashMap<u32, (bool, bool)> = HashMap::new();
+    for d in &problems {
+        if let Some(nid) = d.node_id {
+            let entry = node_flags.entry(nid).or_insert((false, false));
+            if d.severity == "error" {
+                entry.0 = true;
+            } else {
+                entry.1 = true;
             }
+        }
+    }
+    for nv in &mut nodes {
+        if let Some(&(err, warn)) = node_flags.get(&nv.id) {
+            nv.has_error = err;
+            nv.has_warning = warn;
         }
     }
 
@@ -1121,7 +1129,7 @@ pub(super) fn extract_undefined_vars(bash: &str, defined: &HashSet<String>) -> V
             }
             if matches!(
                 raw_name,
-                "HOME" | "USER" | "PATH" | "SHELL" | "TERM" | "IFS" | "PWD" | "EXTRA_FLAGS" | "f" | "line"
+                "HOME" | "USER" | "PATH" | "SHELL" | "TERM" | "IFS" | "PWD" | "EXTRA_FLAGS" | "f" | "line" | "item"
             ) || raw_name.starts_with("_m")
                 || raw_name.starts_with("_v")
             {

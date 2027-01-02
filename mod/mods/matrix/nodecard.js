@@ -1551,7 +1551,7 @@ function renderLayoutItem(item, ctx, key) {
       let incEl = div().px(Math.max(1.5, 4.5 * z)).text_size(ctrlFs).text_color(MUTED).child("+");
       if (isCanvas) {
         decEl = decEl
-          .id(`mx-step-dec-${node.id}-${c.field}`)
+          .id(`mx-step-dec-${node.id}-${c.field}-${key}`)
           .cursor_pointer()
           .on_mouse_down("left", (ev, cx) => {
             if (isBypassed || ev?.modifiers?.alt) return;
@@ -1559,15 +1559,15 @@ function renderLayoutItem(item, ctx, key) {
             h.setNodeField(node.id, c.field, Math.max(min, roundStep(cur - step)), cx);
           });
         valEl = valEl
-          .id(`mx-step-val-${node.id}-${c.field}`)
+          .id(`mx-step-val-${node.id}-${c.field}-${key}`)
           .cursor_ns_resize()
           .on_mouse_down("left", (ev, cx) => {
             if (isBypassed || ev?.modifiers?.alt) return;
             cx.stop_propagation();
-            h.startStepperScrubDrag(node, c.field, cur, min, max, ev, cx);
+            h.startStepperScrubDrag(node, c.field, cur, min, max, step, ev, cx);
           });
         incEl = incEl
-          .id(`mx-step-inc-${node.id}-${c.field}`)
+          .id(`mx-step-inc-${node.id}-${c.field}-${key}`)
           .cursor_pointer()
           .on_mouse_down("left", (ev, cx) => {
             if (isBypassed || ev?.modifiers?.alt) return;
@@ -1655,7 +1655,7 @@ function renderLayoutItem(item, ctx, key) {
 
     if (isEd) {
       let edBox = h_flex()
-        .id(`mx-card-fld-${node.id}-${c.field}`)
+        .id(`mx-card-fld-${node.id}-${c.field}-${key}`)
         .h(Math.max(18, Math.round(25 * z)))
         .px(padX)
         .gap(Math.max(2, 4 * z))
@@ -1705,7 +1705,7 @@ function renderLayoutItem(item, ctx, key) {
       .child(truncate(valText, 26));
     el = expand ? el.flex_1().min_w(0) : el.w_full();
     if (isCanvas) {
-      el = el.id(`mx-card-fld-${node.id}-${c.field}`);
+      el = el.id(`mx-card-fld-${node.id}-${c.field}-${key}`);
       if (canInlineEdit && !wired) {
         el = el.cursor_text().on_mouse_down("left", (ev, cx) => {
           if (ev?.modifiers?.alt) return;

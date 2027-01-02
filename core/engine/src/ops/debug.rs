@@ -95,7 +95,13 @@ pub(super) fn apply_debug_cmd(
 ) -> Result<(), String> {
     match cmd {
         MatrixCommand::RunInMatrix { force } => {
-            let risky = collect_risky_nodes_in_session(sess, reg);
+            let risky = if sess.graph.gate_node_id.is_some() {
+                let mut v = Vec::new();
+                super::wiring::collect_risky_nodes_in_graph(&sess.graph, reg, &mut v);
+                v
+            } else {
+                collect_risky_nodes_in_session(sess, reg)
+            };
             if !risky.is_empty() && !force {
                 problems.push(Diagnostic {
                     severity: "warn".into(),
@@ -241,38 +247,52 @@ pub(super) fn apply_debug_cmd(
         }
 
         MatrixCommand::DebugContinue { force } => {
+            let will_restart = sess
+                .debug
+                .as_ref()
+                .map(|d| !d.active || d.order.is_empty() || d.completed.len() >= d.order.len())
+                .unwrap_or(true);
+            let mut resumed_bp_id = sess
+                .debug
+                .as_ref()
+                .filter(|d| d.active && d.paused_at_breakpoint && d.completed.len() < d.order.len())
+                .and_then(|d| d.paused_node_id);
             if !force {
-                let active_set = sess.graph.gate_node_id.map(|gid| sess.graph.ancestors_of(gid));
-                let routed_set = sess.graph.active_routed_nodes(reg);
+                // Only check risk for nodes up to the next breakpoint/interactive pause,
+                // and NEVER skip old `d.completed` nodes when `DebugContinue` is about to restart a finished run!
+                let planned_order = if will_restart {
+                    compute_step_order(&sess.graph, reg)
+                } else {
+                    sess.debug.as_ref().map(|d| d.order.clone()).unwrap_or_default()
+                };
                 let mut risky_changes: Vec<String> = Vec::new();
-                for n in &sess.graph.nodes {
-                    if n.bypassed {
-                        continue;
-                    }
-                    if let Some(ref set) = active_set {
-                        if !set.contains(&n.id) {
-                            continue;
-                        }
-                    }
-                    if let Some(ref rset) = routed_set {
-                        if !rset.contains(&n.id) {
-                            continue;
-                        }
-                    }
-                    if sess
-                        .debug
-                        .as_ref()
-                        .map(|d| d.completed.contains_key(&n.id))
-                        .unwrap_or(false)
+                for &nid in &planned_order {
+                    if !will_restart
+                        && sess
+                            .debug
+                            .as_ref()
+                            .map(|d| d.completed.contains_key(&nid))
+                            .unwrap_or(false)
                     {
                         continue;
                     }
-                    // Interactive nodes pause cleanly for floating PTY; guard disk-writing / unknown nodes!
+                    let Some(n) = sess.graph.node(nid) else {
+                        continue;
+                    };
+                    if n.bypassed {
+                        continue;
+                    }
+                    if sess.graph.breakpoints.contains(&nid) && resumed_bp_id != Some(nid) {
+                        break;
+                    }
                     let is_interactive = reg
                         .get(&n.node_type)
                         .map(|r| r.spec.effect == crate::protocol::NodeEffect::Interactive)
                         .unwrap_or(false);
-                    if !is_interactive && crate::preview::is_node_risky(n, reg) {
+                    if is_interactive {
+                        break;
+                    }
+                    if crate::preview::is_node_risky(n, reg) {
                         let name = reg
                             .get(&n.node_type)
                             .map(|r| r.spec.name.clone())
@@ -295,11 +315,6 @@ pub(super) fn apply_debug_cmd(
                     return Ok(());
                 }
             }
-            let mut resumed_bp_id = sess
-                .debug
-                .as_ref()
-                .filter(|d| d.active && d.paused_at_breakpoint && d.completed.len() < d.order.len())
-                .and_then(|d| d.paused_node_id);
             if !ensure_debug_initialized(
                 sess,
                 reg,
@@ -315,13 +330,10 @@ pub(super) fn apply_debug_cmd(
                 (None, None)
             };
 
-            let max_steps = sess
-                .debug
-                .as_ref()
-                .map(|d| d.order.len())
-                .unwrap_or(0)
-                .min(128);
+            let total_order_len = sess.debug.as_ref().map(|d| d.order.len()).unwrap_or(0);
+            let max_steps = total_order_len.min(128);
             let mut all_done = false;
+            let mut hit_pause = false;
             for _ in 0..=max_steps {
                 let next_id = sess
                     .debug
@@ -331,12 +343,15 @@ pub(super) fn apply_debug_cmd(
                     all_done = true;
                     break;
                 };
-                if sess.graph.breakpoints.contains(&nid) && resumed_bp_id != Some(nid) {
+                let is_muted = sess.graph.node(nid).map(|n| n.bypassed).unwrap_or(false);
+                if !is_muted && sess.graph.breakpoints.contains(&nid) && resumed_bp_id != Some(nid) {
                     if let Some(dbg) = sess.debug.as_mut() {
+                        cleanup_pending_stdin(dbg);
                         dbg.paused_at_breakpoint = true;
                         dbg.paused_node_id = Some(nid);
                         dbg.pending_interactive = None;
                     }
+                    hit_pause = true;
                     break;
                 }
                 if resumed_bp_id == Some(nid) {
@@ -374,12 +389,20 @@ pub(super) fn apply_debug_cmd(
                             dbg.paused_node_id = Some(nid);
                             dbg.pending_interactive = Some(spec);
                         }
+                        hit_pause = true;
                         break;
                     }
                 }
             }
             if all_done {
                 finalize_debug_run(sess, reg, pin_id, sp_path.as_deref());
+            } else if !hit_pause && total_order_len > 128 {
+                problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: "Step debugger paused after 128 steps — click Continue to finish remaining nodes.".into(),
+                    node_id: None,
+                    help: None,
+                });
             }
         }
 
@@ -390,17 +413,18 @@ pub(super) fn apply_debug_cmd(
             exit_code,
             duration_ms,
         } => {
-            // Never resurrect a debug session that was cleared/reset by a concurrent graph edit!
+            // Never resurrect a cancelled or cleared debug step!
             let Some(ref dbg) = sess.debug else {
                 return Ok(());
             };
             if !dbg.active || !dbg.order.contains(&node_id) {
                 return Ok(());
             }
-            if let Some(ref pi) = dbg.pending_interactive {
-                if pi.node_id != node_id {
-                    return Ok(());
-                }
+            let Some(ref pi) = dbg.pending_interactive else {
+                return Ok(());
+            };
+            if pi.node_id != node_id {
+                return Ok(());
             }
             cleanup_pending_stdin(dbg);
             let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {

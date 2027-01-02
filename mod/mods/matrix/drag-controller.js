@@ -210,7 +210,9 @@ export const dragControllerMethods = {
     }
     const cwd = this.graph?.cwd || home() || ".";
     const formatted = accepted.map(p => formatPathForCwd(p, cwd));
-    const joined = formatted[0];
+    const joined = formatted.length === 1
+      ? formatted[0]
+      : formatted.map(p => (/[\s"'$`\\]/.test(p) ? `"${p.replace(/(["$\\`])/g, "\\$1")}"` : p)).join(" ");
 
     if (target?.kind === "node" && target.node) {
       if (target.node.node_type === "in") {
@@ -253,23 +255,31 @@ export const dragControllerMethods = {
 
     // Dropped onto empty canvas:
     //   1) If the dropped path is a Matrix node folder (`node.kdl` + `run.sh`), import & spawn it!
-    //   2) Otherwise spawn a fresh `cat` node pre-filled with the path!
+    //   2) Otherwise spawn a fresh `cat` node pre-filled with the path(s)!
     const gx = target?.gx ?? 18;
     const gy = target?.gy ?? 4;
-    try {
-      const checkDir = await exec("sh", ["-c", 'test -f "$1/node.kdl" && test -f "$1/run.sh"', "--", accepted[0]], { timeout: 1000 });
-      if (checkDir?.code === 0) {
-        const impView = await this.dispatchCmdAwait({ op: "import_node_folder", folder_path: accepted[0], gx, gy }, cx);
-        if (impView && !impView.problems?.length) {
-          this.activeCat = "yours";
-          this.statusMsg = { err: false, text: "Imported node folder → Yours & spawned on canvas!" };
-          this.notifyAll(cx);
-          return;
+    if (accepted.length === 1) {
+      try {
+        const checkDir = await exec("sh", ["-c", 'test -f "$1/node.kdl" && test -f "$1/run.sh"', "--", accepted[0]], { timeout: 1000 });
+        if (!this.alive) return;
+        if (checkDir?.code === 0) {
+          const preIds = new Set((this.graph?.nodes || []).map(n => n.id));
+          const impView = await this.dispatchCmdAwait({ op: "import_node_folder", folder_path: accepted[0], gx, gy }, cx);
+          if (!this.alive) return;
+          const addedNode = (impView?.nodes || []).find(n => !preIds.has(n.id));
+          if (addedNode) {
+            this.activeCat = addedNode.family || "yours";
+            this.statusMsg = { err: false, text: `Imported node "${addedNode.name}" & spawned on canvas!` };
+            this.notifyAll(cx);
+            return;
+          }
         }
-      }
-    } catch (_) {}
+      } catch (_) {}
+    }
+    if (!this.alive) return;
     const prevIds = new Set((this.graph?.nodes || []).map(n => n.id));
     const view = await this.dispatchCmdAwait({ op: "drop_node_on_canvas", node_type: "cat", gx, gy }, cx);
+    if (!this.alive) return;
     const created = (view?.nodes || []).find(n => !prevIds.has(n.id));
     if (created) {
       this.sel = { nodeIds: [created.id], wireIds: [] };
@@ -364,7 +374,7 @@ export const dragControllerMethods = {
     this.camera.panY = anchorY - ((anchorY - this.camera.panY) / oldZ) * newZ;
     this.camera.zoom = newZ;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+    this.notifyWorldOverlays(cx);
     this.notifyRoot(cx);
   },
 
@@ -383,14 +393,14 @@ export const dragControllerMethods = {
       return;
     }
 
-    const scale = Math.abs(dy) < 6 && Math.abs(dx) < 6 ? 42 : 1.0;
+    const scale = Math.abs(dy) < 6 && Math.abs(dx) < 6 ? 42 : 1.0 / uiZoom();
 
     // Alt + Wheel -> horizontal scroll
     if (mod.alt) {
       const stepX = (Math.abs(dx) > Math.abs(dy) ? dx : dy) * scale;
       this.camera.panX += stepX;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+      this.notifyWorldOverlays(cx);
       return;
     }
 
@@ -398,7 +408,7 @@ export const dragControllerMethods = {
     this.camera.panX += dx * scale;
     this.camera.panY += dy * scale;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+    this.notifyWorldOverlays(cx);
   },
 
   onModifiersChanged(ev, cx) {
@@ -647,10 +657,11 @@ export const dragControllerMethods = {
     this.notifyRoot(cx);
   },
 
-  startStepperScrubDrag(node, field, cur, min, max, ev, cx) {
+  startStepperScrubDrag(node, field, cur, min, max, step, ev, cx) {
     this.commitActiveTextEdit(cx);
     this.focusSelf(cx);
     const wp = this.winPt(ev);
+    const cleanStep = Number.isFinite(Number(step)) && Number(step) > 0 ? Number(step) : 1;
     this.drag = {
       kind: "scrub_stepper",
       nodeId: node.id,
@@ -660,6 +671,7 @@ export const dragControllerMethods = {
       lastVal: cur,
       min,
       max,
+      step: cleanStep,
     };
     this.notifyRoot(cx);
   },
@@ -682,23 +694,25 @@ export const dragControllerMethods = {
     const mx = lp ? lp.x / z : mmW / 2;
     const my = lp ? lp.y / z : mmH / 2;
     const wp = this.winPt(ev);
+    const mm = minimapGeometry(this.graph, this.camera, this.canvasSize, mmW, mmH);
     this.drag = {
       kind: "minimap",
       mmW,
       mmH,
+      mm,
       startWinX: wp.x,
       startWinY: wp.y,
       startMx: mx,
       startMy: my,
     };
-    this.panToMinimapPoint(mx, my, mmW, mmH);
+    this.panToMinimapPoint(mx, my, mmW, mmH, mm);
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    this.notifyOverlayOnly(cx);
+    this.notifyWorldOverlays(cx);
     this.notifyRoot(cx);
   },
 
-  panToMinimapPoint(mx, my, mmW, mmH) {
-    const mm = minimapGeometry(this.graph, this.camera, this.canvasSize, mmW, mmH);
+  panToMinimapPoint(mx, my, mmW, mmH, frozenMm = null) {
+    const mm = frozenMm || minimapGeometry(this.graph, this.camera, this.canvasSize, mmW, mmH);
     const pt = mm.fromMm(mx, my);
     this.camera.panX = (this.canvasSize.w || 960) / 2 - pt.wx * this.camera.zoom;
     this.camera.panY = (this.canvasSize.h || 520) / 2 - pt.wy * this.camera.zoom;
@@ -1042,7 +1056,7 @@ export const dragControllerMethods = {
         this.drag.originY += pdy;
       }
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+      this.notifyWorldOverlays(cx);
     }
   },
 
@@ -1237,7 +1251,7 @@ export const dragControllerMethods = {
         cx.notify();
         try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
-        if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+        this.notifyWorldOverlays(cx);
       }
       return;
     }
@@ -1250,7 +1264,7 @@ export const dragControllerMethods = {
         const wpt = screenToWorld(sp.x, sp.y, this.camera);
         st.wx = Math.round(wpt.x - d.grabOffsetWx);
         st.wy = Math.round(wpt.y - d.grabOffsetWy);
-        this.notifyOverlayOnly(cx);
+        this.notifyPinnedWiresOnly(cx);
       }
       return;
     }
@@ -1268,7 +1282,7 @@ export const dragControllerMethods = {
         if (d.edge === "b" || d.edge === "br") {
           st.h = clamp(Math.round(d.origH + wdy), 210, maxH);
         }
-        this.notifyOverlayOnly(cx);
+        this.notifyPinnedWiresOnly(cx);
       }
       return;
     }
@@ -1307,7 +1321,9 @@ export const dragControllerMethods = {
     if (d.kind === "scrub_stepper") {
       const fine = Boolean(ev?.modifiers?.shift);
       const pxPerStep = fine ? 24 : 8;
-      const next = clamp(Math.round(d.origVal - wdy / pxPerStep), d.min, d.max);
+      const ticks = Math.round(-wdy / pxPerStep);
+      const step = d.step || 1;
+      const next = clamp(Math.round((d.origVal + ticks * step) * 10000) / 10000, d.min, d.max);
       if (next !== d.lastVal) {
         d.lastVal = next;
         this.setNodeField(d.nodeId, d.field, next, cx);
@@ -1337,9 +1353,9 @@ export const dragControllerMethods = {
     }
 
     if (d.kind === "minimap") {
-      this.panToMinimapPoint(d.startMx + wdx, d.startMy + wdy, d.mmW, d.mmH);
+      this.panToMinimapPoint(d.startMx + wdx, d.startMy + wdy, d.mmW, d.mmH, d.mm);
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+      this.notifyWorldOverlays(cx);
       return;
     }
 
@@ -1347,7 +1363,7 @@ export const dragControllerMethods = {
       this.camera.panX = d.origPanX + wdx;
       this.camera.panY = d.origPanY + wdy;
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-      if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+      this.notifyWorldOverlays(cx);
       return;
     }
 
@@ -1584,9 +1600,10 @@ export const dragControllerMethods = {
     }
 
     if (d.kind === "wire" || d.kind === "unplug") {
-      d.sx = d.startX + wdx;
-      d.sy = d.startY + wdy;
-      this.autoPanNearEdge({ x: d.sx, y: d.sy }, cx);
+      const sp = this.winToStage(wp);
+      d.sx = sp.x;
+      d.sy = sp.y;
+      this.autoPanNearEdge(sp, cx);
       const wantSide = d.fromSide === "out" ? "in" : "out";
       const fromCyc = d.fromSide === "out" ? d.fromNodeId : null;
       const toCyc = d.fromSide === "in" ? d.fromNodeId : null;
@@ -1687,7 +1704,8 @@ export const dragControllerMethods = {
     }
     this.notifyOverlayOnly(cx);
     this.notifyRoot(cx);
-    if (d.kind === "wire" || d.kind === "unplug" || d.kind === "knife" || d.kind === "node" || d.kind === "resize_node" || d.kind === "scroll_tap" || d.livePositions || d.wireTarget) {
+    const notifiedCanvas = d.kind === "wire" || d.kind === "unplug" || d.kind === "knife" || d.kind === "node" || d.kind === "resize_node" || d.kind === "scroll_tap" || Boolean(d.livePositions) || Boolean(d.wireTarget);
+    if (notifiedCanvas) {
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     }
     if (d.kind === "scroll_insp_out") {
@@ -1695,7 +1713,7 @@ export const dragControllerMethods = {
     }
 
     if (d.kind === "pwire_move" || d.kind === "pwire_resize") {
-      this.notifyOverlayOnly(cx);
+      this.notifyPinnedWiresOnly(cx);
       return;
     }
 
@@ -1714,7 +1732,9 @@ export const dragControllerMethods = {
     }
 
     if (d.kind === "pan" || d.kind === "minimap" || d.kind === "resize_inspector" || d.kind === "scroll_tap" || d.kind === "scroll_insp_out" || d.kind === "scrub_stepper") {
-      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      if (!notifiedCanvas && d.kind !== "scroll_insp_out" && d.kind !== "scrub_stepper") {
+        try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+      }
       return;
     }
 

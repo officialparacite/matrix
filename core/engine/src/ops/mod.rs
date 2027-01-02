@@ -57,7 +57,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             if resume {
                 if let Ok(mut existing) = load_session(&sid) {
                     let same_origin = existing.mode == mode
-                        && existing.cwd == cwd
+                        && (existing.cwd == cwd || existing.orig_cwd == cwd)
                         && existing.file == file
                         && (!matches!(mode, SessionMode::Block | SessionMode::Scratch)
                             || existing.origin_cmd == cmd);
@@ -70,6 +70,13 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                                     n.fields.insert("spool_path".into(), Value::String(sp.clone()));
                                 }
                             }
+                            for fr in &mut existing.subgrid_stack {
+                                for n in &mut fr.parent_graph.nodes {
+                                    if n.node_type == "container" {
+                                        n.fields.insert("spool_path".into(), Value::String(sp.clone()));
+                                    }
+                                }
+                            }
                             if changed {
                                 existing.clear_debug();
                                 existing.data_rev = existing.data_rev.saturating_add(1);
@@ -80,17 +87,20 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                         if !bash.trim().is_empty() {
                             existing.scratch =
                                 write_scratch_script(&scratch_stem(&existing), &bash).ok();
+                        } else if let Some(old) = existing.scratch.take() {
+                            let _ = std::fs::remove_file(old.path);
                         }
                         let view = build_view_and_cache(&mut existing, &reg, Vec::new(), Some(bash));
-                        let _ = save_session(&existing);
+                        save_session(&existing)?;
                         return Ok(view);
                     }
                 }
             }
+            // Overwriting an existing session: sweep any old `dbg-<sid>-*` spools first!
+            crate::session::cleanup_debug_files(&sid, None);
             let origin_cmd = cmd.clone();
             let (title, raw_bash) = if let Some(ref f) = file {
-                let text = std::fs::read_to_string(f)
-                    .map_err(|e| format!("failed to read {f}: {e}"))?;
+                let text = crate::quoting::read_file_bounded_utf8(std::path::Path::new(f), 4 * 1024 * 1024)?;
                 let name = std::path::Path::new(f)
                     .file_name()
                     .and_then(|s| s.to_str())
@@ -208,24 +218,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             node_id: None,
                             help: Some("Opened verbatim inside a Script node".into()),
                         });
-                        let mut g = GraphState::new();
-                        g.original_source = Some(raw_bash.clone());
-                        let mut fields = reg.default_fields("script");
-                        fields.insert("code".into(), Value::String(raw_bash.clone()));
-                        let nid = g.alloc_node_id();
-                        g.nodes.push(GraphNode {
-                            id: nid,
-                            node_type: "script".into(),
-                            gx: 2,
-                            gy: 2,
-                            gw: None,
-                            gh: None,
-                            fields,
-                            span: Some((0, raw_bash.len())),
-                            bypassed: false,
-                            ..Default::default()
-                        });
-                        g
+                        GraphState::from_raw_script(&raw_bash, &reg)
                     }
                 }
             };
@@ -281,7 +274,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     });
                 }
                 if reg.get("out").is_some() && !graph.nodes.iter().any(|n| n.node_type == "out") {
-                    let tail = graph
+                    let tails: Vec<GraphNode> = graph
                         .nodes
                         .iter()
                         .filter(|n| !matches!(n.node_type.as_str(), "in" | "out" | "tap"))
@@ -289,17 +282,20 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             !graph
                                 .wires
                                 .iter()
-                                .any(|w| w.from_node == n.id && w.role == WireRole::Pipe)
+                                .any(|w| w.from_node == n.id && matches!(w.role, WireRole::Pipe | WireRole::Capture))
                         })
-                        .max_by_key(|n| (n.gx, n.id))
-                        .cloned();
-                    if let Some(tn) = tail {
+                        .cloned()
+                        .collect();
+                    // Only auto-add a single `OUT` when there is 1 independent pipeline tail
+                    // (multi-statement scripts stay un-gated by a single `OUT` so other statements don't vanish!).
+                    if tails.len() == 1 {
+                        let tn = &tails[0];
                         let has_out_port = reg
                             .get(&tn.node_type)
                             .map(|r| r.spec.ports.outputs.iter().any(|p| p.id == "out"))
                             .unwrap_or(false);
                         if has_out_port {
-                            let (tw, _) = node_grid_size(&tn, &reg);
+                            let (tw, _) = node_grid_size(tn, &reg);
                             let oid = graph.alloc_node_id();
                             graph.nodes.push(GraphNode {
                                 id: oid,
@@ -430,7 +426,8 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 run_sh.as_deref(),
                 readme_md.as_deref(),
             )?;
-            let mut view = build_view_and_cache(&mut sess, &reg, Vec::new(), None);
+            let fresh_reg = NodeRegistry::load(Some(&sess.cwd));
+            let mut view = build_view_and_cache(&mut sess, &fresh_reg, Vec::new(), None);
             view.materialized_bundle = Some(paths);
             Ok(view)
         }
@@ -455,7 +452,9 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             let mut problems = Vec::new();
             let is_move_cmd = matches!(
                 &other,
-                MatrixCommand::MoveNode { .. } | MatrixCommand::MoveNodes { .. }
+                MatrixCommand::MoveNode { .. }
+                    | MatrixCommand::MoveNodes { .. }
+                    | MatrixCommand::ResizeNode { .. }
             );
             let bash_before_move = if is_move_cmd {
                 Some(fold_full_bash(&sess, &reg))
@@ -476,21 +475,19 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     | MatrixCommand::DebugReset
                     | MatrixCommand::RecordDebugStepResult { .. }
                     | MatrixCommand::RecordRunResult { .. }
+                    | MatrixCommand::ParseBashLine { commit: false, .. }
+                    | MatrixCommand::WriteScratch { .. }
+                    | MatrixCommand::CreateCategory { .. }
+                    | MatrixCommand::RenameCategory { .. }
+                    | MatrixCommand::DeleteCategory { .. }
+                    | MatrixCommand::ToggleCategoryLock { .. }
             );
-            let preserve_debug = layout_only
-                || matches!(
-                    &other,
-                    MatrixCommand::WriteScratch { .. }
-                        | MatrixCommand::CreateCategory { .. }
-                        | MatrixCommand::RenameCategory { .. }
-                        | MatrixCommand::DeleteCategory { .. }
-                        | MatrixCommand::ToggleCategoryLock { .. }
-                );
+            let preserve_debug = layout_only;
             if !preserve_debug {
                 sess.clear_debug();
             }
             apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
-            // If `MoveNode`/`MoveNodes` changed statement/branch `(gy, gx)` order and altered emitted Bash,
+            // If `MoveNode`/`MoveNodes`/`ResizeNode` changed statement/branch `(gy, gx)` order and altered emitted Bash,
             // invalidate `data_rev`/`view_cache`/`scratch`/`debug` so nothing stays stale!
             let mut folded_bash: Option<String> = None;
             if let Some(prev_bash) = bash_before_move {
@@ -508,6 +505,8 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 let bash = folded_bash.take().unwrap_or_else(|| fold_full_bash(&sess, &reg));
                 if !bash.trim().is_empty() {
                     sess.scratch = write_scratch_script(&scratch_stem(&sess), &bash).ok();
+                } else if let Some(old) = sess.scratch.take() {
+                    let _ = std::fs::remove_file(old.path);
                 }
                 folded_bash = Some(bash);
             }

@@ -87,6 +87,14 @@ pub(super) fn apply_subgrid_cmd(
                 sess.undo = frame.parent_undo;
                 sess.redo = frame.parent_redo;
                 if changed {
+                    if let Some(pn) = sess.graph.node_mut(frame.parent_node_id) {
+                        if pn.node_type == "block" {
+                            pn.fields.insert("source_mode".into(), Value::String("live".into()));
+                        }
+                    }
+                    if sess.pinned_node_id == Some(frame.parent_node_id) {
+                        sess.pinned_node_id = None;
+                    }
                     sess.undo.push(before_parent);
                     if sess.undo.len() > crate::session::MAX_UNDO {
                         let excess = sess.undo.len() - crate::session::MAX_UNDO;
@@ -137,24 +145,7 @@ pub(super) fn parse_subgrid_lane_body(
                 node_id: None,
                 help: None,
             });
-            let mut g = GraphState::new();
-            g.original_source = Some(trimmed.to_string());
-            let mut fields = reg.default_fields("script");
-            fields.insert("code".into(), Value::String(trimmed.to_string()));
-            let nid = g.alloc_node_id();
-            g.nodes.push(GraphNode {
-                id: nid,
-                node_type: "script".into(),
-                gx: 2,
-                gy: 2,
-                gw: None,
-                gh: None,
-                fields,
-                span: Some((0, trimmed.len())),
-                bypassed: false,
-                ..Default::default()
-            });
-            g
+            GraphState::from_raw_script(trimmed, reg)
         }
     }
 }

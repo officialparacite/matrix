@@ -2,6 +2,7 @@
 import { exec, hc } from "herdr";
 import {
   GRID_UNIT, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
+  BINDINGS, KEY_CONTEXT, KEY_CONTEXT_EDIT,
   clamp, snapGridUnits, screenToWorld, nodeScreenRect, nodeGridUnits,
   classifyDropIntent, portScreenPos, decodeB64UrlUtf8, safeJson,
 } from "./theme.js";
@@ -26,6 +27,12 @@ export const ipcMethods = {
     }
     if (msg.action === "key" && typeof msg.keystroke === "string") {
       const ks = String(msg.keystroke);
+      const ctx = this.isTextEditing() ? KEY_CONTEXT_EDIT : KEY_CONTEXT;
+      const bound = BINDINGS.find(b => b.context === ctx && b.keystroke === ks);
+      if (bound && this.handleAction?.(bound.action, cx)) {
+        this.notifyAll(cx);
+        return;
+      }
       const parts = ks.split("-");
       const key = parts[parts.length - 1] || ks;
       const ev = {
@@ -535,6 +542,7 @@ export const ipcMethods = {
         this.closeModal = {
           mode: this.openReq?.mode || this.graph?.mode || "block",
           bash: (this.graph?.bash || "").trim(),
+          blockId: this.openReq?.blockId ?? null,
         };
       } else if (msg.closeModal === false) {
         this.closeModal = null;

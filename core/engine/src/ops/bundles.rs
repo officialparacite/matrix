@@ -53,7 +53,8 @@ pub(super) fn apply_bundle_cmd(
                     .fields
                     .get("pure_override")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
+                    .unwrap_or(false)
+                    && crate::preview::is_safe_pure_bash(&code);
                 (code, if is_pure { "pure" } else { "unknown" })
             } else {
                 let nset: HashSet<u32> = node_ids.iter().copied().collect();
@@ -136,6 +137,7 @@ pub(super) fn apply_bundle_cmd(
                             }
                         }
                     }
+                    prune_dangling_wires(&mut sess.graph, reg);
                     sess.graph.dirty_topology = true;
                 }
                 Err(msg) => {
@@ -159,6 +161,7 @@ pub(super) fn apply_bundle_cmd(
                     n.fields.entry(k).or_insert(v);
                 }
             }
+            prune_dangling_wires(&mut sess.graph, reg);
         }
 
         MatrixCommand::ImportNodeFolder {
@@ -297,8 +300,11 @@ pub(super) fn apply_bundle_cmd(
             }
         }
 
-        MatrixCommand::CreateCategory { name } => {
-            if let Err(msg) = create_custom_category(&name) {
+        MatrixCommand::CreateCategory { name } => match create_custom_category(&name) {
+            Ok(_) => {
+                *reg = NodeRegistry::load(Some(&sess.cwd));
+            }
+            Err(msg) => {
                 problems.push(Diagnostic {
                     severity: "error".into(),
                     message: msg,
@@ -306,10 +312,13 @@ pub(super) fn apply_bundle_cmd(
                     help: Some("Choose a unique non-reserved category name".into()),
                 });
             }
-        }
+        },
 
-        MatrixCommand::RenameCategory { id, name } => {
-            if let Err(msg) = rename_custom_category(&id, &name) {
+        MatrixCommand::RenameCategory { id, name } => match rename_custom_category(&id, &name) {
+            Ok(_) => {
+                *reg = NodeRegistry::load(Some(&sess.cwd));
+            }
+            Err(msg) => {
                 problems.push(Diagnostic {
                     severity: "error".into(),
                     message: msg,
@@ -317,7 +326,7 @@ pub(super) fn apply_bundle_cmd(
                     help: Some("Only custom categories can be renamed".into()),
                 });
             }
-        }
+        },
 
         MatrixCommand::DeleteCategory { id, delete_nodes } => {
             match delete_custom_category(&id, delete_nodes, Some(&sess.cwd), reg) {
@@ -335,8 +344,11 @@ pub(super) fn apply_bundle_cmd(
             }
         }
 
-        MatrixCommand::ToggleCategoryLock { id, locked } => {
-            if let Err(msg) = toggle_category_lock(&id, locked) {
+        MatrixCommand::ToggleCategoryLock { id, locked } => match toggle_category_lock(&id, locked) {
+            Ok(_) => {
+                *reg = NodeRegistry::load(Some(&sess.cwd));
+            }
+            Err(msg) => {
                 problems.push(Diagnostic {
                     severity: "error".into(),
                     message: msg,
@@ -344,14 +356,19 @@ pub(super) fn apply_bundle_cmd(
                     help: None,
                 });
             }
-        }
+        },
 
         MatrixCommand::SwapMatchedNode { node_id, target_type } => {
             let target_canon = canonical_node_type(&target_type).to_string();
-            if matches!(target_canon.as_str(), "in" | "out" | "container") {
+            let src_protected = sess
+                .graph
+                .node(node_id)
+                .map(|n| matches!(n.node_type.as_str(), "in" | "out" | "container"))
+                .unwrap_or(false);
+            if src_protected || matches!(target_canon.as_str(), "in" | "out" | "container") {
                 problems.push(Diagnostic {
                     severity: "error".into(),
-                    message: format!("Cannot swap into protected node type '{target_canon}'"),
+                    message: format!("Cannot swap protected node or swap into '{target_canon}'"),
                     node_id: Some(node_id),
                     help: None,
                 });
@@ -450,4 +467,48 @@ pub(super) fn apply_bundle_cmd(
         _ => {}
     }
     Ok(())
+}
+
+fn prune_dangling_wires(graph: &mut GraphState, reg: &NodeRegistry) {
+    let mut valid_in_by_node: HashMap<u32, HashSet<String>> = HashMap::new();
+    let mut valid_out_by_node: HashMap<u32, HashSet<String>> = HashMap::new();
+    for n in &graph.nodes {
+        if let Some(r) = reg.get(&n.node_type) {
+            let ins: HashSet<String> = r
+                .spec
+                .ports
+                .inputs
+                .iter()
+                .map(|p| p.id.clone())
+                .chain(
+                    r.spec
+                        .ui
+                        .controls
+                        .iter()
+                        .filter(|c| c.port)
+                        .map(|c| format!("arg:{}", c.field)),
+                )
+                .collect();
+            let outs: HashSet<String> = r
+                .spec
+                .ports
+                .outputs
+                .iter()
+                .map(|p| p.id.clone())
+                .collect();
+            valid_in_by_node.insert(n.id, ins);
+            valid_out_by_node.insert(n.id, outs);
+        }
+    }
+    graph.wires.retain(|w| {
+        let out_ok = valid_out_by_node
+            .get(&w.from_node)
+            .map(|s| s.contains(&w.from_port))
+            .unwrap_or(true);
+        let in_ok = valid_in_by_node
+            .get(&w.to_node)
+            .map(|s| s.contains(&w.to_port))
+            .unwrap_or(true);
+        out_ok && in_ok
+    });
 }

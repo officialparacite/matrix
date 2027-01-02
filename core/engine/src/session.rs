@@ -251,24 +251,29 @@ fn verify_private_dir_node(dir: &Path) -> Result<(), String> {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
+    use std::os::unix::fs::DirBuilderExt;
     // Also validate parent `/tmp/matrix-uid-<uid>` when XDG_RUNTIME_DIR is unset so a
     // pre-planted symlink in `/tmp` can never redirect `create_dir_all`.
     if let Some(parent) = dir.parent() {
-        if parent.starts_with("/tmp/matrix-uid-") {
-            if std::fs::symlink_metadata(parent).is_ok() {
-                verify_private_dir_node(parent)?;
-            } else {
-                std::fs::create_dir(parent)
-                    .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
-                verify_private_dir_node(parent)?;
+        let expected_tmp_parent = PathBuf::from(format!("/tmp/matrix-uid-{}", unsafe { libc::geteuid() }));
+        if parent == expected_tmp_parent {
+            let mut db = std::fs::DirBuilder::new();
+            db.mode(0o700);
+            match db.create(parent) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(format!("mkdir {} failed: {e}", parent.display())),
             }
+            verify_private_dir_node(parent)?;
             let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
     }
     if std::fs::symlink_metadata(dir).is_ok() {
         verify_private_dir_node(dir)?;
     } else {
-        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {} failed: {e}", dir.display()))?;
+        let mut db = std::fs::DirBuilder::new();
+        db.recursive(true).mode(0o700);
+        db.create(dir).map_err(|e| format!("mkdir {} failed: {e}", dir.display()))?;
         verify_private_dir_node(dir)?;
     }
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
@@ -312,10 +317,14 @@ fn sweep_dir(dir: &Path, max_keep: usize, ext: &str) {
     let mut orphan_locks: Vec<(PathBuf, PathBuf)> = Vec::new();
     let mut debug_spools: Vec<PathBuf> = Vec::new();
     for e in entries.flatten() {
-        let p = e.path();
-        if !p.is_file() {
+        let is_reg = e
+            .file_type()
+            .map(|ft| ft.is_file())
+            .unwrap_or(false);
+        if !is_reg {
             continue;
         }
+        let p = e.path();
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if fname.ends_with(".lock") {
             let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
@@ -525,7 +534,9 @@ pub fn save_session(sess: &SessionData) -> Result<(), String> {
     let p = session_path(&sess.session_id);
     let body = serde_json::to_vec(sess).map_err(|e| format!("serialize session: {e}"))?;
     write_atomic_private(&p, &body, 0o600)?;
-    sweep_dir(&dir, MAX_SESSIONS, "json");
+    if sess.rev <= 1 || sess.rev.is_multiple_of(16) {
+        sweep_dir(&dir, MAX_SESSIONS, "json");
+    }
     Ok(())
 }
 

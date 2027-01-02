@@ -327,8 +327,13 @@ export const inspectorOverviewMethods = {
     const runDataRev = lastRun ? (lastRun.data_rev || lastRun.rev || 0) : 0;
     const useRun = Boolean(lastRun && !gateNode && runDataRev >= curDataRev);
     const effects = g?.effects || [];
-    const outTab = h.liveOutTab || "output";
     const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
+    const rawOutTab = h.liveOutTab || "output";
+    const outTab = rawOutTab === "effects" && effects.length > 0
+      ? "effects"
+      : rawOutTab === "diff" && useRun && hasDiff
+        ? "diff"
+        : "output";
     const showTabs = useRun || effects.length > 0;
     const activeErr = useRun
       ? lastRun.exit_code !== 0 || (lastRun.stderr_lines || []).length > 0

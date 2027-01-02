@@ -76,6 +76,7 @@ pub fn parse_to_json(src: &str) -> Result<Value, String> {
     });
 
     let deadline = Instant::now() + Duration::from_millis(SHFMT_TIMEOUT_MS);
+    let mut poll_us: u64 = 500;
     let status = loop {
         match child.try_wait() {
             Ok(Some(st)) => break st,
@@ -96,7 +97,8 @@ pub fn parse_to_json(src: &str) -> Result<Value, String> {
                     }
                     return Err("shfmt timed out".to_string());
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                std::thread::sleep(Duration::from_micros(poll_us));
+                poll_us = (poll_us * 2).min(5_000);
             }
             Err(e) => {
                 unsafe {
@@ -144,12 +146,15 @@ fn max_end_offset(node: &Value, cur: usize) -> usize {
     let mut best = cur;
     match node {
         Value::Object(map) => {
-            if let Some(end_off) = map.get("End").and_then(|e| e.get("Offset")).and_then(|o| o.as_u64()) {
-                best = best.max(end_off as usize);
+            // Skip `Semicolon` and `Comments` so Law-1 local span patches never swallow `;` or `# comments`!
+            let is_stmt = map.contains_key("Cmd") && map.contains_key("Position");
+            if !is_stmt {
+                if let Some(end_off) = map.get("End").and_then(|e| e.get("Offset")).and_then(|o| o.as_u64()) {
+                    best = best.max(end_off as usize);
+                }
             }
             for (k, v) in map {
-                // Skip trailing `Comments` so Law-1 local span patches and pipelines never swallow `# comments`!
-                if k != "Pos" && k != "End" && k != "Comments" {
+                if k != "Pos" && k != "End" && k != "Comments" && k != "Semicolon" {
                     best = max_end_offset(v, best);
                 }
             }
@@ -167,7 +172,27 @@ fn max_end_offset(node: &Value, cur: usize) -> usize {
 fn span_of(node: &Value) -> Option<(usize, usize)> {
     let start = node.get("Pos")?.get("Offset")?.as_u64()? as usize;
     let base_end = node.get("End")?.get("Offset")?.as_u64()? as usize;
-    let end = max_end_offset(node, base_end);
+    let is_stmt = node.get("Cmd").is_some() && node.get("Position").is_some();
+    let semi_off = node
+        .get("Semicolon")
+        .and_then(|s| s.get("Offset"))
+        .and_then(|o| o.as_u64())
+        .map(|o| o as usize)
+        .filter(|&o| o >= start);
+    let mut end = if is_stmt {
+        // Compute Stmt end from Cmd + Redirs (excluding Semicolon and trailing Comments).
+        let child_end = max_end_offset(node, start);
+        if child_end > start {
+            child_end
+        } else {
+            base_end
+        }
+    } else {
+        max_end_offset(node, base_end)
+    };
+    if let Some(so) = semi_off {
+        end = end.min(so);
+    }
     if start <= end {
         Some((start, end))
     } else {
@@ -239,22 +264,6 @@ fn word_literal(word: &Value) -> Option<String> {
     Some(out)
 }
 
-/// True when any part of a shfmt `Word` was explicitly quoted or backslash-escaped.
-fn word_is_quoted(word: &Value) -> bool {
-    let Some(parts) = word.get("Parts").and_then(|p| p.as_array()) else {
-        return false;
-    };
-    parts.iter().any(|p| match p.get("Type").and_then(|t| t.as_str()) {
-        Some("SglQuoted" | "DblQuoted") => true,
-        Some("Lit") => p
-            .get("Value")
-            .and_then(|v| v.as_str())
-            .map(|s| s.contains('\\'))
-            .unwrap_or(false),
-        _ => false,
-    })
-}
-
 /// If `word` is `"$(...)"` or `$(...)` (excluding `$"..."` and backticks), return its parsed `Stmts` slice
 /// so callers can walk the existing JSON AST directly with zero redundant `shfmt` forks!
 fn word_cmd_subst_stmts(word: &Value) -> Option<&[Value]> {
@@ -310,6 +319,9 @@ fn word_param_ref(word: &Value) -> Option<String> {
     let pe = match p.get("Type")?.as_str()? {
         "ParamExp" => p,
         "DblQuoted" => {
+            if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
+                return None;
+            }
             let inner = p.get("Parts")?.as_array()?;
             if inner.len() == 1 && inner[0].get("Type").and_then(|t| t.as_str()) == Some("ParamExp") {
                 &inner[0]
@@ -390,10 +402,40 @@ pub fn parse_bash_to_graph(
 
 /// Check if a Script node's bash can be split one level further (either >1 statements,
 /// or a single pipeline/trigger/for-each/recognized command).
+/// Includes an O(1) fast-path before forking `shfmt` so simple unrecognized single commands
+/// (e.g. `echo ok`) never incur a subprocess fork during `build_view_and_cache`.
 pub fn script_can_split(code: &str, reg: &NodeRegistry) -> bool {
     let trimmed = code.trim();
     if trimmed.is_empty() {
         return false;
+    }
+    // Fast-path: a single-line command without shell separators (`|`, `;`, `&`, `(`, `\n`)
+    // can only split if its leading verb matches a registered `read.command` or custom inline template.
+    let has_compound_syntax = trimmed.bytes().any(|b| matches!(b, b'|' | b';' | b'&' | b'(' | b'\n'));
+    if !has_compound_syntax {
+        let first_verb = trimmed.split_whitespace().next().unwrap_or("");
+        let matches_any_node = reg.all().any(|it| {
+            if let Some(ref rd) = it.spec.read {
+                if rd.command == first_verb {
+                    return true;
+                }
+            }
+            if !it.has_factory_default
+                && it.spec.read.is_none()
+                && it.spec.id != "script"
+                && it.spec.id != "command"
+            {
+                if let Some(ref run) = it.spec.bash.run {
+                    if run.split_whitespace().next() == Some(first_verb) {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        if !matches_any_node {
+            return false;
+        }
     }
     let Ok(ast) = parse_to_json(trimmed) else {
         return false;
@@ -407,16 +449,54 @@ pub fn script_can_split(code: &str, reg: &NodeRegistry) -> bool {
     let Some(first) = stmts.first() else {
         return false;
     };
+    // Mirror `parse_stmt` guards so negated, backgrounded, or redirected single statements don't falsely claim splittable!
+    let has_neg = first.get("Negated").and_then(|v| v.as_bool()) == Some(true);
+    let has_bg = first.get("Background").and_then(|v| v.as_bool()) == Some(true);
+    let has_redirs = first
+        .get("Redirs")
+        .and_then(|r| r.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if has_neg || has_bg {
+        return false;
+    }
+    if !has_redirs {
+        let stmt_text = slice_span(trimmed, first).trim();
+        if match_custom_pipeline_node(stmt_text, reg).is_some() {
+            return true;
+        }
+    }
     let Some(cmd) = first.get("Cmd") else {
         return false;
     };
-    match cmd.get("Type").and_then(|t| t.as_str()).unwrap_or("") {
-        "BinaryCmd" => cmd.get("Op").and_then(|o| o.as_str()).unwrap_or("") == "|",
+    let ctype = cmd.get("Type").and_then(|t| t.as_str()).unwrap_or("");
+    if has_redirs && ctype != "Subshell" {
+        return false;
+    }
+    match ctype {
+        "BinaryCmd" => {
+            if cmd.get("Op").and_then(|o| o.as_str()).unwrap_or("") != "|" {
+                return false;
+            }
+            let mut stages = Vec::new();
+            flatten_pipe(first, &mut stages);
+            let has_heredoc_or_overlap = stages.iter().any(|stg| stmt_has_heredoc(stg))
+                || stages.windows(2).any(|pair| {
+                    match (span_of(pair[0]), span_of(pair[1])) {
+                        (Some((_, e0)), Some((s1, _))) => e0 > s1,
+                        _ => false,
+                    }
+                });
+            !has_heredoc_or_overlap
+        }
         "Subshell" => {
+            if has_redirs {
+                return false;
+            }
             let sub_stmts = cmd.get("Stmts").and_then(|s| s.as_array());
             sub_stmts
                 .map(|arr| {
-                    arr.len() >= 4
+                    arr.len() >= 5
                         && is_matrix_var_assign(&arr[0])
                             .map(|(v, _)| v.starts_with("_m"))
                             .unwrap_or(false)
@@ -735,7 +815,7 @@ impl<'a> AstToGraph<'a> {
                             && self.src.is_char_boundary(e1)
                         {
                             let slice = self.src[s0..e1].trim();
-                            if let Some((ntype, fields)) = match_custom_pipeline_node(slice, self.reg) {
+                            if let Some((ntype, fields)) = match_custom_pipeline_node_stages(slice, Some(end - i), self.reg) {
                                 matched_multi = Some((end, ntype, fields, (s0, e1)));
                                 break;
                             }
@@ -784,8 +864,8 @@ impl<'a> AstToGraph<'a> {
 
     fn try_parse_fanout_subshell(&mut self, sub: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
         let stmts = sub.get("Stmts")?.as_array()?;
-        // Expected: [ _m1=$(mktemp), trap 'rm -f "$_m1"' EXIT, producer > "$_m1", consumer1 < "$_m1", ... ]
-        if stmts.len() < 4 {
+        // Expected: [ _m1=$(mktemp), trap 'rm -f "$_m1"' EXIT, producer > "$_m1", consumer1 < "$_m1", consumer2 < "$_m1", ... ]
+        if stmts.len() < 5 {
             return None;
         }
         let (var_name, val_word) = is_matrix_var_assign(&stmts[0])?;
@@ -796,7 +876,8 @@ impl<'a> AstToGraph<'a> {
             return None;
         }
         let trap_txt = slice_span(self.src, &stmts[1]).trim();
-        if !trap_txt.starts_with("trap ") || !trap_txt.contains(&var_name) {
+        let expected_trap = format!("trap 'rm -f \"${var_name}\"' EXIT");
+        if trap_txt != expected_trap {
             return None;
         }
         // Statement 2 must redirect `>` (FD 1) into `"$_mN"`
@@ -835,20 +916,8 @@ impl<'a> AstToGraph<'a> {
         let mut last_branch_out = prod_out_id;
         let mut cur_branch_y = gy;
         for cons_sub in cons_subs {
-            // Find the pipeline entry node (skip Capture-only arg producers like `echo err` in `grep "$(echo err)"`)
-            let entry_local_idx = cons_sub
-                .nodes
-                .iter()
-                .position(|cn| {
-                    let is_capture_only = cons_sub
-                        .wires
-                        .iter()
-                        .filter(|w| w.from_node == cn.id)
-                        .all(|w| w.role == WireRole::Capture)
-                        && cons_sub.wires.iter().any(|w| w.from_node == cn.id);
-                    !is_capture_only
-                })
-                .unwrap_or(0);
+            // Find the pipeline entry node transitively (skip multi-hop Capture-only arg producers like `cat a | tr ...` in `grep "$(cat a | tr ...)"`)
+            let entry_local_idx = cons_sub.first_pipeline_entry_idx();
             let first_idx_before = self.graph.nodes.len();
             let cons_out = self.merge_subgraph(cons_sub, branch_x, cur_branch_y)?;
             let cons_in = self
@@ -1066,31 +1135,70 @@ fn stmt_has_redir_to_var(st: &Value, op: &str, var_name: &str) -> bool {
     find_matching_redir(st, op, var_name).is_some()
 }
 
+fn recompute_stmt_end_mut(st: &mut Value) {
+    let mut best_end: Option<Value> = st
+        .get("Cmd")
+        .and_then(|c| c.get("End"))
+        .cloned();
+    let best_off = |v: &Option<Value>| -> u64 {
+        v.as_ref()
+            .and_then(|e| e.get("Offset"))
+            .and_then(|o| o.as_u64())
+            .unwrap_or(0)
+    };
+    if let Some(redirs) = st.get("Redirs").and_then(|r| r.as_array()) {
+        for r in redirs {
+            if let Some(re) = r.get("End") {
+                if re.get("Offset").and_then(|o| o.as_u64()).unwrap_or(0) > best_off(&best_end) {
+                    best_end = Some(re.clone());
+                }
+            }
+        }
+    }
+    if let Some(new_end) = best_end {
+        if let Some(obj) = st.as_object_mut() {
+            obj.insert("End".into(), new_end);
+        }
+    }
+}
+
 /// Remove the matching `< "$_mN"` / `> "$_mN"` redirection directly from a cloned shfmt AST node
-/// (and unwrap `{ ...; }` `Block` groups) so fan-out subshells parse without forking `shfmt`!
+/// (recomputing `Stmt.End` / `BinaryCmd.End` so fallback `Command.raw` never retains `< "$_mN"`!)
 fn strip_redir_from_stmt_mut(st: &mut Value, op: &str, var_name: &str) -> bool {
     if let Some(redirs) = st.get_mut("Redirs").and_then(|r| r.as_array_mut()) {
         if let Some(idx) = redirs.iter().position(|r| redir_matches_var(r, op, var_name)) {
             redirs.remove(idx);
+            recompute_stmt_end_mut(st);
             return true;
         }
     }
+    let mut changed = false;
     if let Some(cmd) = st.get_mut("Cmd") {
         if cmd.get("Type").and_then(|t| t.as_str()) == Some("BinaryCmd")
             && matches!(cmd.get("Op").and_then(|o| o.as_str()), Some("|" | "&&" | "||"))
         {
             if op == ">" {
                 if let Some(y) = cmd.get_mut("Y") {
-                    return strip_redir_from_stmt_mut(y, op, var_name);
+                    changed = strip_redir_from_stmt_mut(y, op, var_name);
                 }
             } else if op == "<" {
                 if let Some(x) = cmd.get_mut("X") {
-                    return strip_redir_from_stmt_mut(x, op, var_name);
+                    changed = strip_redir_from_stmt_mut(x, op, var_name);
+                }
+            }
+            if changed {
+                if let Some(y_end) = cmd.get("Y").and_then(|y| y.get("End")).cloned() {
+                    if let Some(cobj) = cmd.as_object_mut() {
+                        cobj.insert("End".into(), y_end);
+                    }
                 }
             }
         }
     }
-    false
+    if changed {
+        recompute_stmt_end_mut(st);
+    }
+    changed
 }
 
 fn strip_redir_from_ast(st: &Value, op: &str, var_name: &str) -> Option<Vec<Value>> {
@@ -1134,14 +1242,79 @@ fn has_glob_meta_chars(s: &str) -> bool {
     s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']'))
 }
 
+fn is_path_bare_safe(tok: &str) -> bool {
+    !tok.is_empty()
+        && !tok.bytes().any(|b| {
+            b.is_ascii_whitespace()
+                || matches!(
+                    b,
+                    b'\'' | b'"' | b'\\' | b'$' | b'`' | b';' | b'|' | b'&' | b'<' | b'>' | b'(' | b')' | b'{' | b'}' | b'!' | b'#' | b'~'
+                )
+        })
+}
+
 fn format_path_token_for_list(tok: &str, was_quoted: bool) -> String {
-    if tok.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"'))
-        || (was_quoted && has_glob_meta_chars(tok))
-    {
+    if !is_path_bare_safe(tok) || (was_quoted && has_glob_meta_chars(tok)) {
         quote_arg(tok)
     } else {
         tok.to_string()
     }
+}
+
+/// Format a shfmt `Word` for a `paths` field preserving per-part quoting (`'my logs'/*.log`, `'$HOME'`, `'b;id'`).
+fn format_word_for_paths(word: &Value) -> Option<String> {
+    let parts = word.get("Parts")?.as_array()?;
+    if parts.is_empty() {
+        return Some("''".to_string());
+    }
+    // Check if parts mix quoted and unquoted segments (e.g. `'my logs'/*.log`).
+    let mut segs: Vec<(String, bool)> = Vec::with_capacity(parts.len());
+    for p in parts {
+        match p.get("Type")?.as_str()? {
+            "Lit" => {
+                let raw = p.get("Value")?.as_str()?;
+                let lit = unescape_posix_lit(raw, false);
+                let had_escape = raw.contains('\\');
+                segs.push((lit, had_escape));
+            }
+            "SglQuoted" => {
+                if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
+                    return None;
+                }
+                segs.push((p.get("Value")?.as_str()?.to_string(), true));
+            }
+            "DblQuoted" => {
+                if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
+                    return None;
+                }
+                let mut s = String::new();
+                for inner in p.get("Parts")?.as_array()? {
+                    if inner.get("Type").and_then(|t| t.as_str()) == Some("Lit") {
+                        s.push_str(&unescape_posix_lit(inner.get("Value")?.as_str()?, true));
+                    } else {
+                        return None;
+                    }
+                }
+                segs.push((s, true));
+            }
+            _ => return None,
+        }
+    }
+    let has_quoted = segs.iter().any(|(_, q)| *q);
+    let has_unquoted = segs.iter().any(|(_, q)| !*q);
+    if has_quoted && has_unquoted {
+        let mut out = String::new();
+        for (s, q) in segs {
+            if q || !is_path_bare_safe(&s) {
+                out.push_str(&quote_arg(&s));
+            } else {
+                out.push_str(&s);
+            }
+        }
+        return Some(out);
+    }
+    let full: String = segs.into_iter().map(|(s, _)| s).collect();
+    Some(format_path_token_for_list(&full, has_quoted))
 }
 
 fn try_match_item(
@@ -1206,18 +1379,14 @@ fn try_match_item(
     if read.positional.len() == 1 && read.positional[0] == "paths" && positionals.len() > 1 {
         let mut lits = Vec::new();
         for w in &positionals {
-            let lit = word_literal(w)?;
-            lits.push(format_path_token_for_list(&lit, word_is_quoted(w)));
+            lits.push(format_word_for_paths(w)?);
         }
         fields.insert("paths".into(), Value::String(lits.join(" ")));
     } else {
         for (pos_w, fname) in positionals.iter().zip(read.positional.iter()) {
-            let has_port = item
-                .spec
-                .ui
-                .controls
-                .iter()
-                .any(|c| c.field == *fname && c.port);
+            let ctrl_opt = item.spec.ui.controls.iter().find(|c| c.field == *fname);
+            let has_port = ctrl_opt.map(|c| c.port).unwrap_or(false);
+            let is_stepper = ctrl_opt.map(|c| c.widget == "stepper").unwrap_or(false);
             if let Some(cs_stmts) = word_cmd_subst_stmts(pos_w) {
                 if !has_port {
                     return None;
@@ -1241,14 +1410,16 @@ fn try_match_item(
                 } else {
                     return None;
                 }
+            } else if is_stepper {
+                let lit = word_literal(pos_w)?;
+                let n: i64 = lit.trim().parse().ok()?;
+                fields.insert(fname.clone(), Value::Number(n.into()));
+            } else if fname == "paths" {
+                let stored = format_word_for_paths(pos_w)?;
+                fields.insert(fname.clone(), Value::String(stored));
             } else {
                 let lit = word_literal(pos_w)?;
-                let stored = if fname == "paths" {
-                    format_path_token_for_list(&lit, word_is_quoted(pos_w))
-                } else {
-                    lit
-                };
-                fields.insert(fname.clone(), Value::String(stored));
+                fields.insert(fname.clone(), Value::String(lit));
             }
         }
     }
@@ -1393,6 +1564,20 @@ pub fn reparse_single_command_as(
                 fields.insert("paths".into(), Value::String(joined));
             } else {
                 for (p, fname) in pos.iter().zip(rd.positional.iter()) {
+                    let is_stepper = item
+                        .spec
+                        .ui
+                        .controls
+                        .iter()
+                        .find(|c| c.field == *fname)
+                        .map(|c| c.widget == "stepper")
+                        .unwrap_or(false);
+                    if is_stepper {
+                        if let Ok(n) = p.trim().parse::<i64>() {
+                            fields.insert(fname.clone(), Value::Number(n.into()));
+                            continue;
+                        }
+                    }
                     fields.insert(fname.clone(), Value::String(p.clone()));
                 }
             }
@@ -1411,9 +1596,103 @@ pub fn reparse_single_command_as(
     Some(fields)
 }
 
+fn count_unquoted_pipes(s: &str) -> usize {
+    let mut count = 0usize;
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            esc = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_s {
+            in_d = !in_d;
+            i += 1;
+            continue;
+        }
+        if !in_s && !in_d && ch == '|' {
+            if i + 1 < chars.len() && chars[i + 1] == '|' {
+                i += 2;
+                continue;
+            }
+            count += 1;
+        }
+        i += 1;
+    }
+    count
+}
+
+fn is_single_shell_word(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let chars: Vec<char> = s.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        let ch = chars[i];
+        if esc {
+            esc = false;
+            i += 1;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            esc = true;
+            i += 1;
+            continue;
+        }
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+            i += 1;
+            continue;
+        }
+        if ch == '"' && !in_s {
+            in_d = !in_d;
+            i += 1;
+            continue;
+        }
+        if !in_s && !in_d {
+            if ch.is_whitespace() || matches!(ch, '|' | ';' | '&' | '<' | '>' | '`' | '\n' | '\r') {
+                return false;
+            }
+            if ch == '$' && i + 1 < chars.len() && chars[i + 1] == '(' {
+                return false;
+            }
+        }
+        i += 1;
+    }
+    !in_s && !in_d && !esc
+}
+
 /// Match multi-stage custom nodes against a bash slice via template extraction.
 fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String, HashMap<String, Value>)> {
+    match_custom_pipeline_node_stages(slice, None, reg)
+}
+
+fn match_custom_pipeline_node_stages(
+    slice: &str,
+    expected_stages: Option<usize>,
+    reg: &NodeRegistry,
+) -> Option<(String, HashMap<String, Value>)> {
     let norm = normalize_ws_outside_quotes(slice);
+    let actual_pipes = expected_stages.map(|s| s.saturating_sub(1)).unwrap_or_else(|| count_unquoted_pipes(&norm));
     for item in reg.all() {
         if item.has_factory_default || item.spec.read.is_some() || item.spec.id == "script" || item.spec.id == "command" {
             continue;
@@ -1422,6 +1701,9 @@ fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String
             continue;
         };
         let norm_tpl = normalize_ws_outside_quotes(run);
+        if count_unquoted_pipes(&norm_tpl) != actual_pipes {
+            continue;
+        }
         if let Some(extracted) = match_single_slot_template(
             &norm_tpl,
             &norm,
@@ -1540,6 +1822,9 @@ fn match_single_slot_template(
             }
         }
         _ => {
+            if !is_single_shell_word(middle) {
+                return None;
+            }
             let unq = if let Some(inner) = middle.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
                 inner.replace("'\\''", "'")
             } else {

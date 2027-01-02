@@ -210,7 +210,7 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
     let mut i = 0;
     let mut in_str = false;
     let mut in_triple_str = false;
-    let mut raw_hashes: Option<usize> = None;
+    let mut raw_hashes: Option<(usize, bool)> = None;
     let mut in_line_comment = false;
     let mut block_comment_depth: usize = 0;
 
@@ -243,13 +243,21 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
             i += ch.len_utf8();
             continue;
         }
-        if let Some(h) = raw_hashes {
-            if b == b'"' && i + h < len && bytes[i + 1..i + 1 + h].iter().all(|&c| c == b'#') {
-                out.push('"');
+        if let Some((h, is_triple)) = raw_hashes {
+            let quote_len = if is_triple { 3 } else { 1 };
+            let quotes_match = if is_triple {
+                i + 2 + h < len && bytes[i] == b'"' && bytes[i + 1] == b'"' && bytes[i + 2] == b'"'
+            } else {
+                b == b'"' && i + h < len
+            };
+            if quotes_match && bytes[i + quote_len..i + quote_len + h].iter().all(|&c| c == b'#') {
+                for _ in 0..quote_len {
+                    out.push('"');
+                }
                 for _ in 0..h {
                     out.push('#');
                 }
-                i += 1 + h;
+                i += quote_len + h;
                 raw_hashes = None;
                 continue;
             }
@@ -311,9 +319,11 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
                 h += 1;
             }
             if i + h < len && bytes[i + h] == b'"' {
-                out.push_str(&raw[i..=i + h]);
-                raw_hashes = Some(h);
-                i += h + 1;
+                let is_triple = i + h + 2 < len && bytes[i + h + 1] == b'"' && bytes[i + h + 2] == b'"';
+                let qlen = if is_triple { 3 } else { 1 };
+                out.push_str(&raw[i..i + h + qlen]);
+                raw_hashes = Some((h, is_triple));
+                i += h + qlen;
                 continue;
             }
         }
@@ -335,8 +345,13 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
             for kw in ["true", "false", "null"] {
                 if raw[i..].starts_with(kw) {
                     let after = bytes.get(i + kw.len()).copied();
+                    let after2 = bytes.get(i + kw.len() + 1).copied();
                     let boundary = after
-                        .map(|c| c.is_ascii_whitespace() || matches!(c, b';' | b'{' | b'}' | b')'))
+                        .map(|c| {
+                            c.is_ascii_whitespace()
+                                || matches!(c, b';' | b'{' | b'}' | b')')
+                                || (c == b'/' && matches!(after2, Some(b'/') | Some(b'*')))
+                        })
                         .unwrap_or(true);
                     if boundary {
                         out.push('#');

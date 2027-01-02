@@ -30,7 +30,7 @@ pub use layout::compute_default_grid_size;
 
 use bundle_io::write_atomic_file;
 use codegen::{
-    collapse_spaces, extra_flags_str, format_run_sh_env_value, indent_multiline,
+    collapse_spaces, extra_flags_str, format_run_sh_env_value,
     inject_extra_flags_after_cmd, quote_glob_list, sanitize_int_operand,
 };
 use crate::kdl_nodes::{generate_fallback_readme, parse_kdl_node_spec, render_matrix_env_stub};
@@ -374,12 +374,12 @@ impl NodeRegistry {
             reg.insert(item.clone());
         }
         if let Some(dir) = user_nodes_dir() {
-            reg.load_dir(&dir);
+            reg.load_dir(&dir, false);
         }
         if let Some(cwd) = project_cwd {
             let proj = Path::new(cwd).join(".matrix").join("nodes");
             if proj.is_dir() {
-                reg.load_dir(&proj);
+                reg.load_dir(&proj, true);
             }
         }
         reg.detect_read_conflicts();
@@ -442,7 +442,7 @@ impl NodeRegistry {
         self.nodes.insert(id, item);
     }
 
-    fn load_dir(&mut self, dir: &Path) {
+    fn load_dir(&mut self, dir: &Path, is_project: bool) {
         let Ok(entries) = std::fs::read_dir(dir) else {
             return;
         };
@@ -517,8 +517,19 @@ impl NodeRegistry {
                 });
                 continue;
             }
-            let Ok(raw_kdl) = std::fs::read_to_string(&kdl_path) else {
-                continue;
+            let raw_kdl = match std::fs::read_to_string(&kdl_path) {
+                Ok(s) => s,
+                Err(err) => {
+                    let msg = format!("{folder_name}/node.kdl could not be read: {err}");
+                    self.broken_bundles.push(make_broken(msg.clone()));
+                    self.load_problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some(kdl_path.to_string_lossy().to_string()),
+                    });
+                    continue;
+                }
             };
             let mut spec = match parse_and_validate_spec(&raw_kdl) {
                 Ok(sp) => sp,
@@ -548,10 +559,20 @@ impl NodeRegistry {
                     });
                     continue;
                 }
-                Ok(_) => std::fs::read_to_string(&sh_path).unwrap_or_else(|_| {
-                    "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"
-                        .to_string()
-                }),
+                Ok(_) => match std::fs::read_to_string(&sh_path) {
+                    Ok(s) => s,
+                    Err(err) => {
+                        let msg = format!("{folder_name}/run.sh could not be read: {err}");
+                        self.broken_bundles.push(make_broken(msg.clone()));
+                        self.load_problems.push(Diagnostic {
+                            severity: "error".into(),
+                            message: msg,
+                            node_id: None,
+                            help: Some(sh_path.to_string_lossy().to_string()),
+                        });
+                        continue;
+                    }
+                },
                 Err(_) => {
                     "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"
                         .to_string()
@@ -580,14 +601,18 @@ impl NodeRegistry {
             // Any other duplicate ID (two user folders declaring the same ID, or `my-node/` declaring `node "cat"`)
             // is rejected with a clear warning instead of silently hijacking the existing node!
             if let Some(existing) = self.nodes.get(&spec.id) {
-                let is_matching_factory_override = existing.has_factory_default
+                // Untrusted repo-local `.matrix/nodes/` may NEVER silently hijack built-in factory nodes!
+                let is_matching_factory_override = !is_project
+                    && existing.has_factory_default
                     && existing.bundle_dir.is_none()
                     && (folder_name == spec.id || canonical_node_type(&folder_name) == spec.id);
-                let is_project_override_of_user = existing
-                    .bundle_dir
-                    .as_ref()
-                    .map(|p| p.parent() != Some(dir))
-                    .unwrap_or(false)
+                let is_project_override_of_user = is_project
+                    && !existing.has_factory_default
+                    && existing
+                        .bundle_dir
+                        .as_ref()
+                        .map(|p| p.parent() != Some(dir))
+                        .unwrap_or(false)
                     && folder_name == spec.id;
                 if !is_matching_factory_override && !is_project_override_of_user {
                     let owner_hint = existing
@@ -681,7 +706,7 @@ impl NodeRegistry {
     /// Refresh `.matrix_env.sh` & validate `run.sh` syntax via `shfmt` for all loaded disk bundles,
     /// caching `shfmt` syntax results by `(path, len, mtime)` so unmodified bundles skip subprocess forks.
     pub fn validate_and_refresh_bundles(&mut self) {
-        type ShfmtKey = (PathBuf, u64, i64, i64);
+        type ShfmtKey = (PathBuf, u64, i64, i64, u64, i64, i64);
         static SHFMT_CACHE: OnceLock<Mutex<HashMap<ShfmtKey, Result<(), String>>>> = OnceLock::new();
         let cache = SHFMT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
 
@@ -704,18 +729,18 @@ impl NodeRegistry {
             if std::fs::read_to_string(&env_path).ok().as_deref() != Some(env_stub.as_str()) {
                 let _ = write_atomic_file(bdir, ".matrix_env.sh", &env_stub, false);
             }
-            // Key validation cache on run.sh (plus node.kdl for inline templates)
+            // Key validation cache on run.sh (plus node.kdl len+sec+nsec for inline templates)
             let sh_path = bdir.join("run.sh");
             let kdl_path = bdir.join("node.kdl");
             let cache_key = std::fs::symlink_metadata(&sh_path).ok().map(|sm| {
-                let km_ns = if matches!(item.run_parsed, Some(RunShParsed::Inline { .. })) {
+                let (klen, km_s, km_ns) = if matches!(item.run_parsed, Some(RunShParsed::Inline { .. })) {
                     std::fs::symlink_metadata(&kdl_path)
-                        .map(|km| km.mtime_nsec())
-                        .unwrap_or(0)
+                        .map(|km| (km.len(), km.mtime(), km.mtime_nsec()))
+                        .unwrap_or((0, 0, 0))
                 } else {
-                    0
+                    (0, 0, 0)
                 };
-                (sh_path.clone(), sm.len(), sm.mtime(), sm.mtime_nsec() ^ km_ns)
+                (sh_path.clone(), sm.len(), sm.mtime(), sm.mtime_nsec(), klen, km_s, km_ns)
             });
             let cached = cache_key.as_ref().and_then(|k| {
                 cache.lock().ok().and_then(|g| g.get(k).cloned())
@@ -869,7 +894,7 @@ impl NodeRegistry {
     pub fn script_func_def(&self, node_type: &str) -> Option<(String, String)> {
         let reg = self.get(node_type)?;
         if let Some(RunShParsed::Script { ref func_name, ref body }) = reg.run_parsed {
-            let def = format!("{func_name}() (\n{}\n)", indent_multiline(body));
+            let def = format!("{func_name}() (\n{body}\n)");
             return Some((func_name.clone(), def));
         }
         None
@@ -917,7 +942,7 @@ impl NodeRegistry {
                 if hoisted_script {
                     return call;
                 }
-                return format!("{func_name}() (\n{}\n)\n{call}", indent_multiline(body));
+                return format!("{func_name}() (\n{body}\n)\n{call}");
             }
         }
         self.render_bash_inner(node_type, fields, wired_args)
@@ -963,14 +988,26 @@ impl NodeRegistry {
             let wrap_cwd = fields.get("wrap_cwd").and_then(|v| v.as_bool()).unwrap_or(false);
             let block_cwd = fields.get("block_cwd").and_then(|v| v.as_str()).unwrap_or("").trim();
             let scope_mode = fields.get("scope_mode").and_then(|v| v.as_str()).unwrap_or("subshell");
+            let needs_nl = body.contains('\n') || body.contains('#');
             if wrap_cwd && !block_cwd.is_empty() {
-                return format!("( cd {} && {body} )", quote_arg(block_cwd));
+                if needs_nl {
+                    return format!("(\n  cd {} && {{\n{body}\n  }}\n)", quote_arg(block_cwd));
+                }
+                let clean = crate::graph::strip_unescaped_trailing_semicolon(body);
+                return format!("( cd {} && {clean} )", quote_arg(block_cwd));
             }
             if scope_mode == "group" {
-                let clean = body.trim_end_matches(';').trim();
-                return format!("{{ {clean}; }}");
+                let clean = crate::graph::strip_unescaped_trailing_semicolon(body);
+                return if needs_nl {
+                    format!("{{\n{clean}\n}}")
+                } else {
+                    format!("{{ {clean}; }}")
+                };
             }
-            if body.contains('\n') || body.contains(';') || body.contains("&&") || body.contains("||") {
+            if needs_nl {
+                return format!("(\n{body}\n)");
+            }
+            if body.contains(';') || body.contains("&&") || body.contains("||") {
                 return format!("( {body} )");
             }
             return body.to_string();
@@ -988,7 +1025,13 @@ impl NodeRegistry {
                 let ctrl = spec.ui.controls.iter().find(|c| c.field == slot);
                 let val_str = if let Some(wired) = wired_args.get(slot) {
                     if let Some(eoo) = &spec.bash.end_of_options {
-                        if !inserted_eoo && ctrl.map(|c| c.widget != "switch").unwrap_or(true) {
+                        let allows_eoo = ctrl
+                            .map(|c| {
+                                !matches!(c.widget.as_str(), "switch" | "stepper")
+                                    && c.mode != Some(PortMode::Int)
+                            })
+                            .unwrap_or(true);
+                        if !inserted_eoo && allows_eoo {
                             inserted_eoo = true;
                             format!("{eoo} {wired}")
                         } else {
@@ -1000,7 +1043,8 @@ impl NodeRegistry {
                 } else if let Some(c) = ctrl {
                     match c.widget.as_str() {
                         "switch" => {
-                            let on = fields.get(&c.field).and_then(|v| v.as_bool()).unwrap_or(false);
+                            let def = c.default.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                            let on = fields.get(&c.field).and_then(|v| v.as_bool()).unwrap_or(def);
                             if on {
                                 c.flag.clone().unwrap_or_default()
                             } else {
@@ -1016,7 +1060,8 @@ impl NodeRegistry {
                             n.to_string()
                         }
                         "glob" => {
-                            let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
+                            let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                            let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def);
                             let (q, any_starts_dash) = quote_glob_list(s);
                             if let Some(eoo) = &spec.bash.end_of_options {
                                 if !inserted_eoo && any_starts_dash {
@@ -1030,7 +1075,8 @@ impl NodeRegistry {
                             }
                         }
                         "select" => {
-                            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
+                            let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                            let raw = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def);
                             let chosen = if c.options.iter().any(|o| o == raw) {
                                 raw
                             } else {
@@ -1039,7 +1085,8 @@ impl NodeRegistry {
                             quote_arg(chosen)
                         }
                         _ => {
-                            let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
+                            let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                            let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def);
                             if c.mode == Some(PortMode::Int) {
                                 sanitize_int_operand(s)
                             } else {

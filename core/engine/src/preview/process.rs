@@ -37,13 +37,41 @@ impl ProcessGroupGuard {
         if self.pid > 0 {
             let pgid = self.pid;
             self.pid = 0;
-            unsafe {
-                libc::kill(-pgid, libc::SIGKILL);
+            // Only signal `-pgid` while child is NOT yet reaped (so PID cannot have been recycled!).
+            if !self.reaped {
+                unsafe {
+                    libc::kill(-pgid, libc::SIGKILL);
+                }
             }
         }
         if !self.reaped {
             let _ = self.child.wait();
             self.reaped = true;
+        }
+    }
+}
+
+/// Non-reaping child-exited check using `waitid(P_PID, pid, ..., WEXITED | WNOWAIT | WNOHANG)` so
+/// the zombie stays pinned (preventing PID reuse) while we `SIGKILL` its process group before reaping!
+fn child_exited_without_reaping(pid: i32) -> Result<bool, std::io::Error> {
+    let mut si: libc::siginfo_t = unsafe { std::mem::zeroed() };
+    let rc = unsafe {
+        libc::waitid(
+            libc::P_PID,
+            pid as libc::id_t,
+            &mut si,
+            libc::WEXITED | libc::WNOWAIT | libc::WNOHANG,
+        )
+    };
+    if rc == 0 {
+        let exited_pid = unsafe { si.si_pid() };
+        Ok(exited_pid == pid)
+    } else {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            Ok(false)
+        } else {
+            Err(err)
         }
     }
 }
@@ -59,6 +87,8 @@ pub(super) struct BoundedExecOut {
     pub(super) err: Vec<u8>,
     pub(super) exit_code: i32,
     pub(super) duration_ms: u64,
+    pub(super) total_out_bytes: usize,
+    pub(super) total_out_lines: usize,
 }
 
 fn run_command_bounded(
@@ -67,10 +97,12 @@ fn run_command_bounded(
     timeout_ms: u64,
     max_out: usize,
     max_err: usize,
+    drain_stdout_past_cap: bool,
 ) -> Result<BoundedExecOut, (i32, u64, String)> {
     let t0 = Instant::now();
+    let has_stdin = input.is_some_and(|d| !d.is_empty());
     let child = unsafe {
-        cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        cmd.stdin(if has_stdin { Stdio::piped() } else { Stdio::null() })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .pre_exec(|| {
@@ -82,28 +114,64 @@ fn run_command_bounded(
     };
     let mut guard = ProcessGroupGuard::new(child);
 
-    let stdin_rx = if let (Some(data), Some(mut s)) = (input, guard.child.stdin.take()) {
-        let owned = data.to_vec();
-        let (tx, rx) = mpsc::channel();
-        std::thread::spawn(move || {
-            let _ = s.write_all(&owned);
-            let _ = tx.send(());
-        });
-        Some(rx)
+    let stdin_rx = if has_stdin {
+        if let (Some(data), Some(mut s)) = (input, guard.child.stdin.take()) {
+            let owned = data.to_vec();
+            let (tx, rx) = mpsc::channel();
+            std::thread::spawn(move || {
+                let _ = s.write_all(&owned);
+                let _ = tx.send(());
+            });
+            Some(rx)
+        } else {
+            None
+        }
     } else {
         None
     };
     let stdout_rx = guard.child.stdout.take().map(|mut o| {
         let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
-            let mut out = Vec::new();
-            let mut limited = (&mut o).take((max_out + 1) as u64);
-            let _ = limited.read_to_end(&mut out);
-            let truncated = out.len() > max_out;
-            if truncated {
-                out.truncate(max_out);
+            if drain_stdout_past_cap {
+                // Real runs (`RunInMatrix`, step debugger): keep draining past `max_out` until EOF
+                // so healthy >1 MiB commands NEVER die from SIGPIPE!
+                let mut out = Vec::new();
+                let mut total_bytes = 0usize;
+                let mut total_lines = 0usize;
+                let mut last_byte: Option<u8> = None;
+                let mut chunk = [0u8; 8192];
+                loop {
+                    match o.read(&mut chunk) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            let sl = &chunk[..n];
+                            total_bytes = total_bytes.saturating_add(n);
+                            total_lines = total_lines.saturating_add(sl.iter().filter(|&&b| b == b'\n').count());
+                            last_byte = Some(sl[n - 1]);
+                            if out.len() < max_out {
+                                let keep = (max_out - out.len()).min(n);
+                                out.extend_from_slice(&sl[..keep]);
+                            }
+                        }
+                    }
+                }
+                if total_bytes > 0 && last_byte != Some(b'\n') {
+                    total_lines = total_lines.saturating_add(1);
+                }
+                let _ = tx.send((out, false, total_bytes, total_lines));
+            } else {
+                // Live preview (`run_pure_stage`): cap + drop pipe so infinite `yes` terminates via SIGPIPE.
+                let mut out = Vec::new();
+                let mut limited = (&mut o).take((max_out + 1) as u64);
+                let _ = limited.read_to_end(&mut out);
+                let truncated = out.len() > max_out;
+                if truncated {
+                    out.truncate(max_out);
+                }
+                let total_bytes = out.len();
+                let total_lines = count_lines(&out);
+                let _ = tx.send((out, truncated, total_bytes, total_lines));
             }
-            let _ = tx.send((out, truncated));
         });
         rx
     });
@@ -131,13 +199,26 @@ fn run_command_bounded(
     });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let mut poll_us: u64 = 500;
     let status = loop {
-        match guard.child.try_wait() {
-            Ok(Some(st)) => {
+        match child_exited_without_reaping(guard.pid) {
+            Ok(true) => {
+                // Child exited (still unreaped zombie -> PID pinned!). Kill lingering grandchildren BEFORE reaping!
+                let pgid = guard.pid;
+                guard.pid = 0;
+                if pgid > 0 {
+                    unsafe {
+                        libc::kill(-pgid, libc::SIGKILL);
+                    }
+                }
+                let st = guard.child.wait().map_err(|e| {
+                    guard.reaped = true;
+                    (1, t0.elapsed().as_millis() as u64, format!("wait error: {e}"))
+                })?;
                 guard.reaped = true;
                 break st;
             }
-            Ok(None) => {
+            Ok(false) => {
                 if Instant::now() >= deadline {
                     guard.kill_group_and_reap();
                     if let Some(rx) = stdin_rx {
@@ -155,7 +236,8 @@ fn run_command_bounded(
                         format!("timed out ({}s)", (timeout_ms / 1000).max(1)),
                     ));
                 }
-                std::thread::sleep(Duration::from_millis(6));
+                std::thread::sleep(Duration::from_micros(poll_us));
+                poll_us = (poll_us * 2).min(6_000);
             }
             Err(e) => {
                 guard.kill_group_and_reap();
@@ -172,27 +254,24 @@ fn run_command_bounded(
             }
         }
     };
-    // Always terminate any lingering backgrounded grandchildren in the process group BEFORE reading pipes,
-    // and bound channel waits so detached `setsid` grandchildren inheriting fds can NEVER deadlock `matrix-core`!
-    guard.kill_group_and_reap();
     if let Some(rx) = stdin_rx {
-        let _ = rx.recv_timeout(Duration::from_millis(120));
+        let _ = rx.recv_timeout(Duration::from_millis(150));
     }
-    let (out, stdout_truncated) = stdout_rx
-        .and_then(|rx| rx.recv_timeout(Duration::from_millis(150)).ok())
-        .unwrap_or_else(|| (Vec::new(), false));
+    let (out, stdout_truncated, total_out_bytes, total_out_lines) = stdout_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(400)).ok())
+        .unwrap_or_else(|| (Vec::new(), false, 0, 0));
     let err = stderr_rx
-        .and_then(|rx| rx.recv_timeout(Duration::from_millis(150)).ok())
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(400)).ok())
         .unwrap_or_default();
     let code = if let Some(c) = status.code() {
-        // Compound/piped `bash -c` turns inner SIGPIPE into normal exit 141 when stdout is capped at 1 MiB.
-        if c == 141 && stdout_truncated {
+        // Only treat exit 141 as truncated-OK in live preview (`!drain_stdout_past_cap`)!
+        if c == 141 && stdout_truncated && !drain_stdout_past_cap {
             0
         } else {
             c
         }
     } else if let Some(sig) = status.signal() {
-        if sig == libc::SIGPIPE && stdout_truncated {
+        if sig == libc::SIGPIPE && stdout_truncated && !drain_stdout_past_cap {
             0
         } else {
             128 + sig
@@ -205,6 +284,8 @@ fn run_command_bounded(
         err,
         exit_code: code,
         duration_ms: t0.elapsed().as_millis() as u64,
+        total_out_bytes,
+        total_out_lines,
     })
 }
 
@@ -231,7 +312,7 @@ pub fn suggest_cli_flags(bin: &str, subcmd: Option<&str>, query: &str) -> Vec<Fl
         cmd.arg(sc);
     }
     cmd.arg("--help").env("LC_ALL", "C").env("NO_COLOR", "1");
-    let Ok(res) = run_command_bounded(cmd, None, 300, MAX_HELP_BYTES, MAX_HELP_BYTES) else {
+    let Ok(res) = run_command_bounded(cmd, None, 300, MAX_HELP_BYTES, MAX_HELP_BYTES, false) else {
         return Vec::new();
     };
     let raw = if res.out.is_empty() { res.err } else { res.out };
@@ -459,7 +540,24 @@ pub fn strip_ansi_clean(bytes: &[u8]) -> String {
 
 pub(super) fn head_lines(bytes: &[u8], limit: usize) -> Vec<String> {
     const MAX_LINE_CHARS: usize = 1024;
-    let txt = strip_ansi_clean(bytes);
+    if limit == 0 || bytes.is_empty() {
+        return Vec::new();
+    }
+    // Slice raw bytes to at most `limit` newlines (with a hard cap) BEFORE running ANSI stripping,
+    // avoiding 1 MiB full-buffer UTF-8/ANSI work when only the first 250 lines are displayed!
+    let hard_cap = limit.saturating_mul(4096).min(bytes.len());
+    let mut slice_end = hard_cap;
+    let mut nl_count = 0usize;
+    for (idx, &b) in bytes[..hard_cap].iter().enumerate() {
+        if b == b'\n' {
+            nl_count += 1;
+            if nl_count >= limit {
+                slice_end = idx + 1;
+                break;
+            }
+        }
+    }
+    let txt = strip_ansi_clean(&bytes[..slice_end]);
     txt.lines()
         .take(limit)
         .map(|s| {
@@ -475,18 +573,25 @@ pub(super) fn head_lines(bytes: &[u8], limit: usize) -> Vec<String> {
 }
 
 /// Run a single bash snippet with `input` on stdin under a bounded process-group timeout,
-/// capturing bounded stdout AND stderr with guaranteed RAII grandchild cleanup.
+/// draining stdout past `MAX_PREVIEW_BYTES` (no SIGPIPE on real >1 MiB runs).
 pub(super) fn run_bash_bounded(cmd: &str, cwd: &str, input: &[u8], timeout_ms: u64) -> Result<BoundedExecOut, (i32, u64, String)> {
     let mut command = Command::new("bash");
     command
         .arg("-c")
         .arg(cmd)
         .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." });
-    run_command_bounded(command, Some(input), timeout_ms, MAX_PREVIEW_BYTES, MAX_STDERR_BYTES)
+    let stdin_opt = if input.is_empty() { None } else { Some(input) };
+    run_command_bounded(command, stdin_opt, timeout_ms, MAX_PREVIEW_BYTES, MAX_STDERR_BYTES, true)
 }
 
 pub(super) fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<BoundedExecOut, (i32, u64, String)> {
-    run_bash_bounded(cmd, cwd, input, PREVIEW_TIMEOUT_MS)
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." });
+    let stdin_opt = if input.is_empty() { None } else { Some(input) };
+    run_command_bounded(command, stdin_opt, PREVIEW_TIMEOUT_MS, MAX_PREVIEW_BYTES, MAX_STDERR_BYTES, false)
 }
 
 /// Execute the full emitted bash script directly INSIDE Matrix (without leaving Matrix!),
@@ -526,18 +631,23 @@ pub fn run_full_graph_in_matrix(
         .map(|(b, _)| b)
         .unwrap_or_default();
     match run_bash_bounded(trimmed, cwd, &stdin_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
-        Ok(res) => build_run_result_from_bytes(
-            &res.out,
-            &res.err,
-            RunResultMeta {
-                cmd: trimmed,
-                exit_code: res.exit_code,
-                duration_ms: res.duration_ms,
-                prev,
-                rev,
-                data_rev,
-            },
-        ),
+        Ok(res) => {
+            let mut rr = build_run_result_from_bytes(
+                &res.out,
+                &res.err,
+                RunResultMeta {
+                    cmd: trimmed,
+                    exit_code: res.exit_code,
+                    duration_ms: res.duration_ms,
+                    prev,
+                    rev,
+                    data_rev,
+                },
+            );
+            rr.total_bytes = res.total_out_bytes;
+            rr.total_stdout_lines = res.total_out_lines;
+            rr
+        }
         Err((code, ms, msg)) => RunResult {
             rev,
             data_rev,

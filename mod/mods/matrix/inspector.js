@@ -500,8 +500,8 @@ export class InspectorView extends View {
                   .font_weight(600)
                   .text_color(CYAN)
                   .cursor_pointer()
-                  .on_mouse_down("left", (ev, cx) => {
-                    h.openFloatingEditor(node, { tab: "bash", keepOthers: Boolean(ev?.modifiers?.shift) }, cx);
+                  .on_mouse_down("left", (_ev, cx) => {
+                    h.openFloatingEditor(node, { tab: "bash" }, cx);
                   })
                   .child("✎ Edit run.sh · node.kdl")
               )

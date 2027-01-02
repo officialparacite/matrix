@@ -5,9 +5,208 @@ use crate::protocol::{EffectReceipt, NodeEffect};
 use crate::quoting::{is_valid_ident, list_glob_matches, split_shell_tokens};
 use std::collections::{HashMap, HashSet};
 
-/// Unified risk predicate used across `RunInMatrix`, `DebugContinue`, `guard_rail`, and
-/// `evaluate_effect_receipts`: true for `Changes`, `Interactive`, or `Unknown` (`script`/`command`/`block`)
-/// when neither explicitly marked `pure_override` nor verified safe by `is_safe_pure_bash`.
+/// Substitute resolved control values, `wired_args`, and `extra_flags` into a `RunShParsed::Script`
+/// body so `is_safe_pure_bash` validates the *actual* runtime tokens rather than unexpanded `$var`s.
+pub(crate) fn substitute_script_body_for_safety(
+    body: &str,
+    n: &GraphNode,
+    reg: &NodeRegistry,
+    wired_args: &HashMap<String, String>,
+) -> Option<String> {
+    let item = reg.get(&n.node_type)?;
+    let mut env_map: HashMap<String, String> = HashMap::new();
+    for c in &item.spec.ui.controls {
+        let val = if let Some(w) = wired_args.get(&c.field) {
+            w.clone()
+        } else {
+            match c.widget.as_str() {
+                "switch" => {
+                    let def = c.default.as_ref().and_then(|v| v.as_bool()).unwrap_or(false);
+                    let on = n.fields.get(&c.field).and_then(|v| v.as_bool()).unwrap_or(def);
+                    if on {
+                        c.flag.as_deref().unwrap_or("1").to_string()
+                    } else {
+                        String::new()
+                    }
+                }
+                "stepper" => {
+                    let def = c.default.as_ref().and_then(|v| v.as_i64()).unwrap_or(1);
+                    n.fields.get(&c.field).and_then(|v| v.as_i64()).unwrap_or(def).to_string()
+                }
+                "select" => {
+                    let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                    let raw = n.fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def);
+                    if c.options.iter().any(|o| o == raw) {
+                        raw.to_string()
+                    } else {
+                        c.options.first().cloned().unwrap_or_else(|| raw.to_string())
+                    }
+                }
+                _ => {
+                    let def = c.default.as_ref().and_then(|v| v.as_str()).unwrap_or("");
+                    n.fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or(def).to_string()
+                }
+            }
+        };
+        env_map.insert(c.field.clone(), val);
+    }
+    let extra_raw = n
+        .fields
+        .get("extra_flags")
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim();
+    let extra_joined = if extra_raw.is_empty() {
+        String::new()
+    } else {
+        let toks = crate::quoting::split_extra_flags(extra_raw).ok()?;
+        toks.join(" ")
+    };
+
+    // Perform quote-aware substitution of `"${EXTRA_FLAGS[@]}"`, `${field}`, `$field` outside single quotes.
+    let bytes = body.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len + extra_joined.len() + 32);
+    let mut i = 0usize;
+    let mut in_s = false;
+    let mut in_d = false;
+    'scan: while i < len {
+        let b = bytes[i];
+        if in_s {
+            let ch = body[i..].chars().next().unwrap();
+            out.push(ch);
+            if b == b'\'' {
+                in_s = false;
+            }
+            i += ch.len_utf8();
+            continue;
+        }
+        if b == b'\\' && i + 1 < len {
+            let ch = body[i + 1..].chars().next().unwrap();
+            out.push('\\');
+            out.push(ch);
+            i += 1 + ch.len_utf8();
+            continue;
+        }
+        if !in_d && b == b'\'' {
+            in_s = true;
+            out.push('\'');
+            i += 1;
+            continue;
+        }
+        // Match `"${EXTRA_FLAGS[@]}"` / `"${EXTRA_FLAGS[@]:-}"` as unquoted safe token list
+        if !in_d && b == b'"' {
+            for pat in [
+                "\"${EXTRA_FLAGS[@]}\"",
+                "\"${EXTRA_FLAGS[*]}\"",
+                "\"${EXTRA_FLAGS[@]:-}\"",
+                "\"${EXTRA_FLAGS[*]:-}\"",
+            ] {
+                if body[i..].starts_with(pat) {
+                    out.push_str(&extra_joined);
+                    i += pat.len();
+                    continue 'scan;
+                }
+            }
+        }
+        if b == b'"' {
+            in_d = !in_d;
+            out.push('"');
+            i += 1;
+            continue;
+        }
+        if b == b'$' && i + 1 < len && bytes[i + 1] == b'{' {
+            if let Some(rel) = body[i + 2..].find('}') {
+                let inner = &body[i + 2..i + 2 + rel];
+                let name = inner.split_once(":-").map(|(l, _)| l).unwrap_or(inner);
+                if matches!(name, "EXTRA_FLAGS[@]" | "EXTRA_FLAGS[*]") {
+                    if in_d {
+                        // Break out of enclosing double quotes cleanly so each flag is a distinct token
+                        out.push('"');
+                        out.push(' ');
+                        out.push_str(&extra_joined);
+                        out.push(' ');
+                        out.push('"');
+                    } else {
+                        out.push_str(&extra_joined);
+                    }
+                    i += 2 + rel + 1;
+                    continue;
+                }
+                if let Some(val) = env_map.get(name) {
+                    let effective = if val.is_empty() {
+                        inner.split_once(":-").map(|(_, d)| d).unwrap_or("")
+                    } else {
+                        val.as_str()
+                    };
+                    if in_d {
+                        // Escape for double quotes so `is_safe_pure_bash` sees exact resolved value!
+                        for ch in effective.chars() {
+                            if matches!(ch, '"' | '\\' | '$' | '`') {
+                                out.push('\\');
+                            }
+                            out.push(ch);
+                        }
+                    } else {
+                        out.push_str(&crate::quoting::quote_arg(effective));
+                    }
+                    i += 2 + rel + 1;
+                    continue;
+                }
+            }
+        }
+        if b == b'$' && i + 1 < len && (bytes[i + 1].is_ascii_alphabetic() || bytes[i + 1] == b'_') {
+            let mut j = i + 1;
+            while j < len && (bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_') {
+                j += 1;
+            }
+            let name = &body[i + 1..j];
+            if let Some(val) = env_map.get(name) {
+                if in_d {
+                    for ch in val.chars() {
+                        if matches!(ch, '"' | '\\' | '$' | '`') {
+                            out.push('\\');
+                        }
+                        out.push(ch);
+                    }
+                } else {
+                    out.push_str(&crate::quoting::quote_arg(val));
+                }
+                i = j;
+                continue;
+            }
+        }
+        let ch = body[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    Some(out)
+}
+
+/// True when `n` (with its resolved runtime field values, `wired_args`, and `extra_flags`)
+/// is safe to auto-execute in live preview.
+pub(crate) fn is_node_safe_to_preview(
+    n: &GraphNode,
+    reg: &NodeRegistry,
+    wired_args: &HashMap<String, String>,
+) -> bool {
+    match reg.get(&n.node_type).and_then(|r| r.run_parsed.as_ref()) {
+        Some(crate::nodes::RunShParsed::Script { body, .. }) => {
+            let Some(resolved) = substitute_script_body_for_safety(body, n, reg, wired_args) else {
+                return false;
+            };
+            is_safe_pure_bash(&resolved)
+        }
+        _ => {
+            let cmd = reg.render_bash(&n.node_type, &n.fields, wired_args);
+            is_safe_pure_bash(&cmd)
+        }
+    }
+}
+
+/// Unified risk predicate used across `RunInMatrix`, `DebugContinue`, `guard_rail`, `active_routed_nodes`,
+/// and `evaluate_effect_receipts`: true for `Changes`, `Interactive`, or `Unknown` (`script`/`command`/`block`/custom)
+/// whenever not verified safe by `is_node_safe_to_preview`. `pure_override` NEVER bypasses `is_safe_pure_bash`!
 pub(crate) fn is_node_risky(n: &GraphNode, reg: &NodeRegistry) -> bool {
     if n.bypassed || matches!(n.node_type.as_str(), "in" | "container" | "out" | "tap") {
         return false;
@@ -16,20 +215,9 @@ pub(crate) fn is_node_risky(n: &GraphNode, reg: &NodeRegistry) -> bool {
         .get(&n.node_type)
         .map(|r| r.spec.effect)
         .unwrap_or(NodeEffect::Unknown);
-    let pure_override = matches!(n.node_type.as_str(), "script" | "block")
-        && n.fields
-            .get("pure_override")
-            .and_then(|v| v.as_bool())
-            .unwrap_or(false);
     match effect {
-        NodeEffect::Changes | NodeEffect::Interactive => !pure_override,
-        NodeEffect::Unknown => {
-            if pure_override {
-                return false;
-            }
-            let cmd = reg.render_bash(&n.node_type, &n.fields, &HashMap::new());
-            !is_safe_pure_bash(&cmd)
-        }
+        NodeEffect::Changes | NodeEffect::Interactive => true,
+        NodeEffect::Unknown => !is_node_safe_to_preview(n, reg, &HashMap::new()),
         NodeEffect::Pure | NodeEffect::Reads => false,
     }
 }
@@ -411,17 +599,21 @@ pub fn is_safe_pure_bash(cmd: &str) -> bool {
 
     for seg in segments {
         let mut idx = 0usize;
-        // Allow ONLY safe locale/color env prefixes (`LC_ALL=C`, `LANG=...`, `NO_COLOR=1`, `TZ=...`)
+        // Allow ONLY safe locale/color env prefixes (`LC_ALL=C`, `LC_ALL="C"`, `LANG=...`, `NO_COLOR=1`, `TZ=...`)
         while idx < seg.len() {
             let (ref t, quoted, _) = seg[idx];
-            if !quoted && t.contains('=') && !t.starts_with('=') && !t.starts_with('-') {
+            if t.contains('=') && !t.starts_with('=') && !t.starts_with('-') {
                 let lhs = t.split('=').next().unwrap_or("");
+                // Allow `LC_ALL="C"` (value quoted) while rejecting `"LC_ALL=C"` where the assignment itself was quoted
+                // or any unsafe variable (`PATH=...`, `LD_PRELOAD=...`, `x=rm`).
                 if matches!(lhs, "LC_ALL" | "LC_CTYPE" | "LANG" | "NO_COLOR" | "TZ") {
                     idx += 1;
                     continue;
                 }
-                // Any other assignment (`PATH=...`, `LD_PRELOAD=...`, `x=rm`) is rejected!
-                return false;
+                if !quoted {
+                    // Any other unquoted assignment (`PATH=...`, `LD_PRELOAD=...`, `x=rm`) is rejected!
+                    return false;
+                }
             }
             if !quoted && matches!(t.as_str(), "!" | "if" | "then" | "elif" | "else" | "fi") {
                 idx += 1;
@@ -566,14 +758,82 @@ pub fn is_safe_pure_bash(cmd: &str) -> bool {
                 for (a, _, _) in args {
                     if a == "-o"
                         || a.starts_with("-o")
-                        || a == "--output"
-                        || a.starts_with("--output=")
-                        || a == "--compress-program"
-                        || a.starts_with("--compress-program=")
+                        || a.starts_with("--ou")
+                        || a.starts_with("--co")
                         || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
                     {
                         return false;
                     }
+                }
+            }
+            "bat" => {
+                for (a, _, _) in args {
+                    if a == "cache"
+                        || a.starts_with("--pager")
+                        || a.starts_with("--paging")
+                    {
+                        return false;
+                    }
+                }
+            }
+            "tree" => {
+                for (a, _, _) in args {
+                    if a == "-o"
+                        || a.starts_with("-o")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('o'))
+                    {
+                        return false;
+                    }
+                }
+            }
+            "file" => {
+                for (a, _, _) in args {
+                    if a == "-C"
+                        || a == "--compile"
+                        || a.starts_with("--compile=")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('C'))
+                    {
+                        return false;
+                    }
+                }
+            }
+            "date" => {
+                for (a, _, _) in args {
+                    if a == "-s"
+                        || a.starts_with("-s")
+                        || a == "--set"
+                        || a.starts_with("--set=")
+                        || (a.starts_with('-') && !a.starts_with("--") && a[1..].contains('s'))
+                    {
+                        return false;
+                    }
+                }
+            }
+            "xxd" => {
+                // `xxd <in> <out>` writes to the 2nd positional file argument!
+                let mut pos_count = 0usize;
+                let mut xi = 0usize;
+                let mut after_eoo = false;
+                while xi < args.len() {
+                    let a = args[xi].0.as_str();
+                    if !after_eoo && a == "--" {
+                        after_eoo = true;
+                        xi += 1;
+                        continue;
+                    }
+                    if !after_eoo && a.starts_with('-') && a.len() > 1 {
+                        if matches!(a, "-c" | "-g" | "-l" | "-o" | "-s" | "-n") {
+                            xi += 2;
+                        } else {
+                            xi += 1;
+                        }
+                        continue;
+                    }
+                    pos_count += 1;
+                    if pos_count > 1 {
+                        return false;
+                    }
+                    xi += 1;
                 }
             }
             "rg" => {
@@ -719,62 +979,79 @@ fn is_safe_git_invocation(args: &[(String, bool, bool)]) -> bool {
         return false;
     }
     let rest = &args[gi + 1..];
-    // Reject `--output` / `--ext-diff` / `--textconv` across all read subcommands
+    // Reject `--output` / `--ext-diff` / `--textconv` / pager execution flags across all read subcommands
     for (a, _, _) in rest {
-        if a == "--output"
-            || a.starts_with("--output=")
+        if a.starts_with("--output")
             || a == "--ext-diff"
             || a == "--textconv"
-            || a.starts_with("--output-indicator")
+            || a == "-O"
+            || a.starts_with("-O")
+            || a == "--open-files-in-pager"
+            || a.starts_with("--open-files-in-pager=")
+            || a == "-p"
+            || a == "--paginate"
         {
             return false;
         }
     }
     if matches!(sc_low.as_str(), "branch" | "tag") {
-        // Require purely read-only listing (no positional creation args unless `-l`/`--list`)
+        // Require purely read-only listing (no positional creation args unless `-l`/`--list`),
+        // consuming expected value arguments for `--contains` / `--points-at` / `--merged` / `--no-merged`.
         let has_list_flag = rest.iter().any(|(a, _, _)| a == "-l" || a == "--list");
-        for (a, _, _) in rest {
+        let mut ri = 0usize;
+        while ri < rest.len() {
+            let a = rest[ri].0.as_str();
             if a.starts_with('-') {
-                let safe_flag = matches!(
-                    a.as_str(),
-                    "-a" | "--all"
-                        | "-r"
-                        | "--remotes"
-                        | "-l"
-                        | "--list"
-                        | "-v"
-                        | "-vv"
-                        | "--verbose"
-                        | "--show-current"
-                        | "--merged"
-                        | "--no-merged"
-                        | "--contains"
-                        | "--no-contains"
-                        | "--points-at"
-                        | "--abbrev"
-                        | "--no-abbrev"
-                        | "--color"
-                        | "--no-color"
-                        | "--column"
-                        | "--no-column"
-                        | "-n"
-                ) || a.starts_with("--sort=")
+                let takes_val = matches!(
+                    a,
+                    "--merged" | "--no-merged" | "--contains" | "--no-contains" | "--points-at" | "--sort" | "--format" | "-n"
+                );
+                let safe_flag = takes_val
+                    || matches!(
+                        a,
+                        "-a" | "--all"
+                            | "-r"
+                            | "--remotes"
+                            | "-l"
+                            | "--list"
+                            | "-v"
+                            | "-vv"
+                            | "--verbose"
+                            | "--show-current"
+                            | "--abbrev"
+                            | "--no-abbrev"
+                            | "--color"
+                            | "--no-color"
+                            | "--column"
+                            | "--no-column"
+                    )
+                    || a.starts_with("--sort=")
                     || a.starts_with("--format=")
                     || a.starts_with("--color=")
                     || a.starts_with("--abbrev=")
                     || a.starts_with("--points-at=")
-                    || a.starts_with("--contains=");
+                    || a.starts_with("--contains=")
+                    || a.starts_with("--no-contains=")
+                    || a.starts_with("--merged=")
+                    || a.starts_with("--no-merged=");
                 if !safe_flag {
                     return false;
                 }
+                if takes_val && ri + 1 < rest.len() && !rest[ri + 1].0.starts_with('-') {
+                    ri += 2;
+                    continue;
+                }
+                ri += 1;
             } else if !has_list_flag {
                 return false;
+            } else {
+                ri += 1;
             }
         }
     } else if sc_low == "reflog" {
-        // Reject `git reflog expire` / `delete` / `exists`
-        if let Some((first, _, _)) = rest.first() {
-            if !first.starts_with('-') && first != "show" {
+        // Scan ALL non-flag tokens so `git reflog --all expire` / `git reflog -n 1 delete` cannot bypass!
+        for (a, _, _) in rest {
+            if !a.starts_with('-') && matches!(a.as_str(), "expire" | "delete" | "exists") {
                 return false;
             }
         }
@@ -783,23 +1060,81 @@ fn is_safe_git_invocation(args: &[(String, bool, bool)]) -> bool {
 }
 
 fn is_safe_sed_invocation(args: &[(String, bool, bool)]) -> bool {
-    for (arg, _, _) in args {
-        if arg == "--in-place"
-            || arg.starts_with("--in-place=")
-            || arg == "--file"
-            || arg.starts_with("--file=")
-        {
-            return false;
-        }
-        // Reject any short-flag cluster containing `i` or `f` (e.g. `-ni`, `-Ei`, `-f`)
-        if arg.starts_with('-') && !arg.starts_with("--") && arg.len() > 1 {
-            if arg[1..].contains('i') || arg[1..].contains('f') {
-                return false;
-            }
+    let mut scripts: Vec<&str> = Vec::new();
+    let mut had_explicit_expr = false;
+    let mut after_eoo = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        let arg = args[i].0.as_str();
+        if !after_eoo && arg == "--" {
+            after_eoo = true;
+            i += 1;
             continue;
         }
-        // Inspect sed script arguments for `e` (execute), `w`/`W` (write file), or `r`/`R` commands
-        if sed_script_has_dangerous_cmd(arg) {
+        if !after_eoo && arg.starts_with("--") {
+            // Reject GNU `getopt_long` prefix abbreviations for `--in-place` / `--file`
+            if arg.starts_with("--in") || arg.starts_with("--fi") {
+                return false;
+            }
+            if let Some(expr) = arg.strip_prefix("--expression=") {
+                had_explicit_expr = true;
+                scripts.push(expr);
+                i += 1;
+                continue;
+            }
+            if arg == "--expression" || arg.starts_with("--ex") {
+                if let Some((_flag, val)) = arg.split_once('=') {
+                    had_explicit_expr = true;
+                    scripts.push(val);
+                    i += 1;
+                    continue;
+                }
+                had_explicit_expr = true;
+                if i + 1 >= args.len() {
+                    return false;
+                }
+                scripts.push(args[i + 1].0.as_str());
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        if !after_eoo && arg.starts_with('-') && arg.len() > 1 {
+            // Inspect short-flag cluster char-by-char: reject `i`/`f`, extract attached or next-arg `-e` script!
+            let bytes = arg.as_bytes();
+            let mut j = 1usize;
+            while j < bytes.len() {
+                match bytes[j] {
+                    b'i' | b'f' => return false,
+                    b'e' => {
+                        had_explicit_expr = true;
+                        if j + 1 < bytes.len() {
+                            scripts.push(&arg[j + 1..]);
+                        } else {
+                            if i + 1 >= args.len() {
+                                return false;
+                            }
+                            scripts.push(args[i + 1].0.as_str());
+                            i += 1;
+                        }
+                        break;
+                    }
+                    _ => j += 1,
+                }
+            }
+            i += 1;
+            continue;
+        }
+        // First positional argument (when no `-e`/`--expression` was supplied) is the sed script;
+        // subsequent positional arguments are input filenames (so `sed 's/a/b/' error.log` works!).
+        if !had_explicit_expr && scripts.is_empty() {
+            scripts.push(arg);
+        }
+        i += 1;
+    }
+    for sc in scripts {
+        if sed_script_has_dangerous_cmd(sc) {
             return false;
         }
     }
@@ -811,40 +1146,63 @@ fn sed_script_has_dangerous_cmd(script: &str) -> bool {
     let len = bytes.len();
     let mut i = 0usize;
     while i < len {
-        // Skip whitespace, semicolons, newlines, addresses (`0-9`, `$`, `,`, `!`, `/regex/`)
+        // Skip whitespace, separators, and group closers
         while i < len && matches!(bytes[i], b' ' | b'\t' | b';' | b'\n' | b'\r' | b'{' | b'}' | b'!') {
             i += 1;
         }
         if i >= len {
             break;
         }
-        // Skip numeric/regex addresses
+        // Skip numeric, `/regex/`, or `\c...c` alternate-delimiter addresses (including trailing `I`/`M` flags)
         while i < len {
             if bytes[i].is_ascii_digit() || matches!(bytes[i], b'$' | b',' | b'+' | b'~' | b' ' | b'\t') {
                 i += 1;
-            } else if bytes[i] == b'/' {
-                i += 1;
+            } else if bytes[i] == b'/' || (bytes[i] == b'\\' && i + 1 < len) {
+                let delim = if bytes[i] == b'/' {
+                    i += 1;
+                    b'/'
+                } else {
+                    let d = bytes[i + 1];
+                    i += 2;
+                    d
+                };
+                let mut in_class = false;
                 while i < len {
                     if bytes[i] == b'\\' && i + 1 < len {
                         i += 2;
-                    } else if bytes[i] == b'/' {
+                    } else if !in_class && bytes[i] == b'[' {
+                        in_class = true;
+                        i += 1;
+                    } else if in_class && bytes[i] == b']' {
+                        in_class = false;
+                        i += 1;
+                    } else if !in_class && bytes[i] == delim {
                         i += 1;
                         break;
                     } else {
                         i += 1;
                     }
                 }
+                // Consume GNU sed regex address flags (`I`, `M`)
+                while i < len && matches!(bytes[i], b'I' | b'M') {
+                    i += 1;
+                }
             } else {
                 break;
             }
+        }
+        // Consume post-address negation `!`, whitespace, and block opener `{` (so `2!e` and `1{e}` are caught!)
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'!' | b'{') {
+            i += 1;
         }
         if i >= len {
             break;
         }
         match bytes[i] {
-            b'e' | b'w' | b'W' => return true,
+            b'e' | b'w' | b'W' | b'r' | b'R' => return true,
             b's' | b'y' => {
-                // `s<delim>pat<delim>rep<delim><flags>`: inspect `<flags>` for `e` or `w`!
+                // `s<delim>pat<delim>rep<delim><flags>`: track `[...]` inside pattern and inspect `<flags>` for `e`/`w`!
+                let is_s = bytes[i] == b's';
                 i += 1;
                 if i >= len {
                     break;
@@ -852,10 +1210,17 @@ fn sed_script_has_dangerous_cmd(script: &str) -> bool {
                 let delim = bytes[i];
                 i += 1;
                 let mut parts_seen = 0;
+                let mut in_class = false;
                 while i < len && parts_seen < 2 {
                     if bytes[i] == b'\\' && i + 1 < len {
                         i += 2;
-                    } else if bytes[i] == delim {
+                    } else if is_s && parts_seen == 0 && !in_class && bytes[i] == b'[' {
+                        in_class = true;
+                        i += 1;
+                    } else if is_s && parts_seen == 0 && in_class && bytes[i] == b']' {
+                        in_class = false;
+                        i += 1;
+                    } else if !in_class && bytes[i] == delim {
                         parts_seen += 1;
                         i += 1;
                     } else {
@@ -882,18 +1247,22 @@ fn sed_script_has_dangerous_cmd(script: &str) -> bool {
 
 fn is_safe_awk_invocation(args: &[(String, bool, bool)]) -> bool {
     for (arg, _, _) in args {
-        if arg == "-f"
-            || arg.starts_with("-f")
-            || arg == "--file"
-            || arg.starts_with("--file=")
-            || arg == "-i"
+        if arg.starts_with("-f")
+            || arg.starts_with("--fi")
             || arg.starts_with("-i")
-            || arg == "--include"
-            || arg.starts_with("--include=")
-            || arg == "-l"
+            || arg.starts_with("--inc")
             || arg.starts_with("-l")
-            || arg == "--load"
-            || arg.starts_with("--load=")
+            || arg.starts_with("--lo")
+            || arg.starts_with("-E")
+            || arg.starts_with("--ex")
+            || arg.starts_with("-o")
+            || arg.starts_with("--pr")
+            || arg.starts_with("-d")
+            || arg.starts_with("--du")
+            || arg.starts_with("-p")
+            || (arg.starts_with('-')
+                && !arg.starts_with("--")
+                && arg[1..].bytes().any(|b| matches!(b, b'f' | b'i' | b'l' | b'E' | b'o' | b'd' | b'p')))
         {
             return false;
         }
@@ -901,14 +1270,75 @@ fn is_safe_awk_invocation(args: &[(String, bool, bool)]) -> bool {
         if low.contains("getline")
             || low.contains("@load")
             || low.contains("@include")
-            || low.contains('>')
-            || low.contains('|')
             || contains_ident_word(&low, "system")
+            || awk_has_pipe_or_redir(&low)
         {
             return false;
         }
     }
     true
+}
+
+/// Fail-closed check for awk output redirections (`print ... >`, `>>`) and command pipes (`|`),
+/// while allowing benign comparison/boolean operators (`NR > 1`, `a >= b`, `a || b`).
+fn awk_has_pipe_or_redir(s: &str) -> bool {
+    let bytes = s.as_bytes();
+    let len = bytes.len();
+    let mut in_str = false;
+    let mut brace_depth = 0usize;
+    let mut i = 0usize;
+    while i < len {
+        let b = bytes[i];
+        if in_str {
+            if b == b'\\' && i + 1 < len {
+                i += 2;
+                continue;
+            }
+            if b == b'"' {
+                in_str = false;
+            }
+            i += 1;
+            continue;
+        }
+        match b {
+            b'"' => {
+                in_str = true;
+                i += 1;
+            }
+            b'{' => {
+                brace_depth += 1;
+                i += 1;
+            }
+            b'}' => {
+                brace_depth = brace_depth.saturating_sub(1);
+                i += 1;
+            }
+            b'|' => {
+                // Allow boolean OR `||`, reject any single `|` (pipe to command / coprocess `|&`).
+                if i + 1 < len && bytes[i + 1] == b'|' {
+                    i += 2;
+                } else {
+                    return true;
+                }
+            }
+            b'>' => {
+                // Reject `>>` everywhere.
+                if i + 1 < len && bytes[i + 1] == b'>' {
+                    return true;
+                }
+                // Allow `>=` everywhere; allow `>` outside `{ ... }` action blocks (e.g. `NR > 1 { print $1 }`).
+                if i + 1 < len && bytes[i + 1] == b'=' {
+                    i += 2;
+                } else if brace_depth == 0 {
+                    i += 1;
+                } else {
+                    return true;
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    false
 }
 
 fn contains_ident_word(haystack: &str, word: &str) -> bool {

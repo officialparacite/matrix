@@ -118,6 +118,7 @@ export const runPtyMethods = {
   debugReset(cx) {
     this.runHereConfirm = false;
     this.statusMsg = null;
+    this.runPtyLaunchGen = (this.runPtyLaunchGen || 0) + 1;
     if (this.runPty && !this.runPty.closed) {
       cx.spawn(async c => {
         await this.stopRunPtyAwait(c);
@@ -186,28 +187,34 @@ export const runPtyMethods = {
   },
 
   stopRunPtySync() {
+    this.runPtyLaunchGen = (this.runPtyLaunchGen || 0) + 1;
     const rp = this.runPty;
     if (!rp || rp.closed) return;
     rp.closed = true;
     rp.stopped = true;
     this.runPty = null;
     try { if (rp.overlayId) closeOverlay(rp.overlayId); } catch (_) {}
-    try { if (rp.tid) hc(["kill", rp.tid]); } catch (_) {}
+    try { if (rp.tid) Promise.resolve(hc(["kill", rp.tid])).catch(() => {}); } catch (_) {}
     try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
-    if (rp.prefix) {
+    if (rp.tmpDir) {
       try {
-        exec("rm", [
+        Promise.resolve(exec("rm", ["-rf", "--", rp.tmpDir], { timeout: 500 })).catch(() => {});
+      } catch (_) {}
+    } else if (rp.prefix) {
+      try {
+        Promise.resolve(exec("rm", [
           "-f",
           `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`,
           `${rp.prefix}.rc`, `${rp.prefix}.rc.tmp`,
           `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`,
           `${rp.prefix}.ofifo2`, `${rp.prefix}.efifo2`,
-        ], { timeout: 500 });
+        ], { timeout: 500 })).catch(() => {});
       } catch (_) {}
     }
   },
 
   async stopRunPtyAwait(cx = null) {
+    this.runPtyLaunchGen = (this.runPtyLaunchGen || 0) + 1;
     const rp = this.runPty;
     if (!rp || rp.closed) return;
     rp.closed = true;
@@ -218,7 +225,9 @@ export const runPtyMethods = {
       try { await hc(["kill", rp.tid]); } catch (_) {}
     }
     try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
-    if (rp.prefix) {
+    if (rp.tmpDir) {
+      try { await exec("rm", ["-rf", "--", rp.tmpDir], { timeout: 800 }); } catch (_) {}
+    } else if (rp.prefix) {
       try {
         await exec("rm", [
           "-f",
@@ -257,114 +266,156 @@ export const runPtyMethods = {
       return;
     }
     this.runPtyLaunching = true;
+    const launchGen = (this.runPtyLaunchGen = (this.runPtyLaunchGen || 0) + 1);
     const launchSid = this.sessionId;
+    const isStale = () =>
+      !this.alive || this.sessionId !== launchSid || this.runPtyLaunchGen !== launchGen || !shared(MATRIX_OPEN_KEY);
     const cwd = String(opts?.cwd || this.graph?.cwd || ".");
     const stamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
-    let ptyDir = "/tmp";
-    try {
-      const dr = await exec(
-        "sh",
-        ["-c", 'd="${XDG_RUNTIME_DIR:-}/matrix-pty"; if [ -n "${XDG_RUNTIME_DIR:-}" ]; then mkdir -p "$d" && chmod 700 "$d" && printf "%s" "$d"; fi'],
-        { timeout: 1000 }
-      );
-      if (dr?.code === 0 && dr.stdout?.trim()) ptyDir = dr.stdout.trim();
-    } catch (_) {}
-    const prefix = `${ptyDir}/mx_pty_${stamp}`;
-    const scriptFile = `${prefix}.sh`;
-    const outFile = `${prefix}.out`;
-    const errFile = `${prefix}.err`;
-    const rcFile = `${prefix}.rc`;
-    const outFifo = `${prefix}.ofifo`;
-    const errFifo = `${prefix}.efifo`;
-    const outFifo2 = `${prefix}.ofifo2`;
-    const errFifo2 = `${prefix}.efifo2`;
-    const allTmpFiles = [scriptFile, outFile, errFile, rcFile, `${rcFile}.tmp`, outFifo, errFifo, outFifo2, errFifo2];
     const stdinFile = String(opts?.stdinFile || "");
 
-    const wr = await exec(
-      "sh",
-      ["-c", 'umask 077; printf "%s\\n" "$2" > "$1"', "--", scriptFile, cmd],
-      { timeout: 2000 }
-    );
-    if (!this.alive || this.sessionId !== launchSid || wr?.code !== 0) {
-      this.runPtyLaunching = false;
-      try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 500 }); } catch (_) {}
-      if (this.alive && this.sessionId === launchSid && wr?.code !== 0) {
-        this.statusMsg = { err: true, text: "Failed to prepare interactive script" };
-        this.notifyAll(cx);
-      }
-      return;
-    }
-
-    // Hardened PTY wrapper: 0700 private dir, trap cleanup, SIGPIPE-safe 1 MiB / 32 KiB
-    // capture caps (draining excess bytes via `cat >/dev/null` on explicit waited FIFOs),
-    // atomic .rc publish, and command-position TUI detection BEFORE FIFO wrapping!
-    const wrapper = [
-      'S="$1"; O="$2"; E="$3"; R="$4"; IN="$5"; OF="$6"; EF="$7"; OF2="$8"; EF2="$9"',
-      'umask 077; : > "$O"; : > "$E"; rc=130; t1=""; t2=""; c1=""; c2=""',
-      'cleanup() { [ -n "$t1" ] && kill "$t1" 2>/dev/null || true; [ -n "$t2" ] && kill "$t2" 2>/dev/null || true; [ -n "$c1" ] && kill "$c1" 2>/dev/null || true; [ -n "$c2" ] && kill "$c2" 2>/dev/null || true; rm -f "$OF" "$EF" "$OF2" "$EF2" "$R.tmp"; }',
-      'trap cleanup EXIT INT TERM',
-      'is_tui=0',
-      'if grep -Eq \'(^[[:space:]]*|[;&|][[:space:]]*)(nvim|vim|vi|less|htop|btop|top|lazygit|ranger|yazi|mc)([[:space:]]|$)\' "$S"; then is_tui=1; fi',
-      'if [ "$is_tui" -eq 1 ]; then',
-      '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN"; rc=$?; else bash "$S"; rc=$?; fi',
-      'else',
-      '  mkfifo "$OF" "$EF" "$OF2" "$EF2"',
-      '  ( head -c 1048576 > "$O"; cat >/dev/null ) < "$OF2" & c1=$!',
-      '  ( head -c 32768 > "$E"; cat >/dev/null ) < "$EF2" & c2=$!',
-      '  tee "$OF2" < "$OF" & t1=$!',
-      '  tee "$EF2" < "$EF" >&2 & t2=$!',
-      '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN" > "$OF" 2> "$EF"; rc=$?; else bash "$S" > "$OF" 2> "$EF"; rc=$?; fi',
-      '  wait "$t1" "$t2" "$c1" "$c2" 2>/dev/null || true',
-      'fi',
-      'printf "%d" "$rc" > "$R.tmp" && mv -f "$R.tmp" "$R"',
-    ].join("\n");
-
+    let tmpDir = null;
+    let allTmpFiles = [];
     let tid = null;
-    try {
-      const sp = await hc([
-        "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json",
-        "--cwd", cwd, "--",
-        "bash", "-c", wrapper, "--", scriptFile, outFile, errFile, rcFile, stdinFile, outFifo, errFifo, outFifo2, errFifo2,
-      ]);
-      const parsed = safeJson(typeof sp === "string" ? sp : sp?.stdout);
-      tid = (parsed?.address || parsed?.id) ? String(parsed.address || parsed.id) : null;
-    } catch (_) {}
+    let rp = null;
+    let outFile = "";
+    let errFile = "";
+    let rcFile = "";
+    let launched = false;
 
-    if (!this.alive || this.sessionId !== launchSid) {
-      this.runPtyLaunching = false;
-      if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
-      try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 500 }); } catch (_) {}
-      return;
-    }
-
-    if (!tid) {
-      this.runPtyLaunching = false;
-      try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 500 }); } catch (_) {}
-      this.statusMsg = { err: true, text: "Failed to launch interactive terminal" };
-      this.notifyAll(cx);
-      return;
-    }
-
-    const rp = {
-      tid,
-      prefix,
-      sessionId: launchSid,
-      cmd,
-      cwd,
-      title: String(opts?.title || "Interactive Run"),
-      isStep: Boolean(opts?.isStep),
-      nodeId: opts?.nodeId ?? null,
-      continueAfter: Boolean(opts?.continueAfter),
-      ownerTab: String(this.openReq?.tab || this.activeHerdrTabId() || ""),
-      overlayId: null,
-      hiddenByTab: false,
-      closed: false,
-      stopped: false,
-      startedAt: Date.now(),
+    const cleanupTemps = async () => {
+      if (tmpDir) {
+        try { await exec("rm", ["-rf", "--", tmpDir], { timeout: 800 }); } catch (_) {}
+      } else if (allTmpFiles.length > 0) {
+        try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 800 }); } catch (_) {}
+      }
     };
-    this.runPty = rp;
-    this.runPtyLaunching = false;
+
+    try {
+      // Create a private 0700 per-run subdir inside `${XDG_RUNTIME_DIR:-/tmp/matrix-uid-$(id -u)}/matrix-pty`
+      // so `is_allowed_capture_path` in Rust accepts our capture files even when XDG_RUNTIME_DIR is unset!
+      try {
+        const dr = await exec(
+          "sh",
+          [
+            "-c",
+            'umask 077; root="${XDG_RUNTIME_DIR:-/tmp/matrix-uid-$(id -u)}"; mkdir -p "$root/matrix-pty" && chmod 700 "$root" "$root/matrix-pty" && td=$(mktemp -d "$root/matrix-pty/run.XXXXXX") && chmod 700 "$td" && printf "%s" "$td"',
+          ],
+          { timeout: 1000 }
+        );
+        if (dr?.code === 0 && dr.stdout?.trim()) tmpDir = dr.stdout.trim();
+      } catch (_) {}
+
+      if (isStale()) {
+        await cleanupTemps();
+        return;
+      }
+
+      const prefix = tmpDir ? `${tmpDir}/mx_pty_${stamp}` : `/tmp/mx_pty_${stamp}`;
+      const scriptFile = `${prefix}.sh`;
+      outFile = `${prefix}.out`;
+      errFile = `${prefix}.err`;
+      rcFile = `${prefix}.rc`;
+      const outFifo = `${prefix}.ofifo`;
+      const errFifo = `${prefix}.efifo`;
+      const outFifo2 = `${prefix}.ofifo2`;
+      const errFifo2 = `${prefix}.efifo2`;
+      allTmpFiles = [scriptFile, outFile, errFile, rcFile, `${rcFile}.tmp`, outFifo, errFifo, outFifo2, errFifo2];
+
+      let wr = null;
+      try {
+        wr = await exec(
+          "sh",
+          ["-c", 'umask 077; printf "%s\\n" "$2" > "$1"', "--", scriptFile, cmd],
+          { timeout: 2000 }
+        );
+      } catch (_) {
+        wr = null;
+      }
+      if (isStale() || wr?.code !== 0) {
+        await cleanupTemps();
+        if (this.alive && this.sessionId === launchSid && this.runPtyLaunchGen === launchGen && wr?.code !== 0) {
+          this.statusMsg = { err: true, text: "Failed to prepare interactive script" };
+          this.notifyAll(cx);
+        }
+        return;
+      }
+
+      // Hardened PTY wrapper: 0700 private dir, trap EXIT/TERM only (never kill capture FIFOs on Ctrl+C!),
+      // `tee -i` + `trap '' INT` inside reader subshells, checked `mkfifo`, SIGPIPE-safe 1 MiB / 32 KiB
+      // capture caps, atomic .rc publish, and command-position TUI detection BEFORE FIFO wrapping!
+      const wrapper = [
+        'S="$1"; O="$2"; E="$3"; R="$4"; IN="$5"; OF="$6"; EF="$7"; OF2="$8"; EF2="$9"',
+        'umask 077; : > "$O"; : > "$E"; rc=130; t1=""; t2=""; c1=""; c2=""',
+        'cleanup() { [ -n "$t1" ] && kill "$t1" 2>/dev/null || true; [ -n "$t2" ] && kill "$t2" 2>/dev/null || true; [ -n "$c1" ] && kill "$c1" 2>/dev/null || true; [ -n "$c2" ] && kill "$c2" 2>/dev/null || true; rm -f "$OF" "$EF" "$OF2" "$EF2" "$R.tmp"; }',
+        'trap cleanup EXIT TERM',
+        'is_tui=0',
+        'if grep -Ev \'^[[:space:]]*#\' "$S" | grep -Eq \'(^[[:space:]]*|[;&|][[:space:]]*)([A-Za-z_][A-Za-z0-9_]*=[^[:space:]]+[[:space:]]+)*(nvim|vim|vi|nano|hx|helix|emacs|less|more|man|htop|btop|top|lazygit|ranger|yazi|mc|ssh|tig|fzf|lf|nnn|ncdu)([[:space:]]|$)\'; then is_tui=1; fi',
+        'if [ "$is_tui" -eq 1 ]; then',
+        '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN"; rc=$?; else bash "$S"; rc=$?; fi',
+        'else',
+        '  mkfifo "$OF" "$EF" "$OF2" "$EF2" || exit 1',
+        '  ( trap \'\' INT; head -c 1048576 > "$O"; cat >/dev/null ) < "$OF2" & c1=$!',
+        '  ( trap \'\' INT; head -c 32768 > "$E"; cat >/dev/null ) < "$EF2" & c2=$!',
+        '  ( trap \'\' INT; tee -i "$OF2" < "$OF" ) & t1=$!',
+        '  ( trap \'\' INT; tee -i "$EF2" < "$EF" >&2 ) & t2=$!',
+        '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN" > "$OF" 2> "$EF"; rc=$?; else bash "$S" > "$OF" 2> "$EF"; rc=$?; fi',
+        '  wait "$t1" "$t2" "$c1" "$c2" 2>/dev/null || true',
+        'fi',
+        'printf "%d" "$rc" > "$R.tmp" && mv -f "$R.tmp" "$R"',
+      ].join("\n");
+
+      try {
+        const sp = await hc([
+          "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json",
+          "--cwd", cwd, "--",
+          "bash", "-c", wrapper, "--", scriptFile, outFile, errFile, rcFile, stdinFile, outFifo, errFifo, outFifo2, errFifo2,
+        ]);
+        const parsed = safeJson(typeof sp === "string" ? sp : sp?.stdout);
+        tid = (parsed?.address || parsed?.id) ? String(parsed.address || parsed.id) : null;
+      } catch (_) {}
+
+      if (isStale()) {
+        if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
+        await cleanupTemps();
+        return;
+      }
+
+      if (!tid) {
+        await cleanupTemps();
+        this.statusMsg = { err: true, text: "Failed to launch interactive terminal" };
+        this.notifyAll(cx);
+        return;
+      }
+
+      rp = {
+        tid,
+        prefix,
+        tmpDir,
+        sessionId: launchSid,
+        cmd,
+        cwd,
+        title: String(opts?.title || "Interactive Run"),
+        isStep: Boolean(opts?.isStep),
+        nodeId: opts?.nodeId ?? null,
+        continueAfter: Boolean(opts?.continueAfter),
+        ownerTab: String(this.openReq?.tab || this.activeHerdrTabId() || ""),
+        overlayId: null,
+        hiddenByTab: false,
+        closed: false,
+        stopped: false,
+        startedAt: Date.now(),
+      };
+      this.runPty = rp;
+      launched = true;
+    } finally {
+      this.runPtyLaunching = false;
+      if (!launched) {
+        if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
+        await cleanupTemps();
+      }
+    }
+
     try {
       rp.overlayId = this.openRunPtyOverlay(rp);
     } catch (_) {}
@@ -454,9 +505,7 @@ export const runPtyMethods = {
         }
       }
 
-      try {
-        await exec("rm", ["-f", ...allTmpFiles], { timeout: 800 });
-      } catch (_) {}
+      await cleanupTemps();
 
       if (this.alive && this.sessionId === launchSid) {
         const curTab = this.activeHerdrTabId();

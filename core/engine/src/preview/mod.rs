@@ -72,9 +72,10 @@ pub(super) fn aggregate_out_sources(
     let mut seen_err_nodes: HashSet<u32> = HashSet::new();
     // If a node already has an explicit wire to `OUT.stderr`, don't also copy its `stderr_head`
     // passively when processing its `OUT.stdout` wire.
+    let mut explicit_exit_failed: Option<bool> = None;
     let explicit_stderr_nodes: HashSet<u32> = sources
         .iter()
-        .filter(|s| s.to_port == "stderr")
+        .filter(|s| s.to_port == "stderr" && (s.is_stderr_wire || s.from_port == "stderr"))
         .map(|s| s.from_node)
         .collect();
 
@@ -82,11 +83,12 @@ pub(super) fn aggregate_out_sources(
         if let Some(c) = s.exit_code {
             if s.to_port == "exit" {
                 explicit_exit_code = Some(c);
+                explicit_exit_failed = Some(s.exit_failed);
             } else if fallback_code.is_none() || c != 0 {
                 fallback_code = Some(c);
             }
         }
-        if s.exit_failed {
+        if s.to_port != "exit" && s.exit_failed {
             any_failed = true;
         }
         if seen_ms_nodes.insert(s.from_node) {
@@ -125,17 +127,36 @@ pub(super) fn aggregate_out_sources(
         }
     }
     combined_err.truncate(MAX_STDERR_HEAD_LINES);
+    let final_failed = explicit_exit_failed.unwrap_or(any_failed);
     (
         combined_out,
         combined_err,
         explicit_exit_code.or(fallback_code),
-        any_failed,
+        final_failed,
         total_ms,
     )
 }
 
+/// Shared signal-mode resolver for `Tap` across both live preview and step-debugger overlays.
+/// Explicit wire roles/ports (`status`, `stderr`, `value`) take precedence over inheriting an upstream Tap's mode!
+pub(super) fn resolve_tap_mode(iw: &crate::graph::GraphWire, prev_tap_mode: Option<&'static str>) -> &'static str {
+    if matches!(iw.role, crate::protocol::WireRole::TriggerOk | crate::protocol::WireRole::TriggerFail)
+        || iw.from_port == "status"
+    {
+        "status"
+    } else if iw.role == crate::protocol::WireRole::Stderr || iw.from_port == "stderr" {
+        "stderr"
+    } else if iw.role == crate::protocol::WireRole::Capture || iw.role == crate::protocol::WireRole::List {
+        "value"
+    } else if let Some(pm) = prev_tap_mode {
+        pm
+    } else {
+        "stream"
+    }
+}
+
 /// Shared 4-mode `Tap` scope renderer (`stderr`, `status`, `value`, `stream`) for both live preview
-/// and step-debugger overlays.
+/// and step-debugger overlays (accepting optional upstream line/byte totals so >250-line step scopes aren't truncated).
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_tap_scope(
     mode: &str,
@@ -149,6 +170,8 @@ pub(super) fn build_tap_scope(
     up_failed: bool,
     ms: Option<u64>,
     status_prefix: &str,
+    fallback_lines: Option<usize>,
+    fallback_bytes: Option<usize>,
 ) -> NodeScope {
     match mode {
         "stderr" => {
@@ -222,8 +245,16 @@ pub(super) fn build_tap_scope(
             } else {
                 head_lines(in_bytes, MAX_SCOPE_HEAD_LINES)
             };
-            let lines = raw_head.len();
-            let out_b = in_bytes.len();
+            let lines = if !in_bytes.is_empty() {
+                raw_head.len()
+            } else {
+                fallback_lines.unwrap_or(raw_head.len())
+            };
+            let out_b = if !in_bytes.is_empty() {
+                in_bytes.len()
+            } else {
+                fallback_bytes.unwrap_or_else(|| raw_head.iter().map(|s| s.len() + 1).sum())
+            };
             NodeScope {
                 in_lines: lines,
                 out_lines: lines,
@@ -249,8 +280,8 @@ pub(super) fn build_tap_scope(
                 )
             } else {
                 (
-                    out_head_fallback.len(),
-                    out_head_fallback.iter().map(|s| s.len() + 1).sum(),
+                    fallback_lines.unwrap_or(out_head_fallback.len()),
+                    fallback_bytes.unwrap_or_else(|| out_head_fallback.iter().map(|s| s.len() + 1).sum()),
                     out_head_fallback.to_vec(),
                 )
             };

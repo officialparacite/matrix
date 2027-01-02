@@ -54,6 +54,9 @@ export const textEditMethods = {
   },
 
   beginTextEdit(spec, cx) {
+    if (this.catEdit) {
+      this.cancelCatEdit(cx, true);
+    }
     if (this.textEdit) {
       this.commitActiveTextEdit(cx, true);
     }
@@ -215,6 +218,8 @@ export const textEditMethods = {
       const prev = this.textEdit;
       this.textEdit = null;
       this.retireTextEdit(prev, cx);
+    } else if (this.textEdit?.kind === "field") {
+      this.commitActiveTextEdit(cx, true);
     }
     const name = this.saveNodeNameDraft || "my-node";
     this.focusSelf(cx);
@@ -399,7 +404,7 @@ export const textEditMethods = {
       if (key === "f") {
         this.fitView();
         try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-        if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
+        this.notifyWorldOverlays(cx);
         cx.notify();
         return;
       }

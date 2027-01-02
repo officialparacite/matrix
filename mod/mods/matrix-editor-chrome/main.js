@@ -3,7 +3,7 @@
 // for Matrix's multi-instance embedded Neovim AND interactive PTY Run floating windows.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { props, shared, setShared, run, closeOverlay, spaces, settings as hostSettings } from "herdr";
+import { props, shared, setShared, run, hc, closeOverlay, spaces, settings as hostSettings } from "herdr";
 
 const NVIM_STATE_KEY = "matrix.nvim.state";
 const RUN_PTY_STATE_KEY = "matrix.runpty.state";
@@ -27,7 +27,12 @@ const AMBER = "#ffb547";
 const RED = "#ff6b6b";
 
 function alpha(hex, a) {
-  const s = String(hex || CYAN).slice(0, 7);
+  let s = String(hex || CYAN).trim();
+  if (/^#[0-9a-fA-F]{3}$/.test(s)) {
+    s = `#${s[1]}${s[1]}${s[2]}${s[2]}${s[3]}${s[3]}`;
+  } else {
+    s = s.slice(0, 7);
+  }
   const v = Math.round(Math.max(0, Math.min(1, a)) * 255).toString(16).padStart(2, "0");
   return s + v;
 }
@@ -91,7 +96,7 @@ function sendMatrixAction(payload, st = null, allowCrossTab = false) {
       const now = Date.now();
       const cur = shared("matrix.chrome.req");
       const list = Array.isArray(cur)
-        ? cur.filter(x => x && (now - Number(x.at || 0)) < 5000).slice(-15)
+        ? cur.filter(x => x && (now - Number(x.at || 0)) < 15000).slice(-15)
         : [];
       list.push({ at: now, payload });
       setShared("matrix.chrome.req", list);
@@ -262,8 +267,9 @@ export default class MatrixEditorChrome extends View {
             cx.stop_propagation();
             // Never gate Stop on active tab — MatrixView must kill the live PTY process cleanly!
             const sent = sendMatrixAction({ action: "run_pty", op: "stop" }, st, true);
-            if (!sent && st.overlayId) {
-              try { closeOverlay(st.overlayId); } catch (_) {}
+            if (!sent) {
+              if (st.tid) { try { hc(["kill", st.tid]).catch(() => {}); } catch (_) {} }
+              if (st.overlayId) { try { closeOverlay(st.overlayId); } catch (_) {} }
             }
           })
           .child("■ Stop")
@@ -422,6 +428,7 @@ export default class MatrixEditorChrome extends View {
                 // Never gate Close on active tab — MatrixView must clean up the live nvim process!
                 const sent = sendMatrixAction({ action: "nvim_editor", op: "close", editorId: edId }, st, true);
                 if (!sent) {
+                  if (st.tid) { try { hc(["kill", st.tid]).catch(() => {}); } catch (_) {} }
                   try { if (st.overlayId) closeOverlay(st.overlayId); } catch (_) {}
                 }
               }
@@ -437,7 +444,6 @@ export default class MatrixEditorChrome extends View {
     const confirmClose = Boolean(st.confirmClose);
 
     if (confirmClose) {
-      if (this.resizing) this.resizing = null;
       const btn = (id, label, col, bgA, onClick) =>
         div()
           .id(id)

@@ -100,7 +100,6 @@ export class PaletteView extends View {
     const totalContentW = totalItems > 0 ? cursorX - CARD_GAP + 10 : 0;
     const maxScrollX = Math.max(0, totalContentW - Math.max(200, this.shelfW));
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
-    if (h.paletteScrollX !== scrollX) h.setPaletteScrollX(scrollX);
 
     // Slim top search bar ("Search nodes") + signal legend
     const searchDisplay = h.paletteQuery || "Search nodes";
@@ -529,8 +528,8 @@ export class PaletteView extends View {
         const dy = Number(ev?.delta?.y ?? 0);
         const raw = Math.abs(dx) > Math.abs(dy) ? -dx : -dy;
         if (raw === 0 || maxScrollX <= 0) return;
-        const step = Math.abs(raw) < 6 ? raw * 52 : raw * 1.4;
-        h.setPaletteScrollX(clamp((h.paletteScrollX || 0) + step, 0, maxScrollX), cx);
+        const step = Math.abs(raw) < 6 ? raw * 52 : (raw * 1.4) / uiZoom();
+        h.setPaletteScrollX(clamp(scrollX + step, 0, maxScrollX), cx);
       });
 
     if (totalItems === 0) {

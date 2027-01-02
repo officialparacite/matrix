@@ -111,6 +111,35 @@ pub(super) fn write_atomic_file(dir: &Path, name: &str, content: &str, executabl
     Ok(target)
 }
 
+fn ensure_safe_bundle_dir(bdir: &Path, expected_id: &str) -> Result<(), String> {
+    if let Ok(meta) = std::fs::symlink_metadata(bdir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("refusing to overwrite unsafe path {}", bdir.display()));
+        }
+        let existing_kdl = bdir.join("node.kdl");
+        if is_regular_file_no_symlink(&existing_kdl) {
+            if let Ok(prev_raw) = read_regular_file_bounded(&existing_kdl, 64 * 1024) {
+                match parse_kdl_node_spec(&prev_raw) {
+                    Ok(prev_spec) if canonical_node_type(&prev_spec.id) != expected_id => {
+                        return Err(format!(
+                            "folder '{}' already contains a different node '{}'",
+                            expected_id, prev_spec.id
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "folder '{}' contains an unparseable bundle — fix or delete it first",
+                            expected_id
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Save a self-contained directory-per-node bundle (`node.kdl` + `run.sh` + auto `.matrix_env.sh` + optional `README.md`).
 /// Validates `node.kdl` (exact `line:col`) and `run.sh` (`shfmt`) BEFORE touching disk so invalid edits never break existing nodes.
 pub fn write_user_node_bundle(
@@ -136,9 +165,13 @@ pub fn write_user_node_bundle(
         return Err(format!("'{}' is a reserved internal node name", spec.id));
     }
     // Enforce category locks: block saving new/custom nodes into locked categories
-    // (factory overrides of an existing built-in node staying in its factory category remain allowed).
-    let is_factory = is_factory_node_id(&spec.id);
-    if !is_factory && is_category_locked_in(&store, &spec.family) {
+    // (factory overrides of an existing built-in node staying in its OWN factory category remain allowed).
+    let factory_default_family = super::factory_registered_nodes()
+        .iter()
+        .find(|r| r.spec.id == spec.id)
+        .map(|r| r.spec.family.as_str());
+    let staying_in_own_factory_cat = factory_default_family == Some(spec.family.as_str());
+    if !staying_in_own_factory_cat && is_category_locked_in(&store, &spec.family) {
         return Err(format!(
             "Category '{}' is locked — unlock it before saving custom nodes there",
             spec.family
@@ -146,31 +179,7 @@ pub fn write_user_node_bundle(
     }
 
     let bdir = root.join(&spec.id);
-    if let Ok(meta) = std::fs::symlink_metadata(&bdir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!("refusing to overwrite unsafe path {}", bdir.display()));
-        }
-        let existing_kdl = bdir.join("node.kdl");
-        if is_regular_file_no_symlink(&existing_kdl) {
-            if let Ok(prev_raw) = read_regular_file_bounded(&existing_kdl, 64 * 1024) {
-                match parse_kdl_node_spec(&prev_raw) {
-                    Ok(prev_spec) if canonical_node_type(&prev_spec.id) != spec.id => {
-                        return Err(format!(
-                            "folder '{}' already contains a different node '{}'",
-                            spec.id, prev_spec.id
-                        ));
-                    }
-                    Err(_) => {
-                        return Err(format!(
-                            "folder '{}' contains an unparseable bundle — fix or delete it first",
-                            spec.id
-                        ));
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
+    ensure_safe_bundle_dir(&bdir, &spec.id)?;
 
     let declared_fields: HashSet<String> =
         spec.ui.controls.iter().map(|c| c.field.clone()).collect();
@@ -211,7 +220,10 @@ pub fn write_user_node_bundle(
     let env_stub = render_matrix_env_stub(&spec);
     write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false)?;
     if let Some(md) = readme_raw {
-        if !md.trim().is_empty() && md.len() <= 64 * 1024 {
+        if md.len() > 64 * 1024 {
+            return Err("README.md exceeds 64 KiB limit".to_string());
+        }
+        if !md.trim().is_empty() {
             write_atomic_file(&bdir, "README.md", md, false)?;
         }
     }
@@ -388,22 +400,24 @@ pub fn move_node_to_category(
     }
 
     let updated_kdl = rewrite_kdl_family(&item.source, &dst_cat)?;
-    let bdir = if let Some(existing) = &item.bundle_dir {
-        existing.clone()
+    let (bdir, created_for_factory) = if let Some(existing) = &item.bundle_dir {
+        ensure_safe_bundle_dir(existing, &item.spec.id)?;
+        (existing.clone(), false)
     } else {
         let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
         let d = root.join(&item.spec.id);
+        ensure_safe_bundle_dir(&d, &item.spec.id)?;
         std::fs::create_dir_all(&d).map_err(|e| format!("mkdir failed: {e}"))?;
-        d
+        (d, true)
     };
     write_atomic_file(&bdir, "node.kdl", &updated_kdl, false)?;
-    if !bdir.join("run.sh").is_file() {
+    if created_for_factory || !is_regular_file_no_symlink(&bdir.join("run.sh")) {
         write_atomic_file(&bdir, "run.sh", &item.run_sh, true)?;
     }
-    if !bdir.join("README.md").is_file() {
+    if created_for_factory || !is_regular_file_no_symlink(&bdir.join("README.md")) {
         write_atomic_file(&bdir, "README.md", &item.readme_md, false)?;
     }
-    if !bdir.join(".matrix_env.sh").is_file() {
+    if created_for_factory || !is_regular_file_no_symlink(&bdir.join(".matrix_env.sh")) {
         let env_stub = render_matrix_env_stub(&item.spec);
         let _ = write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false);
     }
@@ -523,7 +537,6 @@ pub fn materialize_node_bundle_with_reg(
             idx += 1;
         }
         let d = root.join(&s);
-        std::fs::create_dir_all(&d).map_err(|e| format!("failed to create node folder: {e}"))?;
         (s, d)
     };
 
@@ -564,16 +577,19 @@ pub fn materialize_node_bundle_with_reg(
             .unwrap_or_else(|| crate::kdl_nodes::STARTER_README_MD.to_string())
     };
 
-    if has_nonempty_kdl || !bdir.join("node.kdl").is_file() {
+    ensure_safe_bundle_dir(&bdir, &slug)?;
+    std::fs::create_dir_all(&bdir).map_err(|e| format!("failed to create node folder: {e}"))?;
+
+    if has_nonempty_kdl || !is_regular_file_no_symlink(&bdir.join("node.kdl")) {
         write_atomic_file(&bdir, "node.kdl", &kdl_text, false)?;
     }
-    if has_nonempty_sh || !bdir.join("run.sh").is_file() {
+    if has_nonempty_sh || !is_regular_file_no_symlink(&bdir.join("run.sh")) {
         write_atomic_file(&bdir, "run.sh", &sh_text, true)?;
     }
-    if has_nonempty_md || !bdir.join("README.md").is_file() {
+    if has_nonempty_md || !is_regular_file_no_symlink(&bdir.join("README.md")) {
         write_atomic_file(&bdir, "README.md", &md_text, false)?;
     }
-    let env_spec = parse_kdl_node_spec(&kdl_text)
+    let env_spec = parse_and_validate_spec(&kdl_text)
         .ok()
         .or_else(|| item.map(|it| it.spec.clone()));
     if let Some(ref sp) = env_spec {

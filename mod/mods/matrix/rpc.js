@@ -55,7 +55,20 @@ export const rpcMethods = {
 
   appendExtraFlag(node, flag, cx) {
     if (!node || !flag) return;
-    const cur = String(node.extra_flags || "").trim();
+    // If the user is actively typing in `extra_flags`, read the live input, replace any trailing
+    // incomplete `-...` token with `flag`, and cancel `textEdit` BEFORE dispatching so the 90ms blur never overwrites!
+    let cur = String(node.extra_flags || "").trim();
+    if (this.textEdit?.kind === "field" && this.textEdit.nodeId === node.id && this.textEdit.field === "extra_flags") {
+      let liveVal = this.textEdit.value || "";
+      try { if (this.textEdit.state) liveVal = this.textEdit.state.value(); } catch (_) {}
+      cur = String(liveVal || "").trim();
+      const toks = cur ? cur.split(/\s+/) : [];
+      if (toks.length > 0 && toks[toks.length - 1].startsWith("-") && toks[toks.length - 1] !== flag) {
+        toks.pop();
+        cur = toks.join(" ");
+      }
+      this.cancelActiveTextEdit(cx, true);
+    }
     const parts = cur ? cur.split(/\s+/) : [];
     if (parts.includes(flag)) return;
     const next = cur ? `${cur} ${flag}` : flag;
@@ -80,33 +93,7 @@ export const rpcMethods = {
           ? `blk-${req.terminal || "t"}-${req.blockId || "0"}`
           : `scratch-${req.tab || "main"}`;
     this.sessionId = sid;
-    this.sel = { nodeIds: [], wireIds: [] };
-    this.drag = null;
-    this.closeQuickAdd(cx, true);
-    this.cancelCatEdit(cx, true);
-    this.catMenu = null;
-    this.palNodeMenu = null;
-    this.dragHoverCat = null;
-    this.deleteModal = null;
-    this.closeModal = null;
-    this.openedRev = 0;
-    this.cancelActiveTextEdit(cx, true);
-    this.guardConfirm = false;
-    this.runHereConfirm = false;
-    this.scrollInspectorTo(0);
-    this.liveOutScroll = 0;
-    this.stdinScroll = 0;
-    this.stderrScroll = 0;
-    this.liveOutTab = "output";
-    this.scopeScroll = {};
-    this.tapOpts = {};
-    this.clearPinnedWires(cx, true);
-    this.closeAllFloatingEditors(cx, true);
-    this.stopRunPtySync();
-    this.externalFileDrag = null;
-    this.pathSuggestions = [];
-    this.lastPulseDataRev = 0;
-    this.statusMsg = null;
+    this.resetUiState(cx);
     // Resolve any pending awaiters from a previous session cleanly as null before switching sessions
     for (let i = 0; i < this.cmdQueue.length; i++) {
       try { this.cmdQueue[i]?.resolve?.(null); } catch (_) {}
@@ -141,29 +128,34 @@ export const rpcMethods = {
       return;
     }
     const sid = this.sessionId || "scratch";
-    // Coalesce consecutive queued `set_field` updates for the same (node_id, field)
-    if (cmdObj?.op === "set_field" && !resolve && !onDone && this.cmdQueue.length > 0) {
+    // Coalesce consecutive queued non-structural updates (`set_field`, `move_node`, `resize_node`, `move_nodes`)
+    if (!resolve && !onDone && this.cmdQueue.length > 0) {
       const last = this.cmdQueue[this.cmdQueue.length - 1];
-      if (
-        last &&
-        !last.resolve &&
-        !last.onDone &&
-        last.sid === sid &&
-        last.cmdObj?.op === "set_field" &&
-        last.cmdObj.node_id === cmdObj.node_id &&
-        last.cmdObj.field === cmdObj.field
-      ) {
-        last.cmdObj = cmdObj;
-        return;
+      if (last && !last.resolve && !last.onDone && last.sid === sid && last.cmdObj?.op === cmdObj?.op) {
+        if (
+          (cmdObj?.op === "set_field" && last.cmdObj.node_id === cmdObj.node_id && last.cmdObj.field === cmdObj.field)
+          || ((cmdObj?.op === "move_node" || cmdObj?.op === "resize_node") && last.cmdObj.node_id === cmdObj.node_id)
+          || cmdObj?.op === "move_nodes"
+        ) {
+          last.cmdObj = cmdObj;
+          return;
+        }
       }
     }
     if (this.cmdQueue.length >= MAX_CMD_QUEUE) {
-      // Drop oldest non-structural (move/resize/set_field) entry first so structural ops aren't lost
+      // Never evict `open_session` or awaited ops if any coalescable op exists; drop newest non-structural op if full
       const dropIdx = this.cmdQueue.findIndex(
-        it => !it.resolve && (it.cmdObj?.op === "set_field" || it.cmdObj?.op === "move_node" || it.cmdObj?.op === "resize_node")
+        it => !it.resolve && (it.cmdObj?.op === "set_field" || it.cmdObj?.op === "move_node" || it.cmdObj?.op === "resize_node" || it.cmdObj?.op === "move_nodes")
       );
-      const evicted = this.cmdQueue.splice(dropIdx >= 0 ? dropIdx : 0, 1)[0];
-      try { evicted?.resolve?.(null); } catch (_) {}
+      if (dropIdx >= 0) {
+        this.cmdQueue.splice(dropIdx, 1);
+      } else if (!resolve && (cmdObj?.op === "set_field" || cmdObj?.op === "move_node" || cmdObj?.op === "resize_node" || cmdObj?.op === "move_nodes")) {
+        return;
+      } else {
+        const nonOpenIdx = this.cmdQueue.findIndex(it => it.cmdObj?.op !== "open_session");
+        const evicted = this.cmdQueue.splice(nonOpenIdx >= 0 ? nonOpenIdx : 0, 1)[0];
+        try { evicted?.resolve?.(null); } catch (_) {}
+      }
     }
     this.cmdQueue.push({ cmdObj, sid, onDone, resolve });
     if (this.cmdRunning) return;
@@ -265,14 +257,14 @@ export const rpcMethods = {
           const elapsed = Date.now() - this.pulseStartMs;
           if (elapsed >= 220) break;
           this.pulsePhase = clamp(elapsed / 220, 0.04, 1.0);
-          try { if (this.canvas) c.notify(this.canvas); } catch (_) {}
+          try { if (this.overlay) c.notify(this.overlay); } catch (_) {}
           await c.sleep(20);
         }
       } finally {
         this.pulsePhase = 0;
         this.pulseRunning = false;
         if (this.alive) {
-          try { if (this.canvas) c.notify(this.canvas); } catch (_) {}
+          try { if (this.overlay) c.notify(this.overlay); } catch (_) {}
         }
       }
     });
@@ -281,6 +273,10 @@ export const rpcMethods = {
   applyGraphView(view, cx = null) {
     const prevDataRev = this.graph?.data_rev ?? this.graph?.rev ?? 0;
     const nextDataRev = view?.data_rev ?? view?.rev ?? 0;
+    const nodeById = new Map();
+    const rawNodes = view?.nodes || [];
+    for (let i = 0; i < rawNodes.length; i++) nodeById.set(rawNodes[i].id, rawNodes[i]);
+    if (view && typeof view === "object") view._nodeById = nodeById;
     this.graph = view;
     this.guardConfirm = false;
     const liveNodes = new Set((view.nodes || []).map(n => n.id));

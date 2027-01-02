@@ -386,7 +386,8 @@ export const inspectorControlMethods = {
 
     const end = Math.min(total, curS + visibleRows);
     const wrapOn = Boolean(h.inspOutWrap);
-    const copiedFresh = Boolean(h.inspOutCopiedAt && Date.now() - h.inspOutCopiedAt < 1200);
+    const copiedAt = h.inspOutCopiedAt?.[scrollKey] || 0;
+    const copiedFresh = Boolean(copiedAt && Date.now() - copiedAt < 1200);
     const box = v_flex()
       .id(`mx-scope-box-${scrollKey}`)
       .relative()
@@ -453,7 +454,7 @@ export const inspectorControlMethods = {
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
                     cx.stop_propagation();
-                    h.copyLinesToClipboard(lines, stamp => h.setInspOutCopiedAt(stamp), cx, `insp:${scrollKey}`);
+                    h.copyLinesToClipboard(lines, stamp => h.setInspOutCopiedAt(stamp, scrollKey), cx, `insp:${scrollKey}`);
                   })
                   .child(copiedFresh ? "✓" : "Copy")
               )

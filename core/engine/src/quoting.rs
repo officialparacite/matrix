@@ -170,10 +170,39 @@ pub(crate) fn sanitize_session_stem(session_id: &str) -> String {
     format!("{prefix}-{hash:08x}")
 }
 
-/// Raw quote-aware POSIX/Bash tokenizer returning `(unquoted_token, was_quoted)` pairs.
-/// Handles single quotes, double quotes, and backslash escapes; allows `\t` as whitespace;
-/// rejects other control chars, unclosed quotes, >32 tokens, and unquoted shell operators.
-pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>, String> {
+/// Read a regular UTF-8 file up to `max_bytes` safely (rejecting FIFOs, devices, and oversized files).
+pub fn read_file_bounded_utf8(path: &Path, max_bytes: usize) -> Result<String, String> {
+    use std::io::Read;
+    let meta = std::fs::metadata(path).map_err(|e| format!("failed to stat {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("refusing to read non-regular file {}", path.display()));
+    }
+    if meta.len() > max_bytes as u64 {
+        return Err(format!(
+            "file {} exceeds {} KiB limit",
+            path.display(),
+            max_bytes / 1024
+        ));
+    }
+    let f = std::fs::File::open(path).map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut buf = Vec::with_capacity((meta.len() as usize).min(max_bytes));
+    f.take((max_bytes + 1) as u64)
+        .read_to_end(&mut buf)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    if buf.len() > max_bytes {
+        return Err(format!(
+            "file {} exceeds {} KiB limit",
+            path.display(),
+            max_bytes / 1024
+        ));
+    }
+    String::from_utf8(buf).map_err(|e| format!("{} is not valid UTF-8: {e}", path.display()))
+}
+
+/// Raw quote-aware POSIX/Bash tokenizer returning per-token `(segment, was_quoted)` lists.
+/// Preserves mixed quoting inside a single token (e.g. `'my logs'/*.log` -> `[("my logs", true), ("/*.log", false)]`)
+/// so glob expansion works on unquoted portions while quoted portions stay literal.
+pub(crate) fn split_shell_token_segments(raw: &str) -> Result<Vec<Vec<(String, bool)>>, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(Vec::new());
@@ -184,7 +213,7 @@ pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len();
     let mut i = 0;
-    let mut tokens: Vec<(String, bool)> = Vec::new();
+    let mut tokens: Vec<Vec<(String, bool)>> = Vec::new();
     while i < len {
         while i < len && chars[i].is_whitespace() {
             i += 1;
@@ -192,57 +221,77 @@ pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>
         if i >= len {
             break;
         }
-        let mut tok = String::new();
+        let mut segs: Vec<(String, bool)> = Vec::new();
         let mut had_token = false;
-        let mut was_quoted = false;
+        let push_seg = |segs: &mut Vec<(String, bool)>, ch: char, quoted: bool| {
+            if let Some((last, q)) = segs.last_mut() {
+                if *q == quoted {
+                    last.push(ch);
+                    return;
+                }
+            }
+            let mut s = String::new();
+            s.push(ch);
+            segs.push((s, quoted));
+        };
         while i < len && !chars[i].is_whitespace() {
             let ch = chars[i];
             match ch {
                 '\'' => {
                     had_token = true;
-                    was_quoted = true;
                     i += 1;
                     let mut closed = false;
+                    let start_seg_len = segs.len();
+                    let mut had_chars = false;
                     while i < len {
                         if chars[i] == '\'' {
                             i += 1;
                             closed = true;
                             break;
                         }
-                        tok.push(chars[i]);
+                        push_seg(&mut segs, chars[i], true);
+                        had_chars = true;
                         i += 1;
                     }
                     if !closed {
                         return Err("unclosed single quote in extra flags".into());
                     }
+                    if !had_chars && segs.len() == start_seg_len {
+                        segs.push((String::new(), true));
+                    }
                 }
                 '"' => {
                     had_token = true;
-                    was_quoted = true;
                     i += 1;
                     let mut closed = false;
+                    let start_seg_len = segs.len();
+                    let mut had_chars = false;
                     while i < len {
                         if chars[i] == '\\' && i + 1 < len && matches!(chars[i + 1], '"' | '\\' | '$' | '`') {
-                            tok.push(chars[i + 1]);
+                            push_seg(&mut segs, chars[i + 1], true);
+                            had_chars = true;
                             i += 2;
                         } else if chars[i] == '"' {
                             i += 1;
                             closed = true;
                             break;
                         } else {
-                            tok.push(chars[i]);
+                            push_seg(&mut segs, chars[i], true);
+                            had_chars = true;
                             i += 1;
                         }
                     }
                     if !closed {
                         return Err("unclosed double quote in extra flags".into());
                     }
+                    if !had_chars && segs.len() == start_seg_len {
+                        segs.push((String::new(), true));
+                    }
                 }
                 '\\' => {
                     had_token = true;
-                    was_quoted = true;
                     if i + 1 < len {
-                        tok.push(chars[i + 1]);
+                        push_seg(&mut segs, chars[i + 1], true);
                         i += 2;
                     } else {
                         return Err("trailing backslash in extra flags".into());
@@ -256,7 +305,7 @@ pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>
                 }
                 _ => {
                     had_token = true;
-                    tok.push(ch);
+                    push_seg(&mut segs, ch, false);
                     i += 1;
                 }
             }
@@ -265,10 +314,25 @@ pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>
             if tokens.len() >= 32 {
                 return Err("too many tokens (max 32)".into());
             }
-            tokens.push((tok, was_quoted));
+            tokens.push(segs);
         }
     }
     Ok(tokens)
+}
+
+/// Raw quote-aware POSIX/Bash tokenizer returning `(unquoted_token, was_quoted)` pairs.
+/// Handles single quotes, double quotes, and backslash escapes; allows `\t` as whitespace;
+/// rejects other control chars, unclosed quotes, >32 tokens, and unquoted shell operators.
+pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>, String> {
+    let seg_tokens = split_shell_token_segments(raw)?;
+    Ok(seg_tokens
+        .into_iter()
+        .map(|segs| {
+            let any_q = segs.iter().any(|(_, q)| *q);
+            let joined: String = segs.into_iter().map(|(s, _)| s).collect();
+            (joined, any_q)
+        })
+        .collect())
 }
 
 /// Raw quote-aware POSIX/Bash tokenizer returning **unquoted** argument strings.
@@ -490,7 +554,10 @@ pub fn suggest_paths(cwd: &str, query: &str, limit: usize) -> Vec<crate::protoco
             continue;
         };
         let ep = entry.path();
-        let is_dir = ep.is_dir();
+        let is_dir = entry
+            .file_type()
+            .map(|ft| ft.is_dir() || (ft.is_symlink() && ep.is_dir()))
+            .unwrap_or_else(|_| ep.is_dir());
         if display_prefix.is_empty()
             && is_dir
             && subdirs.len() < 64
@@ -546,7 +613,10 @@ pub fn suggest_paths(cwd: &str, query: &str, limit: usize) -> Vec<crate::protoco
                 let rel = format!("{dname}/{sname}");
                 let low = rel.to_ascii_lowercase();
                 if low.contains(&needle) || is_subseq(&needle, &low) {
-                    let is_dir = se.path().is_dir();
+                    let is_dir = se
+                        .file_type()
+                        .map(|ft| ft.is_dir() || (ft.is_symlink() && se.path().is_dir()))
+                        .unwrap_or_else(|_| se.path().is_dir());
                     scored.push((
                         if low.contains(&needle) { 4 } else { 5 },
                         !is_dir,
@@ -582,8 +652,49 @@ fn is_subseq(needle: &str, hay: &str) -> bool {
 }
 
 /// Simple safe glob expansion counter (never runs shell / `$(...)`) for Read/For-each badges.
-/// Handles `dir/*.ext`, `src/*/*.rs`, `[0-9]*.log`, or single existing file paths.
+/// Handles multi-path / quoted lists (`a.log 'my file.log' 'my dir'/*.log`), `dir/*.ext`,
+/// `src/*/*.rs`, `[0-9]*.log`, or single existing file paths.
 pub(crate) fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {
+    let t = pattern.trim();
+    if t.is_empty() || t.contains("$(") || t.contains('`') || has_control_chars(t) {
+        return None;
+    }
+    if let Ok(toks) = split_shell_token_segments(t) {
+        if !toks.is_empty() {
+            let mut seen = std::collections::HashSet::new();
+            for segs in toks {
+                let has_unquoted_glob = segs.iter().any(|(s, q)| !*q && has_glob_meta(s));
+                let full: String = segs.iter().map(|(s, _)| s.as_str()).collect();
+                if full.is_empty() {
+                    continue;
+                }
+                if !has_unquoted_glob {
+                    let expanded = if let Some(rest) = full.strip_prefix("~/") {
+                        std::env::var("HOME")
+                            .ok()
+                            .filter(|h| !h.is_empty())
+                            .map(|h| format!("{h}/{rest}"))
+                            .unwrap_or_else(|| full.clone())
+                    } else {
+                        full.clone()
+                    };
+                    let p = if expanded.starts_with('/') {
+                        std::path::PathBuf::from(&expanded)
+                    } else {
+                        Path::new(cwd).join(&expanded)
+                    };
+                    if p.exists() {
+                        seen.insert(expanded);
+                    }
+                } else if let Some(ms) = walk_glob_matches(&full, cwd) {
+                    for m in ms {
+                        seen.insert(m);
+                    }
+                }
+            }
+            return Some(seen.len());
+        }
+    }
     walk_glob_matches(pattern, cwd).map(|m| m.len())
 }
 

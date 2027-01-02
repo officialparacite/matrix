@@ -145,10 +145,7 @@ export function findPortHighlightTarget(graph, cam, sx, sy, opts) {
  */
 export function findWireInsertTarget(graph, cam, px, py, excludeNodeId = null) {
   if (!graph || !Array.isArray(graph.wires)) return null;
-  const nodeById = new Map();
-  for (let i = 0; i < (graph.nodes || []).length; i++) {
-    nodeById.set(graph.nodes[i].id, graph.nodes[i]);
-  }
+  const nodeById = graph._nodeById || new Map((graph.nodes || []).map(n => [n.id, n]));
   let best = null;
   let bestDist = 28;
   for (let wi = 0; wi < graph.wires.length; wi++) {
@@ -323,8 +320,7 @@ export function computeDockTargetForEdge(graph, target, side, opts) {
   const bOuts = normalizePortList(dragPortsOut, true);
   const tIns = normalizePortList(target.ports_in || [], false);
   const tOuts = normalizePortList(target.ports_out || [], true);
-  const nodeById = new Map();
-  for (let i = 0; i < nodes.length; i++) nodeById.set(nodes[i].id, nodes[i]);
+  const nodeById = graph?._nodeById || new Map(nodes.map(n => [n.id, n]));
 
   const bHasAnyWire = excludeNodeId != null && wires.some(w => w.from_node === excludeNodeId || w.to_node === excludeNodeId);
   const facingAlreadyWired = excludeNodeId != null && (
@@ -519,10 +515,13 @@ export function classifyDropIntent(graph, cam, sx, sy, opts) {
   // 1. Single Port hit zone (compact port-sized bounding box — solves multi-port ambiguity!)
   if (hasPointer && autoWire) {
     const portRadius = clamp(Math.round(18 * z), 13, 22);
+    const portPad = portRadius + 18;
     let bestPort = null;
     for (let i = 0; i < nodes.length; i++) {
       const n = nodes[i];
       if (excludeNodeId != null && n.id === excludeNodeId) continue;
+      const r = nodeScreenRect(n, cam);
+      if (sx < r.x - portPad || sx > r.x + r.w + portPad || sy < r.y - portPad || sy > r.y + r.h + portPad) continue;
       // Check input ports (requires dragged node to have compatible output port)
       if (bOuts.length > 0 && (excludeNodeId == null || !isForbiddenPair(graph, excludeNodeId, n.id))) {
         const pins = n.ports_in || [];

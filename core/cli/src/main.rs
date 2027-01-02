@@ -98,7 +98,7 @@ fn run_cmd(args: &[String]) -> Result<String, String> {
     let json_raw = if let Some(j) = flags.get("--json") {
         j.clone()
     } else if let Some(path) = flags.get("--json-file") {
-        std::fs::read_to_string(path).map_err(|e| format!("read {path}: {e}"))?
+        matrix_engine::quoting::read_file_bounded_utf8(std::path::Path::new(path), 4 * 1024 * 1024)?
     } else {
         let mut s = String::new();
         std::io::stdin()
@@ -119,7 +119,8 @@ fn run_open(args: &[String]) -> Result<String, String> {
         .next()
         .ok_or("usage: matrix-core open [--collapsed] [--] FILE")?;
     let collapsed = bools.iter().any(|b| b == "--collapsed");
-    let raw_bash = std::fs::read_to_string(&file).map_err(|e| format!("failed to read {file}: {e}"))?;
+    let raw_bash =
+        matrix_engine::quoting::read_file_bounded_utf8(std::path::Path::new(&file), 4 * 1024 * 1024)?;
     let cwd = std::path::Path::new(&file)
         .parent()
         .and_then(|p| p.to_str())
@@ -142,21 +143,7 @@ fn run_open(args: &[String]) -> Result<String, String> {
                 node_id: None,
                 help: Some("Opened verbatim inside a Script node".into()),
             });
-            let mut g = matrix_engine::graph::GraphState::new();
-            g.original_source = Some(raw_bash.clone());
-            let mut fields = reg.default_fields("script");
-            fields.insert("code".into(), serde_json::Value::String(raw_bash.clone()));
-            let nid = g.alloc_node_id();
-            g.nodes.push(matrix_engine::graph::GraphNode {
-                id: nid,
-                node_type: "script".into(),
-                gx: 2,
-                gy: 2,
-                fields,
-                span: Some((0, raw_bash.len())),
-                ..Default::default()
-            });
-            g
+            matrix_engine::graph::GraphState::from_raw_script(&raw_bash, &reg)
         }
     };
     let mut sess = SessionData::new(

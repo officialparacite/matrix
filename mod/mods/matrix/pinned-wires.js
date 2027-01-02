@@ -36,10 +36,12 @@ export const pinnedWireMethods = {
       if (onFlash) onFlash(0);
       try { if (this.canvas) c.notify(this.canvas); } catch (_) {}
       try { if (this.inspector) c.notify(this.inspector); } catch (_) {}
+      this.notifyPinnedWiresOnly(c);
       this.notifyOverlayOnly(c);
     });
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+    this.notifyPinnedWiresOnly(cx);
     this.notifyOverlayOnly(cx);
   },
 
@@ -62,12 +64,43 @@ export const pinnedWireMethods = {
 
   clearPinnedWires(cx = null, quiet = false) {
     if (!this.pinnedWires || this.pinnedWires.size === 0) return;
+    let hadFocused = false;
     for (const st of this.pinnedWires.values()) {
+      if (st?.searchFocused) hadFocused = true;
       this.disposePinnedWireState(st, cx);
     }
     this.pinnedWires.clear();
     if (!quiet && cx) {
-      this.notifyOverlayOnly(cx);
+      if (hadFocused) this.focusSelf(cx);
+      this.notifyPinnedWiresOnly(cx);
+      this.notifyRoot(cx);
+    }
+  },
+
+  isPinnedWireOffscreen(st) {
+    if (!st || st.maximized) return false;
+    const w = Math.max(120, this.canvasSize.w || 960);
+    const hPx = Math.max(120, this.canvasSize.h || 520);
+    const z = this.camera.zoom || 1;
+    const monW = clamp(Math.round(st.w || 430), 340, Math.round(Math.max(1200, w - 16)));
+    const monH = clamp(Math.round(st.h || 290), 210, Math.round(Math.max(820, hPx - 16)));
+    const mx = Math.round((st.wx ?? 0) * z + this.camera.panX);
+    const my = Math.round((st.wy ?? 0) * z + this.camera.panY);
+    return mx + monW < 6 || mx > w - 6 || my + monH < 6 || my > hPx - 6;
+  },
+
+  blurOffscreenPinnedWireSearches(cx = null) {
+    if (!this.pinnedWires || this.pinnedWires.size === 0) return;
+    let blurredAny = false;
+    for (const st of this.pinnedWires.values()) {
+      if (st?.searchFocused && this.isPinnedWireOffscreen(st)) {
+        st.searchFocused = false;
+        try { st.searchState?.blur?.(); } catch (_) {}
+        blurredAny = true;
+      }
+    }
+    if (blurredAny && cx) {
+      this.focusSelf(cx);
       this.notifyRoot(cx);
     }
   },
@@ -141,7 +174,7 @@ export const pinnedWireMethods = {
     if (total === 0) return;
     st.activeMatch = ((st.activeMatch || 0) + delta + total * 1000) % total;
     this.scrollPinnedWireToActiveMatch(wireId);
-    this.notifyOverlayOnly(cx);
+    this.notifyPinnedWiresOnly(cx);
   },
 
   bringPinnedWireToFront(wireId, cx) {
@@ -151,7 +184,7 @@ export const pinnedWireMethods = {
     const st = this.pinnedWires.get(wireId);
     this.pinnedWires.delete(wireId);
     this.pinnedWires.set(wireId, st);
-    if (cx) this.notifyOverlayOnly(cx);
+    if (cx) this.notifyPinnedWiresOnly(cx);
   },
 
   focusPinnedWire(wireId, cx) {
@@ -167,7 +200,7 @@ export const pinnedWireMethods = {
     this.camera.panY = targetSy - Math.round(st.wy * z);
     this.bringPinnedWireToFront(wireId, cx);
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    this.notifyOverlayOnly(cx);
+    this.notifyWorldOverlays(cx);
     this.notifyRoot(cx);
   },
 
@@ -177,6 +210,8 @@ export const pinnedWireMethods = {
       const old = this.pinnedWires.get(wireId);
       this.pinnedWires.delete(wireId);
       this.disposePinnedWireState(old, cx);
+      if (old?.searchFocused && !this.activePinnedWireSearch()) this.focusSelf(cx);
+      this.notifyPinnedWiresOnly(cx);
       this.notifyOverlayOnly(cx);
       this.notifyRoot(cx);
       return;
@@ -187,6 +222,7 @@ export const pinnedWireMethods = {
         const old = this.pinnedWires.get(oldest);
         this.pinnedWires.delete(oldest);
         this.disposePinnedWireState(old, cx);
+        if (old?.searchFocused && !this.activePinnedWireSearch()) this.focusSelf(cx);
       }
     }
     if (!this.pinnedWires.has(wireId)) {
@@ -238,13 +274,13 @@ export const pinnedWireMethods = {
           if (!this.alive || st.closed) return;
           st.searchFocused = true;
           this.bringPinnedWireToFront(wireId, c);
-          this.notifyOverlayOnly(c);
+          this.notifyPinnedWiresOnly(c);
           this.notifyRoot(c);
         });
         searchState.on("blur", (_e, c) => {
           if (!this.alive || st.closed) return;
           st.searchFocused = false;
-          this.notifyOverlayOnly(c);
+          this.notifyPinnedWiresOnly(c);
           this.notifyRoot(c);
         });
         searchState.on("change", (_e, c) => {
@@ -254,7 +290,7 @@ export const pinnedWireMethods = {
           st.query = next;
           st.activeMatch = 0;
           this.scrollPinnedWireToActiveMatch(wireId);
-          this.notifyOverlayOnly(c);
+          this.notifyPinnedWiresOnly(c);
         });
         searchState.on("submit", (ev, c) => {
           if (!this.alive || st.closed) return;
@@ -265,6 +301,7 @@ export const pinnedWireMethods = {
     } else {
       this.bringPinnedWireToFront(wireId, cx);
     }
+    this.notifyPinnedWiresOnly(cx);
     this.notifyOverlayOnly(cx);
     this.notifyRoot(cx);
   },
@@ -273,6 +310,8 @@ export const pinnedWireMethods = {
     const old = this.pinnedWires?.get(wireId);
     if (this.pinnedWires?.delete?.(wireId)) {
       this.disposePinnedWireState(old, cx);
+      if (old?.searchFocused && !this.activePinnedWireSearch()) this.focusSelf(cx);
+      this.notifyPinnedWiresOnly(cx);
       this.notifyOverlayOnly(cx);
       this.notifyRoot(cx);
     }
@@ -282,7 +321,7 @@ export const pinnedWireMethods = {
     const st = this.pinnedWires?.get(wireId);
     if (!st) return;
     st.wrap = !st.wrap;
-    this.notifyOverlayOnly(cx);
+    this.notifyPinnedWiresOnly(cx);
   },
 
   togglePinnedWireFilter(wireId, cx) {
@@ -290,29 +329,30 @@ export const pinnedWireMethods = {
     if (!st) return;
     st.filterMode = !st.filterMode;
     this.scrollPinnedWireToActiveMatch(wireId);
-    this.notifyOverlayOnly(cx);
+    this.notifyPinnedWiresOnly(cx);
   },
 
   focusPinnedWireSearch(wireId, cx) {
     const st = this.pinnedWires?.get(wireId);
     if (!st) return;
     // Pan monitor into viewport if it is currently offscreen (so its Input mounts & receives focus!)
-    if (!st.maximized) {
-      const w = Math.max(120, this.canvasSize.w || 960);
-      const hPx = Math.max(120, this.canvasSize.h || 520);
-      const z = this.camera.zoom || 1;
-      const monW = clamp(Math.round(st.w || 430), 340, Math.round(Math.max(1200, w - 16)));
-      const monH = clamp(Math.round(st.h || 290), 210, Math.round(Math.max(820, hPx - 16)));
-      const mx = Math.round((st.wx ?? 0) * z + this.camera.panX);
-      const my = Math.round((st.wy ?? 0) * z + this.camera.panY);
-      if (mx + monW < 6 || mx > w - 6 || my + monH < 6 || my > hPx - 6) {
-        this.focusPinnedWire(wireId, cx);
-      }
+    const wasOffscreen = this.isPinnedWireOffscreen(st);
+    if (wasOffscreen) {
+      this.focusPinnedWire(wireId, cx);
     }
     this.bringPinnedWireToFront(wireId, cx);
     st.searchFocused = true;
     try { st.searchState?.focus?.(); } catch (_) {}
-    this.notifyOverlayOnly(cx);
+    if (wasOffscreen) {
+      try {
+        cx?.timer?.after?.(20, () => {
+          if (this.alive && !st.closed && st.searchFocused) {
+            try { st.searchState?.focus?.(); } catch (_) {}
+          }
+        });
+      } catch (_) {}
+    }
+    this.notifyPinnedWiresOnly(cx);
     this.notifyRoot(cx);
   },
 
@@ -323,14 +363,14 @@ export const pinnedWireMethods = {
       st.query = "";
       st.activeMatch = 0;
       try { st.searchState?.set_value?.(""); } catch (_) {}
-      this.notifyOverlayOnly(cx);
+      this.notifyPinnedWiresOnly(cx);
       return;
     }
     if (clearOnly) return;
     st.searchFocused = false;
     try { st.searchState?.blur?.(); } catch (_) {}
     this.focusSelf(cx);
-    this.notifyOverlayOnly(cx);
+    this.notifyPinnedWiresOnly(cx);
     this.notifyRoot(cx);
   },
 
@@ -351,7 +391,7 @@ export const pinnedWireMethods = {
       st.prevRect = { wx: st.wx, wy: st.wy, w: st.w, h: st.h };
       st.maximized = true;
     }
-    this.notifyOverlayOnly(cx);
+    this.notifyPinnedWiresOnly(cx);
   },
 
   startPinnedWireMove(wireId, ev, cx) {
@@ -397,7 +437,7 @@ export const pinnedWireMethods = {
       st.prevRect = null;
       st.w = 430;
       st.h = 290;
-      this.notifyOverlayOnly(cx);
+      this.notifyPinnedWiresOnly(cx);
       return;
     }
     if (edge === "br") st.lastCornerClickAt = now;

@@ -221,7 +221,6 @@ export class CanvasView extends View {
     const knifeHitSet = h.drag?.kind === "knife" ? new Set(h.drag.hitWireIds || []) : null;
     const hoveredWireId = h.hoverTarget?.kind === "wire" ? h.hoverTarget.wire?.id : null;
     const selWireSet = new Set(h.sel.wireIds || []);
-    const pulseT = h.pulsePhase || 0;
 
     const baseStrokeW = Math.max(1.1, 2.8 * z);
     const fgStrokeW = baseStrokeW + Math.max(0.6, 1.0 * z);
@@ -239,7 +238,6 @@ export class CanvasView extends View {
     const fgFills = new Map();
     const adapterPills = [];
     const flushBridges = [];
-    const pulseBeads = [];
 
     for (let i = 0; i < wires.length; i++) {
       const wire = wires[i];
@@ -377,35 +375,6 @@ export class CanvasView extends View {
         }
       }
 
-      if (pulseT > 0 && pulseT < 1 && wState === "active" && !mutedWire && !gatedWire && !isDimmed) {
-        const bp = flush
-          ? { x: p0.x + (p1.x - p0.x) * pulseT, y: p0.y + (p1.y - p0.y) * pulseT }
-          : bezierPointAndTangent(p0.x, p0.y, ctrl.c1x, ctrl.c1y, ctrl.c2x, ctrl.c2y, p1.x, p1.y, pulseT);
-        const beadR = Math.max(4, 7.5 * z);
-        pulseBeads.push(
-          div()
-            .absolute()
-            .left(Math.round(bp.x - beadR * 1.6))
-            .top(Math.round(bp.y - beadR * 1.6))
-            .w(Math.round(beadR * 3.2))
-            .h(Math.round(beadR * 3.2))
-            .rounded_full()
-            .bg(alpha(baseColor, 0.35))
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(
-              div()
-                .w(Math.round(beadR * 1.5))
-                .h(Math.round(beadR * 1.5))
-                .rounded_full()
-                .bg(WHITE)
-                .border(Math.max(1, 1.5 * z))
-                .border_color(baseColor)
-            )
-        );
-      }
-
       if (wire.adapter_label && z >= 0.44 && !isDimmed) {
         const bp = flush
           ? { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 - 10 * z }
@@ -459,7 +428,6 @@ export class CanvasView extends View {
       if (p) out.push(window.paint_path(p, color).absolute().left(0).top(0).w(w).h(hPx));
     }
     for (let i = 0; i < flushBridges.length; i++) out.push(flushBridges[i]);
-    for (let i = 0; i < pulseBeads.length; i++) out.push(pulseBeads[i]);
     for (let i = 0; i < adapterPills.length; i++) out.push(adapterPills[i]);
 
     if (spotlight.portKeys && spotlight.portKeys.size > 0) {

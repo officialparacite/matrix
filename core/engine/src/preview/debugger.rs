@@ -82,38 +82,41 @@ pub fn compute_step_order(graph: &GraphState, reg: &NodeRegistry) -> Vec<u32> {
         }
     }
 
+    let pos_map: HashMap<u32, (i32, i32, u32)> = graph
+        .nodes
+        .iter()
+        .map(|n| (n.id, (n.gy, n.gx, n.id)))
+        .collect();
     let pos_key = |id: u32| -> (i32, i32, u32) {
-        graph
-            .node(id)
-            .map(|n| (n.gx, n.gy, n.id))
-            .unwrap_or((i32::MAX, i32::MAX, id))
+        pos_map.get(&id).copied().unwrap_or((i32::MAX, i32::MAX, id))
     };
 
-    let mut ready: Vec<u32> = indeg
-        .iter()
-        .filter(|(_, &d)| d == 0)
-        .map(|(&id, _)| id)
-        .collect();
-    ready.sort_by_key(|&id| pos_key(id));
+    type StepKey = (i32, i32, u32);
+    let mut ready: std::collections::BinaryHeap<std::cmp::Reverse<(StepKey, u32)>> =
+        std::collections::BinaryHeap::new();
+    for (&id, &d) in &indeg {
+        if d == 0 {
+            ready.push(std::cmp::Reverse((pos_key(id), id)));
+        }
+    }
 
     let mut order = Vec::with_capacity(eligible.len());
-    while !ready.is_empty() {
-        let cur = ready.remove(0);
+    while let Some(std::cmp::Reverse((_, cur))) = ready.pop() {
         order.push(cur);
         if let Some(nexts) = adj.get(&cur) {
             for &nx in nexts {
                 if let Some(d) = indeg.get_mut(&nx) {
                     *d = d.saturating_sub(1);
                     if *d == 0 {
-                        ready.push(nx);
+                        ready.push(std::cmp::Reverse((pos_key(nx), nx)));
                     }
                 }
             }
-            ready.sort_by_key(|&id| pos_key(id));
         }
     }
     if order.len() < eligible.len() {
-        let mut rem: Vec<u32> = eligible.into_iter().filter(|id| !order.contains(id)).collect();
+        let seen: HashSet<u32> = order.iter().copied().collect();
+        let mut rem: Vec<u32> = eligible.into_iter().filter(|id| !seen.contains(id)).collect();
         rem.sort_by_key(|&id| pos_key(id));
         order.extend(rem);
     }
@@ -284,18 +287,49 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
     };
     let in_lines = count_lines(&in_bytes);
 
-    // 3. Bypassed / Muted pass-through
+    // 3. Bypassed / Muted pass-through (preserving upstream stderr, exit_code, exit_failed, and container exit_code!)
     if n.bypassed {
-        let up_code = in_wire
-            .and_then(|iw| {
-                let (rf, _) = resolve_passthrough_source(graph, iw.from_node);
-                completed.get(&rf).map(|r| r.exit_code)
-            })
+        let up_rec = in_wire.and_then(|iw| {
+            let (rf, _) = resolve_passthrough_source(graph, iw.from_node);
+            completed.get(&rf)
+        });
+        let container_exit = in_wire.and_then(|iw| {
+            let (rf, _) = resolve_passthrough_source(graph, iw.from_node);
+            graph
+                .node(rf)
+                .filter(|u| u.node_type == "container")
+                .and_then(|u| u.fields.get("exit_code").and_then(|v| v.as_i64()).map(|c| c as i32))
+        });
+        let up_code = up_rec
+            .map(|r| r.exit_code)
+            .or(container_exit)
             .unwrap_or(0);
+        let from_stderr_wire = in_wire
+            .map(|iw| iw.role == WireRole::Stderr || iw.from_port == "stderr")
+            .unwrap_or(false);
+        let up_failed = if from_stderr_wire {
+            false
+        } else {
+            up_rec
+                .map(|r| r.scope.exit_failed)
+                .unwrap_or(container_exit.map(|c| c != 0).unwrap_or(false))
+        };
         let stdout_file = if !in_bytes.is_empty() {
             write_debug_spool(ctx.session_id, n.id, "out", &in_bytes).ok()
         } else {
             None
+        };
+        let (stderr_file, stderr_head) = if from_stderr_wire {
+            (None, Vec::new())
+        } else if let Some(ur) = up_rec {
+            let ef = ur
+                .stderr_file
+                .as_deref()
+                .and_then(|p| read_bounded_file(p, MAX_STDERR_BYTES))
+                .and_then(|(b, _)| write_debug_spool(ctx.session_id, n.id, "err", &b).ok());
+            (ef, ur.scope.stderr_head.clone())
+        } else {
+            (None, Vec::new())
         };
         let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
         return Ok(DebugStepOutcome::Completed(DebugStepRecord {
@@ -305,9 +339,9 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
                 out_bytes: in_bytes.len(),
                 in_head: head.clone(),
                 out_head: head,
-                stderr_head: Vec::new(),
+                stderr_head,
                 exit_code: Some(up_code),
-                exit_failed: false,
+                exit_failed: up_failed,
                 duration_ms: Some(0),
                 status_text: "muted (pass-through)".into(),
                 pinned: false,
@@ -315,14 +349,14 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
                 scope_mode: "stream".into(),
             },
             stdout_file,
-            stderr_file: None,
+            stderr_file,
             exit_code: up_code,
             duration_ms: 0,
             gated: false,
         }));
     }
 
-    // 3b. Pinned `block` node: serve pinned spool directly instead of re-executing live!
+    // 3b. Pinned `block` node: serve pinned spool directly — NEVER fall through to live execution if spool is missing!
     if n.node_type == "block" && in_wire.is_none() {
         let source_mode = n
             .fields
@@ -357,6 +391,28 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
                     gated: false,
                 }));
             }
+            return Ok(DebugStepOutcome::Completed(DebugStepRecord {
+                scope: NodeScope {
+                    in_lines: 0,
+                    out_lines: 0,
+                    out_bytes: 0,
+                    in_head: Vec::new(),
+                    out_head: Vec::new(),
+                    stderr_head: vec!["pinned spool missing".into()],
+                    exit_code: Some(1),
+                    exit_failed: true,
+                    duration_ms: Some(0),
+                    status_text: "pinned spool missing".into(),
+                    pinned: true,
+                    lifecycle: "done_err".into(),
+                    scope_mode: "stderr".into(),
+                },
+                stdout_file: None,
+                stderr_file: None,
+                exit_code: 1,
+                duration_ms: 0,
+                gated: false,
+            }));
         }
     }
 
@@ -445,7 +501,17 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
     }
 
     // 6. Execute single step node regardless of effect (Pure, Reads, Changes, Unknown)!
-    match run_bash_bounded(&exec_cmd, eff_cwd, &in_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
+    let final_exec_cmd = if in_wire.map(|w| w.role == WireRole::List).unwrap_or(false) {
+        let clean = crate::graph::strip_unescaped_trailing_semicolon(exec_cmd.trim());
+        if clean.contains('\n') || clean.contains('#') {
+            format!("while IFS= read -r item; do\n{clean}\ndone")
+        } else {
+            format!("while IFS= read -r item; do {clean}; done")
+        }
+    } else {
+        exec_cmd
+    };
+    match run_bash_bounded(&final_exec_cmd, eff_cwd, &in_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
         Ok(res) => {
             let stdout_file = write_debug_spool(ctx.session_id, n.id, "out", &res.out).ok();
             let stderr_file = if !res.err.is_empty() {
@@ -530,7 +596,7 @@ pub fn record_interactive_debug_step(
     let in_wire = graph
         .wires
         .iter()
-        .find(|w| w.to_node == node_id && matches!(w.role, WireRole::Pipe | WireRole::Stderr));
+        .find(|w| w.to_node == node_id && matches!(w.role, WireRole::Pipe | WireRole::Stderr | WireRole::List));
     let in_bytes: Vec<u8> = if let Some(iw) = in_wire {
         read_debug_upstream_bytes(
             iw.from_node,
@@ -717,17 +783,7 @@ pub fn overlay_debug_scopes(
             continue;
         };
         let up_sc = &rec.scope;
-        let mode: &'static str = if tap_mode != "stream" {
-            tap_mode
-        } else if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
-            "stderr"
-        } else if matches!(iw.role, WireRole::TriggerOk | WireRole::TriggerFail) || iw.from_port == "status" {
-            "status"
-        } else if iw.role == WireRole::Capture || iw.role == WireRole::List {
-            "value"
-        } else {
-            "stream"
-        };
+        let mode = super::resolve_tap_mode(iw, if tap_mode != "stream" { Some(tap_mode) } else { None });
         let src_name = graph
             .node(real_from)
             .and_then(|u| reg.get(&u.node_type).map(|r| r.spec.name.as_str()).or(Some(u.node_type.as_str())))
@@ -744,6 +800,8 @@ pub fn overlay_debug_scopes(
             up_sc.exit_failed,
             Some(rec.duration_ms),
             "step ",
+            Some(up_sc.out_lines),
+            Some(up_sc.out_bytes),
         );
         scopes.insert(n.id, scope);
     }
@@ -810,20 +868,32 @@ pub fn synthesize_debug_run_result(
         .collect();
     out_nodes.sort_by_key(|n| (n.gy, n.gx, n.id));
 
-    let (final_out, final_err_bytes, final_code) = if !out_nodes.is_empty() {
-        let mut all_wires: Vec<&crate::graph::GraphWire> = Vec::new();
-        for on in out_nodes {
-            all_wires.extend(graph.wires.iter().filter(|w| w.to_node == on.id));
-        }
-        let owned = collect_debug_out_sources(&all_wires, dbg, graph, pinned_node_id, session_spool);
+    let mut all_out_wires: Vec<&crate::graph::GraphWire> = Vec::new();
+    for on in &out_nodes {
+        all_out_wires.extend(graph.wires.iter().filter(|w| w.to_node == on.id));
+    }
+
+    let (final_out, final_err_lines, final_code) = if !all_out_wires.is_empty() {
+        let owned = collect_debug_out_sources(&all_out_wires, dbg, graph, pinned_node_id, session_spool);
         let sources = as_out_wire_sources(&owned);
-        let (co, ce_lines, fc, _af, _ms) = aggregate_out_sources(&sources);
-        let mut ce = Vec::new();
-        for l in ce_lines {
-            ce.extend_from_slice(l.as_bytes());
-            ce.push(b'\n');
+        let (co, mut ce_lines, fc, _af, _ms) = aggregate_out_sources(&sources);
+        let mut code = fc.unwrap_or(0);
+        // Also surface failures from routed side-effect sinks not wired into OUT!
+        for &nid in &dbg.order {
+            if let Some(rec) = dbg.completed.get(&nid) {
+                if !rec.gated && rec.scope.exit_failed && code == 0 {
+                    code = rec.exit_code;
+                }
+                if !rec.gated && rec.scope.exit_failed {
+                    for l in &rec.scope.stderr_head {
+                        if ce_lines.len() < MAX_STDERR_HEAD_LINES && !ce_lines.contains(l) {
+                            ce_lines.push(l.clone());
+                        }
+                    }
+                }
+            }
         }
-        (co, ce, fc.unwrap_or(0))
+        (co, ce_lines, code)
     } else if let Some(&last_id) = dbg.order.last() {
         if let Some(rec) = dbg.completed.get(&last_id) {
             let fo = read_debug_upstream_bytes(
@@ -834,12 +904,23 @@ pub fn synthesize_debug_run_result(
                 pinned_node_id,
                 session_spool,
             );
-            let mut fe = Vec::new();
-            for l in &rec.scope.stderr_head {
-                fe.extend_from_slice(l.as_bytes());
-                fe.push(b'\n');
+            let mut fe = rec.scope.stderr_head.clone();
+            let mut code = rec.exit_code;
+            for &nid in &dbg.order {
+                if let Some(r) = dbg.completed.get(&nid) {
+                    if !r.gated && r.scope.exit_failed && code == 0 {
+                        code = r.exit_code;
+                    }
+                    if !r.gated && r.scope.exit_failed {
+                        for l in &r.scope.stderr_head {
+                            if fe.len() < MAX_STDERR_HEAD_LINES && !fe.contains(l) {
+                                fe.push(l.clone());
+                            }
+                        }
+                    }
+                }
             }
-            (fo, fe, rec.exit_code)
+            (fo, fe, code)
         } else {
             (Vec::new(), Vec::new(), 0)
         }
@@ -847,13 +928,15 @@ pub fn synthesize_debug_run_result(
         (Vec::new(), Vec::new(), 0)
     };
 
-    build_run_result_from_bytes(
+    let mut rr = build_run_result_from_bytes(
         &final_out,
-        &final_err_bytes,
+        &[],
         RunResultMeta {
             exit_code: final_code,
             duration_ms: total_ms,
             ..meta
         },
-    )
+    );
+    rr.stderr_lines = final_err_lines;
+    rr
 }

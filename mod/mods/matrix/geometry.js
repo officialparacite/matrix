@@ -128,7 +128,7 @@ export function portScreenPos(node, portId, side, cam) {
   const ry = Math.round(rect.y);
   const rw = Math.max(18, Math.round(rect.w));
   const rh = Math.max(12, Math.round(rect.h));
-  const { borderW, padOuter, dotSize, headerH, footerH } = cardPortMetrics(cam);
+  const { borderW, padOuter, dotSize, headerH } = cardPortMetrics(cam);
   const list = staticPortsForNode(node, side);
   let idx = list.findIndex(p => p.id === portId);
   if (idx < 0) idx = 0;
@@ -214,10 +214,15 @@ export function distPointToSegment(px, py, ax, ay, bx, by) {
  */
 export function knifeTrailHitWires(graph, cam, trail) {
   if (!graph || !Array.isArray(graph.wires) || !Array.isArray(trail) || trail.length < 2) return [];
-  const nodeById = new Map();
-  for (let i = 0; i < (graph.nodes || []).length; i++) {
-    nodeById.set(graph.nodes[i].id, graph.nodes[i]);
+  let tMinX = Infinity, tMinY = Infinity, tMaxX = -Infinity, tMaxY = -Infinity;
+  for (let ti = 0; ti < trail.length; ti++) {
+    const p = trail[ti];
+    if (p.x < tMinX) tMinX = p.x;
+    if (p.y < tMinY) tMinY = p.y;
+    if (p.x > tMaxX) tMaxX = p.x;
+    if (p.y > tMaxY) tMaxY = p.y;
   }
+  const nodeById = graph._nodeById || new Map((graph.nodes || []).map(n => [n.id, n]));
   const hits = [];
   for (let wi = 0; wi < graph.wires.length; wi++) {
     const w = graph.wires[wi];
@@ -228,6 +233,9 @@ export function knifeTrailHitWires(graph, cam, trail) {
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
     let cut = false;
     if (isFlushDocked(fn, tn, p0, p1, cam.zoom)) {
+      if (Math.max(p0.x, p1.x) < tMinX || Math.min(p0.x, p1.x) > tMaxX || Math.max(p0.y, p1.y) < tMinY || Math.min(p0.y, p1.y) > tMaxY) {
+        continue;
+      }
       for (let ti = 1; ti < trail.length; ti++) {
         const ta = trail[ti - 1];
         const tb = trail[ti];
@@ -238,6 +246,14 @@ export function knifeTrailHitWires(graph, cam, trail) {
       }
     } else {
       const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
+      if (
+        Math.max(p0.x, p1.x, c1x, c2x) < tMinX ||
+        Math.min(p0.x, p1.x, c1x, c2x) > tMaxX ||
+        Math.max(p0.y, p1.y, c1y, c2y) < tMinY ||
+        Math.min(p0.y, p1.y, c1y, c2y) > tMaxY
+      ) {
+        continue;
+      }
       let prev = p0;
       for (let s = 1; s <= 18 && !cut; s++) {
         const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 18);
@@ -257,23 +273,48 @@ export function knifeTrailHitWires(graph, cam, trail) {
   return hits;
 }
 
+function orient2d(ax, ay, bx, by, cx, cy) {
+  return (bx - ax) * (cy - ay) - (by - ay) * (cx - ax);
+}
+
+function onSegment(ax, ay, bx, by, px, py) {
+  const eps = 1e-6;
+  return (
+    px >= Math.min(ax, bx) - eps &&
+    px <= Math.max(ax, bx) + eps &&
+    py >= Math.min(ay, by) - eps &&
+    py <= Math.max(ay, by) + eps
+  );
+}
 
 export function segmentsIntersect(ax, ay, bx, by, cx, cy, dx, dy) {
-  const ccw = (p1x, p1y, p2x, p2y, p3x, p3y) =>
-    (p3y - p1y) * (p2x - p1x) > (p2y - p1y) * (p3x - p1x);
-  return (
-    ccw(ax, ay, cx, cy, dx, dy) !== ccw(bx, by, cx, cy, dx, dy) &&
-    ccw(ax, ay, bx, by, cx, cy) !== ccw(ax, ay, bx, by, dx, dy)
-  );
+  if (
+    Math.max(ax, bx) < Math.min(cx, dx) - 1e-6 ||
+    Math.max(cx, dx) < Math.min(ax, bx) - 1e-6 ||
+    Math.max(ay, by) < Math.min(cy, dy) - 1e-6 ||
+    Math.max(cy, dy) < Math.min(ay, by) - 1e-6
+  ) {
+    return false;
+  }
+  const o1 = orient2d(ax, ay, bx, by, cx, cy);
+  const o2 = orient2d(ax, ay, bx, by, dx, dy);
+  const o3 = orient2d(cx, cy, dx, dy, ax, ay);
+  const o4 = orient2d(cx, cy, dx, dy, bx, by);
+  const eps = 1e-6;
+  if (((o1 > eps && o2 < -eps) || (o1 < -eps && o2 > eps)) && ((o3 > eps && o4 < -eps) || (o3 < -eps && o4 > eps))) {
+    return true;
+  }
+  if (Math.abs(o1) <= eps && onSegment(ax, ay, bx, by, cx, cy)) return true;
+  if (Math.abs(o2) <= eps && onSegment(ax, ay, bx, by, dx, dy)) return true;
+  if (Math.abs(o3) <= eps && onSegment(cx, cy, dx, dy, ax, ay)) return true;
+  if (Math.abs(o4) <= eps && onSegment(cx, cy, dx, dy, bx, by)) return true;
+  return false;
 }
 
 
 export function hitTestWire(graph, cam, px, py, maxDist = 11) {
   if (!graph || !Array.isArray(graph.wires)) return null;
-  const nodeById = new Map();
-  for (let i = 0; i < (graph.nodes || []).length; i++) {
-    nodeById.set(graph.nodes[i].id, graph.nodes[i]);
-  }
+  const nodeById = graph._nodeById || new Map((graph.nodes || []).map(n => [n.id, n]));
   let best = null;
   let bestDist = Infinity;
   for (let wi = 0; wi < graph.wires.length; wi++) {
@@ -533,13 +574,29 @@ function segmentIntersectsRect(ax, ay, bx, by, x0, y0, x1, y1) {
   if ((ax >= x0 && ax <= x1 && ay >= y0 && ay <= y1) || (bx >= x0 && bx <= x1 && by >= y0 && by <= y1)) {
     return true;
   }
-  // Sample midpoint and quarters for fast reliable intersection
-  for (const t of [0.25, 0.5, 0.75]) {
-    const px = ax + (bx - ax) * t;
-    const py = ay + (by - ay) * t;
-    if (px >= x0 && px <= x1 && py >= y0 && py <= y1) return true;
-  }
-  return false;
+  // Exact Liang-Barsky parametric clipping against [x0, x1] x [y0, y1]
+  const dx = bx - ax;
+  const dy = by - ay;
+  let t0 = 0;
+  let t1 = 1;
+  const clip = (p, q) => {
+    if (Math.abs(p) < 1e-9) return q >= 0;
+    const r = q / p;
+    if (p < 0) {
+      if (r > t1) return false;
+      if (r > t0) t0 = r;
+    } else {
+      if (r < t0) return false;
+      if (r < t1) t1 = r;
+    }
+    return true;
+  };
+  return (
+    clip(-dx, ax - x0) &&
+    clip(dx, x1 - ax) &&
+    clip(-dy, ay - y0) &&
+    clip(dy, y1 - ay)
+  );
 }
 
 /**

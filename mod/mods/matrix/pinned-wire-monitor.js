@@ -1,10 +1,33 @@
 // World-space draggable, resizable, searchable Pinned Wire Monitors.
-import { div, PathBuilder } from "gpui-kit";
+import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex, Input, Scrollbar } from "gpui-base";
 import {
   INPUT_BG, BORDER_SUBTLE, WHITE, CYAN, AMBER, GREEN, FG, MUTED, DIM, RED,
   sigColor, alpha, clamp, portScreenPos, safeText, truncate,
 } from "./theme.js";
+
+export class PinnedWiresView extends View {
+  init(p) {
+    this.host = p.host;
+  }
+
+  render() {
+    const h = this.host;
+    if (!h || (h.pinnedWires?.size || 0) === 0 || h.deleteModal || h.closeModal || !h.graph?.wires) {
+      return div().w(0).h(0);
+    }
+    const w = Math.max(120, h.canvasSize.w || 960);
+    const hPx = Math.max(120, h.canvasSize.h || 560);
+    const layers = renderPinnedWireMonitors(h, w, hPx);
+    if (layers.length === 0) return div().w(0).h(0);
+    return div()
+      .id("mx-pinned-wires-layer")
+      .relative()
+      .size_full()
+      .overflow_hidden()
+      .children(layers);
+  }
+}
 
 export function renderPinnedWireMonitors(h, w, hPx) {
   const modal = h.deleteModal;
@@ -260,6 +283,9 @@ export function renderPinnedWireMonitors(h, w, hPx) {
               .flex_1()
               .min_w(0)
               .overflow_hidden()
+              .on_mouse_down("left", (_e, cx) => {
+                if (st.searchFocused) cx.stop_propagation();
+              })
               .when(Boolean(st.searchState), el => el.child(Input.new(st.searchState).w_full().text_size(11.5)))
           )
           .when(Boolean(qClean), el =>

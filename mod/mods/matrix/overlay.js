@@ -8,11 +8,10 @@ import { h_flex, v_flex } from "gpui-base";
 import {
   WHITE, CYAN, AMBER, FG, DIM, RED,
   GRID_UNIT,
-  sigColor, alpha, clamp, wireControlPoints, nodeScreenRect,
+  sigColor, alpha, clamp, wireControlPoints, nodeScreenRect, portScreenPos, isFlushDocked,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,
 } from "./theme.js";
 import { renderUnifiedNodeCard, paletteNodeToCardModel } from "./nodecard.js";
-import { renderPinnedWireMonitors } from "./pinned-wire-monitor.js";
 import { renderQuickAddPopup, renderRootModals } from "./modals.js";
 export { renderRootModals };
 
@@ -27,25 +26,72 @@ export class OverlayView extends View {
     const modal = h.deleteModal;
     const closeModal = h.closeModal;
     const quickAdd = h.quickAdd;
-    const pinnedCount = h.pinnedWires?.size || 0;
+    const pulseT = h.pulsePhase || 0;
+    const hasPulse = pulseT > 0 && pulseT < 1 && !drag && !modal && !closeModal;
     const extDrop = h.externalFileDrag && h.externalFileDrag.target?.kind !== "inspector" ? h.externalFileDrag : null;
     const inlineSugs = h.textEdit?.inline && h.textEdit.suggestPaths && Array.isArray(h.pathSuggestions) && h.pathSuggestions.length > 0
       ? h.pathSuggestions
       : null;
     const hoveredWireId = h.hoverTarget?.kind === "wire" ? h.hoverTarget.wire?.id : null;
-    const wirePeek = !drag && !modal && !closeModal && !quickAdd && hoveredWireId != null && !h.pinnedWires?.has(hoveredWireId)
+    const wirePeek = !drag && !modal && !closeModal && !quickAdd && !h.catMenu && !h.palNodeMenu && hoveredWireId != null && !h.pinnedWires?.has(hoveredWireId)
       ? h.hoverTarget
       : null;
 
-    // Zero-size idle stub when nothing stage-local is active (Delete/Close modals live on root!)
-    if (!drag && !quickAdd && !wirePeek && pinnedCount === 0 && !extDrop && !inlineSugs) {
+    // Zero-size idle stub when nothing stage-local is active (Pinned Wire Monitors live in PinnedWiresView!)
+    if (!drag && !quickAdd && !wirePeek && !extDrop && !inlineSugs && !hasPulse) {
       return div().w(0).h(0);
     }
 
     const w = Math.max(120, h.canvasSize.w || 960);
     const hPx = Math.max(120, h.canvasSize.h || 560);
-    const pinnedLayers = [];
     const layers = [];
+
+    // 0. Traveling glowing signal pulse beads (isolated on OverlayView so CanvasView never re-renders 11x!)
+    if (hasPulse && h.graph?.wires?.length) {
+      const z = h.camera.zoom || 1;
+      const wires = h.graph.wires;
+      const nodeMap = h.graph._nodeById || new Map((h.graph.nodes || []).map(n => [n.id, n]));
+      for (let i = 0; i < wires.length; i++) {
+        const wire = wires[i];
+        const wState = wire.state || (wire.gated ? "gated" : wire.active ? "active" : "idle");
+        if (wState !== "active" || wire.gated) continue;
+        const fn = nodeMap.get(wire.from_node);
+        const tn = nodeMap.get(wire.to_node);
+        if (!fn || !tn || fn.bypassed || tn.bypassed) continue;
+        const p0 = portScreenPos(fn, wire.from_port, "out", h.camera);
+        const p1 = portScreenPos(tn, wire.to_port, "in", h.camera);
+        const flush = isFlushDocked(fn, tn, p0, p1, z);
+        const ctrl = flush ? null : wireControlPoints(p0, p1, z);
+        const bp = flush
+          ? { x: p0.x + (p1.x - p0.x) * pulseT, y: p0.y + (p1.y - p0.y) * pulseT }
+          : bezierPointAndTangent(p0.x, p0.y, ctrl.c1x, ctrl.c1y, ctrl.c2x, ctrl.c2y, p1.x, p1.y, pulseT);
+        if (bp.x < -32 || bp.x > w + 32 || bp.y < -32 || bp.y > hPx + 32) continue;
+        const baseColor = sigColor(wire.kind);
+        const beadR = Math.max(4, 7.5 * z);
+        layers.push(
+          div()
+            .absolute()
+            .left(Math.round(bp.x - beadR * 1.6))
+            .top(Math.round(bp.y - beadR * 1.6))
+            .w(Math.round(beadR * 3.2))
+            .h(Math.round(beadR * 3.2))
+            .rounded_full()
+            .bg(alpha(baseColor, 0.35))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+              div()
+                .w(Math.round(beadR * 1.5))
+                .h(Math.round(beadR * 1.5))
+                .rounded_full()
+                .bg(WHITE)
+                .border(Math.max(1, 1.5 * z))
+                .border_color(baseColor)
+            )
+        );
+      }
+    }
 
     // 1. Marquee selection box + live wire-only / node preview badge
     if (drag?.kind === "marquee" && drag.moved) {
@@ -333,9 +379,6 @@ export class OverlayView extends View {
       );
       layers.push(card);
     }
-
-    const pwireLayers = renderPinnedWireMonitors(h, w, hPx);
-    for (let i = 0; i < pwireLayers.length; i++) pinnedLayers.push(pwireLayers[i]);
 
     // 3e. Inline Path Suggestions Popup below `cat` / `file-input` / `glob-input` node when editing on canvas!
     if (inlineSugs && h.textEdit?.nodeId != null) {
@@ -736,14 +779,13 @@ export class OverlayView extends View {
     const qaLayers = renderQuickAddPopup(h, w, hPx);
     for (let i = 0; i < qaLayers.length; i++) layers.push(qaLayers[i]);
 
-    // Z-order: Pinned Wire Monitors sit BELOW active drags / wire peeks / popups!
-    const orderedLayers = pinnedLayers.length > 0 ? [...pinnedLayers, ...layers] : layers;
+    if (layers.length === 0) return div().w(0).h(0);
     return div()
       .id("mx-overlay-active")
       .relative()
       .size_full()
       .overflow_hidden()
-      .children(orderedLayers);
+      .children(layers);
   }
 }
 
