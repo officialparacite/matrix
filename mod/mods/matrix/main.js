@@ -13,10 +13,10 @@ import {
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET, SKY,
-  ICON_MATRIX, ICON_MODS, ICON_BASH, ICON_INSPECTOR, ICON_CLOSE, ICON_PLAY, ICON_LOCK, ICON_UNLOCK,
+  ICON_MATRIX, ICON_MODS, ICON_BASH, ICON_INSPECTOR, ICON_CLOSE, ICON_PLAY, ICON_STEP, ICON_RESET, ICON_STOP, ICON_LOCK, ICON_UNLOCK,
   HEADER_H, BASH_BAR_H, PALETTE_H, SUBGRID_BAR_H, SPLITTER_W,
   GRID_UNIT, WIRE_SNAP_RADIUS, MIN_ZOOM, MAX_ZOOM, MIN_INSP_W, MAX_INSP_W,
-  MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, MATRIX_NVIM_STATE_KEY,
+  MATRIX_OPEN_KEY, MATRIX_DONE_KEY, MATRIX_SCRATCH_KEY, MATRIX_BAR_KEY, MATRIX_NVIM_STATE_KEY, MATRIX_RUN_PTY_KEY,
   FILES_DRAG_KEY, HINT_KEY, KB_TOOK_KEY,
   KEY_CONTEXT, KEY_CONTEXT_EDIT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, familyColor, alpha, clamp, gridSpecForZoom, snapGridUnits,
@@ -32,6 +32,7 @@ import { OverlayView } from "./overlay.js";
 import { InspectorView } from "./inspector.js";
 
 const MAX_CMD_QUEUE = 16;
+const MAX_NVIM_EDITORS = 4;
 
 export default class MatrixView extends View {
   init(_p, cx) {
@@ -64,8 +65,11 @@ export default class MatrixView extends View {
     this.hoverKey = "";
     this.hoveredScrollbar = null;
     this.pinnedWires = new Map();
-    this.nvimEd = null;
+    this.nvimEditors = new Map();
+    this.activeNvimId = null;
+    this.nvimSeq = 0;
     this.nvimLaunching = false;
+    this.runPty = null;
     this.expandedSections = new Set();
     this.externalFileDrag = null;
     this.pathSuggestions = [];
@@ -92,6 +96,7 @@ export default class MatrixView extends View {
     this.quickAdd = null;
     this.catEdit = null;
     this.catMenu = null;
+    this.palNodeMenu = null;
     this.dragHoverCat = null;
     this.lastEmptyClickAt = 0;
     this.lastEmptyClickPt = null;
@@ -160,7 +165,10 @@ export default class MatrixView extends View {
     this.clearPinnedWires(null, true);
     this.pinnedWires = null;
     this.closeAllFloatingEditors(null, true);
-    this.nvimEd = null;
+    this.stopRunPtySync();
+    try { this.nvimEditors?.clear?.(); } catch (_) {}
+    this.nvimEditors = null;
+    this.activeNvimId = null;
     try { this.expandedSections?.clear?.(); } catch (_) {}
     this.expandedSections = null;
     this.externalFileDrag = null;
@@ -171,6 +179,7 @@ export default class MatrixView extends View {
     this.quickAdd = null;
     this.catEdit = null;
     this.catMenu = null;
+    this.palNodeMenu = null;
     this.dragHoverCat = null;
     this.rootCx = null;
     this.rootNotifyPending = false;
@@ -224,9 +233,9 @@ export default class MatrixView extends View {
         if (!this.alive || !cmd) break;
         if (cmd === "focus") {
           this.syncFromOpenShared(c);
-          this.syncNvimTabVisibility();
-          // Don't steal focus away from the live embedded Neovim floating window!
-          if (!this.nvimEd || this.nvimEd.closed || this.nvimEd.hiddenByTab) {
+          this.syncNvimTabVisibility(c);
+          // Don't steal focus away from a visible live embedded Neovim floating window!
+          if (!this.hasVisibleFloatingEditor()) {
             this.focusSelf(c);
           } else {
             this.publishHintBar();
@@ -375,6 +384,7 @@ export default class MatrixView extends View {
     this.closeQuickAdd(cx, true);
     this.cancelCatEdit(cx, true);
     this.catMenu = null;
+    this.palNodeMenu = null;
     this.dragHoverCat = null;
     this.deleteModal = null;
     this.closeModal = null;
@@ -591,46 +601,82 @@ export default class MatrixView extends View {
       this.syncFromOpenShared(cx);
       return;
     }
-    if (msg.action === "nvim_editor") {
-      if (msg.op === "tab" && msg.tab) {
-        await this.switchNvimTabAwait(String(msg.tab), cx);
-      } else if (msg.op === "toggle_split") {
-        await this.toggleNvimSplitAwait(cx);
-      } else if (msg.op === "toggle_fullscreen") {
-        await this.toggleNvimFullscreenAwait(cx);
-      } else if (msg.op === "resize") {
-        await this.resizeNvimOverlayAwait(Number(msg.width), Number(msg.height), Boolean(msg.done), cx);
-      } else if (msg.op === "send_keys" && typeof msg.keys === "string" && this.nvimEd && !this.nvimEd.closed) {
+    if (msg.action === "run_pty") {
+      if (msg.op === "stop") {
+        await this.stopRunPtyAwait(cx);
+      } else if (msg.op === "send_keys" && typeof msg.keys === "string" && this.runPty?.tid) {
+        try { await hc(["send", this.runPty.tid, msg.keys]); } catch (_) {}
+      }
+      if (typeof msg.dumpTo === "string" && msg.dumpTo.startsWith("/tmp/")) {
+        const rp = this.runPty;
+        const payload = JSON.stringify(rp ? {
+          running: !rp.closed,
+          tid: rp.tid,
+          overlayId: rp.overlayId,
+          isStep: Boolean(rp.isStep),
+          nodeId: rp.nodeId ?? null,
+          title: rp.title,
+        } : {
+          running: false,
+          lastRun: this.graph?.last_run || null,
+          debug: this.graph?.debug || null,
+        });
         try {
-          await exec("nvim", ["--server", this.nvimEd.sock, "--remote-send", msg.keys], { timeout: 1500 });
-          if (cx?.sleep) await cx.sleep(160);
-          await this.refreshNvimDirtyStateAwait(this.nvimEd);
+          await exec("sh", ["-c", 'printf "%s" "$2" > "$1"', "--", msg.dumpTo, payload], { timeout: 1000 });
         } catch (_) {}
+      }
+      return;
+    }
+    if (msg.action === "nvim_editor") {
+      const targetId = typeof msg.editorId === "string" ? msg.editorId : null;
+      if (msg.op === "tab" && msg.tab) {
+        await this.switchNvimTabAwait(String(msg.tab), cx, targetId);
+      } else if (msg.op === "toggle_split") {
+        await this.toggleNvimSplitAwait(cx, targetId);
+      } else if (msg.op === "toggle_fullscreen") {
+        await this.toggleNvimFullscreenAwait(cx, targetId);
+      } else if (msg.op === "resize") {
+        await this.resizeNvimOverlayAwait(Number(msg.width), Number(msg.height), Boolean(msg.done), cx, targetId);
+      } else if (msg.op === "send_keys" && typeof msg.keys === "string") {
+        const ed = this.resolveNvimEditor(targetId);
+        if (ed && !ed.closed) {
+          try {
+            await exec("nvim", ["--server", ed.sock, "--remote-send", msg.keys], { timeout: 1500 });
+            if (cx?.sleep) await cx.sleep(160);
+            await this.refreshNvimDirtyStateAwait(ed);
+          } catch (_) {}
+        }
       } else if (msg.op === "close") {
-        await this.requestCloseNvimEditorAwait(cx);
+        await this.requestCloseNvimEditorAwait(cx, targetId);
       } else if (msg.op === "close_save") {
-        await this.closeNvimEditorAwait(cx, { save: true, quiet: false });
+        await this.closeNvimEditorAwait(cx, { editorId: targetId, save: true, quiet: false });
       } else if (msg.op === "close_discard") {
-        await this.closeNvimEditorAwait(cx, { save: false, discardNew: true, quiet: false });
+        await this.closeNvimEditorAwait(cx, { editorId: targetId, save: false, discardNew: true, quiet: false });
+      } else if (msg.op === "close_all") {
+        await this.closeAllFloatingEditorsAwait(cx, false);
       } else if (msg.op === "cancel_close") {
-        if (this.nvimEd && !this.nvimEd.closed) {
-          this.nvimEd.confirmClose = false;
+        const ed = this.resolveNvimEditor(targetId);
+        if (ed && !ed.closed) {
+          ed.confirmClose = false;
           this.syncNvimState();
         }
       } else if (msg.op === "open") {
         if (msg.newNode === true) {
-          const cats = this.graph?.palette || [];
-          const targetCat = cats.find(c => c.id === (msg.family || this.activeCat) && !c.locked) || cats.find(c => !c.locked);
-          await this.openNvimEditorAwait(null, { isNew: true, family: targetCat?.id || "yours", tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
+          const targetFamily = this.defaultUnlockedCategoryId(msg.family || null);
+          await this.openNvimEditorAwait(null, { isNew: true, family: targetFamily, tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
         } else if (msg.nodeId != null) {
           const node = (this.graph?.nodes || []).find(n => n.id === Number(msg.nodeId));
           if (node) await this.openNvimEditorAwait(node, { tab: msg.tab || "bash", split: Boolean(msg.split), fullscreen: Boolean(msg.fullscreen) }, cx);
         }
       }
       if (typeof msg.dumpTo === "string" && msg.dumpTo.startsWith("/tmp/")) {
-        const ed = this.nvimEd;
+        const ed = this.resolveNvimEditor(targetId);
+        const allOpen = this.nvimEditors ? [...this.nvimEditors.values()].filter(e => !e.closed) : [];
         const payload = JSON.stringify(ed ? {
           open: !ed.closed,
+          openCount: allOpen.length,
+          openEditors: allOpen.map(e => ({ editorId: e.editorId, nodeType: e.nodeType, tid: e.tid, dirty: Boolean(e.dirty), overlayId: e.overlayId })),
+          editorId: ed.editorId,
           nodeId: ed.nodeId,
           nodeType: ed.nodeType,
           tab: ed.tab,
@@ -645,7 +691,7 @@ export default class MatrixView extends View {
           overlayId: ed.overlayId,
           dir: ed.paths?.dir || null,
           error: ed.error,
-        } : { open: false });
+        } : { open: false, openCount: 0, openEditors: [] });
         try {
           await exec("sh", ["-c", 'printf "%s" "$2" > "$1"', "--", msg.dumpTo, payload], { timeout: 1000 });
         } catch (_) {}
@@ -722,6 +768,58 @@ export default class MatrixView extends View {
         this.inspectorOpen = true;
         this.scrollInspectorTo(0);
         this.liveOutScroll = 0;
+      }
+      if (msg.runInteractive === true) {
+        this.runHereConfirm = Boolean(msg.force);
+        this.runInMatrix(cx);
+      }
+      if (msg.toggleBreakpoint != null) {
+        await this.dispatchCmdAwait({ op: "toggle_breakpoint", node_id: Number(msg.toggleBreakpoint) }, cx);
+      }
+      if (msg.debugStep === true) {
+        await this.dispatchCmdAwait({ op: "debug_step" }, cx);
+        this.handlePendingInteractiveStep(cx, false);
+      }
+      if (msg.debugContinue === true) {
+        await this.dispatchCmdAwait({ op: "debug_continue" }, cx);
+        this.handlePendingInteractiveStep(cx, true);
+      }
+      if (msg.debugReset === true) {
+        await this.stopRunPtyAwait(cx);
+        await this.dispatchCmdAwait({ op: "debug_reset" }, cx);
+      }
+      if (typeof msg.setSessionCwd === "string") {
+        await this.dispatchCmdAwait({ op: "set_session_cwd", cwd: msg.setSessionCwd }, cx);
+      }
+      if (typeof msg.openPalNodeMenu === "string") {
+        const allPal = (this.graph?.palette || []).flatMap(c => c.nodes || []);
+        const pn = allPal.find(n => n.node_type === msg.openPalNodeMenu);
+        if (pn) {
+          this.openPaletteNodeMenu(pn, { position: { x: 320, y: 145 } }, cx);
+        }
+      } else if (msg.openPalNodeMenu === false) {
+        this.closePaletteNodeMenu(cx);
+      }
+      if (typeof msg.dumpStateTo === "string" && msg.dumpStateTo.startsWith("/tmp/")) {
+        const payload = JSON.stringify({
+          cwd: this.graph?.cwd || "",
+          orig_cwd: this.graph?.orig_cwd || "",
+          bash: this.graph?.bash || "",
+          has_interactive: Boolean(this.graph?.has_interactive),
+          has_breakpoints: Boolean(this.graph?.has_breakpoints),
+          debug: this.graph?.debug || null,
+          last_run: this.graph?.last_run || null,
+          zoom: this.camera?.zoom ?? 1,
+          nodes: (this.graph?.nodes || []).map(n => ({
+            id: n.id,
+            node_type: n.node_type,
+            breakpoint: Boolean(n.breakpoint),
+            debug_state: n.debug_state || null,
+          })),
+        });
+        try {
+          await exec("sh", ["-c", 'printf "%s" "$2" > "$1"', "--", msg.dumpStateTo, payload], { timeout: 1000 });
+        } catch (_) {}
       }
       if (typeof msg.centerNodeId === "number") {
         const cn = (this.graph?.nodes || []).find(n => n.id === msg.centerNodeId);
@@ -1094,6 +1192,7 @@ export default class MatrixView extends View {
   closeKeepSession(cx) {
     this.closeModal = null;
     this.closeAllFloatingEditors(cx, true);
+    this.stopRunPtySync();
     this.clearGlobalHints();
     this.cancelActiveTextEdit(cx, true);
     try { setShared(MATRIX_OPEN_KEY, null); } catch (_) {}
@@ -1367,6 +1466,7 @@ export default class MatrixView extends View {
 
   openCategoryMenu(item, ev, cx) {
     if (!item || item.virtual) return;
+    this.palNodeMenu = null;
     const wp = this.winPt(ev);
     const rx = Math.round(wp.x - (this.rootWinOrigin?.x || 0));
     const ry = Math.round(wp.y - (this.rootWinOrigin?.y || 0));
@@ -1385,6 +1485,36 @@ export default class MatrixView extends View {
   closeCategoryMenu(cx, quiet = false) {
     if (!this.catMenu) return;
     this.catMenu = null;
+    if (!quiet) this.notifyRoot(cx);
+  }
+
+  openPaletteNodeMenu(palNode, ev, cx) {
+    if (!palNode || palNode.node_type === "in" || palNode.node_type === "out") return;
+    this.catMenu = null;
+    const wp = this.winPt(ev);
+    const rx = Math.round(wp.x - (this.rootWinOrigin?.x || 0));
+    const ry = Math.round(wp.y - (this.rootWinOrigin?.y || 0));
+    const maxX = Math.max(240, (this.canvasSize.w || 960) + (this.inspectorOpen ? this.inspectorWidth : 0) - 210);
+    const cats = this.graph?.palette || [];
+    const ownerCat = cats.find(c => c.id === palNode.family);
+    const catLocked = Boolean(ownerCat?.locked);
+    this.palNodeMenu = {
+      node: palNode,
+      nodeType: palNode.node_type,
+      name: palNode.name || palNode.node_type,
+      family: palNode.family || "",
+      catLocked,
+      canDelete: Boolean(palNode.can_delete && !catLocked),
+      isFactoryOverride: Boolean(palNode.is_factory_override),
+      x: clamp(rx, 8, maxX),
+      y: clamp(ry, 48, 220),
+    };
+    this.notifyRoot(cx);
+  }
+
+  closePaletteNodeMenu(cx, quiet = false) {
+    if (!this.palNodeMenu) return;
+    this.palNodeMenu = null;
     if (!quiet) this.notifyRoot(cx);
   }
 
@@ -1436,14 +1566,28 @@ export default class MatrixView extends View {
     }
   }
 
-  openNewKdlMaker(cx, family = null) {
+  defaultUnlockedCategoryId(preferred = null) {
     const cats = this.graph?.palette || [];
-    const targetCat = family
-      ? cats.find(c => c.id === family && !c.locked)
-      : cats.find(c => c.id === this.activeCat && !c.locked) || cats.find(c => !c.locked);
+    if (preferred) {
+      const p = cats.find(c => c.id === preferred && !c.locked);
+      if (p) return p.id;
+    }
+    const cur = cats.find(c => c.id === this.activeCat && !c.locked);
+    if (cur) return cur.id;
+    const first = cats.find(c => c.is_custom && !c.locked) || cats.find(c => !c.locked);
+    return first?.id || "uncategorized";
+  }
+
+  swapMatchedNode(nodeId, targetType, cx) {
+    if (!targetType) return;
+    this.dispatchCmd({ op: "swap_matched_node", node_id: nodeId, target_type: targetType }, cx);
+  }
+
+  openNewKdlMaker(cx, family = null) {
+    const targetFamily = this.defaultUnlockedCategoryId(family);
     this.openFloatingEditor(null, {
       isNew: true,
-      family: targetCat?.id || "yours",
+      family: targetFamily,
       tab: "bash",
       split: true,
       keepOthers: false,
@@ -1457,7 +1601,58 @@ export default class MatrixView extends View {
   }
 
   hasActiveFloatingEditor() {
-    return Boolean(this.nvimEd && !this.nvimEd.closed);
+    if (!this.nvimEditors || this.nvimEditors.size === 0) return false;
+    for (const ed of this.nvimEditors.values()) {
+      if (!ed.closed) return true;
+    }
+    return false;
+  }
+
+  hasVisibleFloatingEditor() {
+    if (!this.nvimEditors || this.nvimEditors.size === 0) return false;
+    for (const ed of this.nvimEditors.values()) {
+      if (!ed.closed && !ed.hiddenByTab) return true;
+    }
+    return false;
+  }
+
+  isNvimEditorOpenForNode(nodeId, tab = null) {
+    if (!this.nvimEditors || this.nvimEditors.size === 0 || nodeId == null) return false;
+    for (const ed of this.nvimEditors.values()) {
+      if (ed.closed) continue;
+      if (ed.nodeId === nodeId && (!tab || ed.tab === tab)) return true;
+    }
+    return false;
+  }
+
+  resolveNvimEditor(editorId = null) {
+    if (!this.nvimEditors || this.nvimEditors.size === 0) return null;
+    if (editorId) {
+      const exact = this.nvimEditors.get(editorId);
+      if (exact && !exact.closed) return exact;
+    }
+    if (this.activeNvimId) {
+      const act = this.nvimEditors.get(this.activeNvimId);
+      if (act && !act.closed) return act;
+    }
+    let last = null;
+    for (const ed of this.nvimEditors.values()) {
+      if (!ed.closed) last = ed;
+    }
+    return last;
+  }
+
+  allocateNvimSlot() {
+    const used = new Set();
+    if (this.nvimEditors) {
+      for (const ed of this.nvimEditors.values()) {
+        if (!ed.closed) used.add(ed.slot);
+      }
+    }
+    for (let s = 0; s < MAX_NVIM_EDITORS; s++) {
+      if (!used.has(s)) return s;
+    }
+    return 0;
   }
 
   toggleCardSection(secKey, cx) {
@@ -1542,19 +1737,25 @@ export default class MatrixView extends View {
   openNvimOverlayWindow(ed) {
     const isFull = Boolean(ed.fullscreen);
     const isSplit = Boolean(ed.split);
+    const slot = Number(ed.slot) || 0;
     const w = clamp(Math.round(Number(ed.width) || (isSplit ? 1040 : 740)), 460, 1680);
     const h = clamp(Math.round(Number(ed.height) || (isSplit ? 620 : 490)), 300, 980);
+    const key = isFull
+      ? "matrix-nvim-full"
+      : isSplit
+        ? (slot === 0 ? "matrix-nvim-split" : `matrix-nvim-split-${slot}`)
+        : (slot === 0 ? "matrix-nvim-float" : `matrix-nvim-float-${slot}`);
     return openOverlay({
       kind: "window",
-      key: isFull ? "matrix-nvim-full" : isSplit ? "matrix-nvim-split" : "matrix-nvim-float",
+      key,
       width: isFull ? 0.96 : w,
       height: isFull ? 0.94 : h,
       layout: {
         type: "column",
         children: [
-          { type: "block", size: { px: 34 }, content: { mod: "matrix-editor-chrome", props: { role: "titlebar" } } },
+          { type: "block", size: { px: 34 }, content: { mod: "matrix-editor-chrome", props: { role: "titlebar", editorId: ed.editorId } } },
           { type: "block", content: { terminal: ed.tid } },
-          { type: "block", size: { px: 66 }, content: { mod: "matrix-editor-chrome", props: { role: "footer" } } },
+          { type: "block", size: { px: 66 }, content: { mod: "matrix-editor-chrome", props: { role: "footer", editorId: ed.editorId } } },
         ],
       },
     });
@@ -1599,12 +1800,21 @@ export default class MatrixView extends View {
     return st.dirty;
   }
 
-  syncNvimState() {
-    const ed = this.nvimEd;
-    if (!ed || ed.closed) {
-      try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
-      return;
-    }
+  findEditorError(ed, problems) {
+    if (!ed) return null;
+    const ntPrefix = ed.nodeType ? `${ed.nodeType}/` : "";
+    const ntSlash = ed.nodeType ? `/${ed.nodeType}/` : "";
+    const prob = (problems || []).find(p => {
+      if (p.severity !== "error") return false;
+      if (ed.nodeId != null && p.node_id === ed.nodeId) return true;
+      if (ntPrefix && String(p.message || "").startsWith(ntPrefix)) return true;
+      if (ntSlash && String(p.help || "").includes(ntSlash)) return true;
+      return false;
+    });
+    return prob ? prob.message : null;
+  }
+
+  buildNvimSnapshot(ed) {
     const g = this.graph;
     const liveNode = ed.nodeId != null
       ? (g?.nodes || []).find(n => n.id === ed.nodeId)
@@ -1612,29 +1822,56 @@ export default class MatrixView extends View {
     const scope = liveNode
       ? (g?.scopes?.[liveNode.id] || g?.scopes?.[String(liveNode.id)])
       : null;
-    const prob = (g?.problems || []).find(p => p.severity === "error");
-    const errText = ed.error || prob?.message || null;
+    const errText = ed.error || this.findEditorError(ed, g?.problems);
+    return {
+      editorId: ed.editorId,
+      slot: ed.slot,
+      nodeId: liveNode?.id ?? ed.nodeId ?? null,
+      nodeType: ed.nodeType,
+      name: liveNode?.name || ed.name || ed.nodeType,
+      accent: familyColor(liveNode?.family || ed.family || "yours"),
+      tab: ed.tab || "bash",
+      split: Boolean(ed.split),
+      fullscreen: Boolean(ed.fullscreen),
+      dirty: Boolean(ed.dirty),
+      confirmClose: Boolean(ed.confirmClose),
+      width: ed.width,
+      height: ed.height,
+      overlayId: ed.overlayId || null,
+      ownerTab: ed.ownerTab || null,
+      error: errText,
+      exitCode: scope?.exit_code ?? null,
+      durMs: scope?.duration_ms ?? null,
+      outLines: (scope?.out_head || []).slice(0, 2),
+      errLines: (scope?.stderr_head || []).slice(0, 2),
+      statusText: scope?.status_text || (ed.isNew ? "New node · run :w to save & add to Mods" : "Explicit save: run :w to apply edits live"),
+    };
+  }
+
+  syncNvimState() {
+    const openList = this.nvimEditors ? [...this.nvimEditors.values()].filter(e => !e.closed) : [];
+    if (openList.length === 0) {
+      this.activeNvimId = null;
+      try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
+      return;
+    }
+    const byId = {};
+    const overlayIds = [];
+    for (let i = 0; i < openList.length; i++) {
+      const ed = openList[i];
+      byId[ed.editorId] = this.buildNvimSnapshot(ed);
+      if (ed.overlayId) overlayIds.push(ed.overlayId);
+    }
+    const activeEd = this.resolveNvimEditor(null) || openList[openList.length - 1];
+    this.activeNvimId = activeEd.editorId;
+    const activeSnap = byId[activeEd.editorId];
     try {
       setShared(MATRIX_NVIM_STATE_KEY, {
-        nodeId: liveNode?.id ?? ed.nodeId ?? null,
-        nodeType: ed.nodeType,
-        name: liveNode?.name || ed.name || ed.nodeType,
-        accent: familyColor(liveNode?.family || ed.family || "yours"),
-        tab: ed.tab || "bash",
-        split: Boolean(ed.split),
-        fullscreen: Boolean(ed.fullscreen),
-        dirty: Boolean(ed.dirty),
-        confirmClose: Boolean(ed.confirmClose),
-        width: ed.width,
-        height: ed.height,
-        overlayId: ed.overlayId || null,
-        ownerTab: ed.ownerTab || null,
-        error: errText,
-        exitCode: scope?.exit_code ?? null,
-        durMs: scope?.duration_ms ?? null,
-        outLines: (scope?.out_head || []).slice(0, 2),
-        errLines: (scope?.stderr_head || []).slice(0, 2),
-        statusText: scope?.status_text || (ed.isNew ? "New node · run :w to save & add to Mods" : "Explicit save: run :w to apply edits live"),
+        ...activeSnap,
+        activeId: activeEd.editorId,
+        count: openList.length,
+        overlayIds,
+        byId,
         at: Date.now(),
       });
     } catch (_) {}
@@ -1652,20 +1889,36 @@ export default class MatrixView extends View {
     const isNew = Boolean(opts.isNew || !node);
     const tab = opts.tab === "kdl" ? "kdl" : opts.tab === "help" ? "help" : "bash";
 
-    // If the exact same node is already open in embedded Neovim, simply switch buffer tab!
-    if (this.nvimEd && !this.nvimEd.closed && !isNew && node && this.nvimEd.nodeType === node.node_type) {
-      if (opts.error) this.nvimEd.error = opts.error;
-      await this.switchNvimTabAwait(tab, cx);
-      return this.nvimEd;
+    // If this exact node is ALREADY open in any floating editor, focus & switch its tab instead of duplicating!
+    if (!isNew && node && this.nvimEditors) {
+      for (const existing of this.nvimEditors.values()) {
+        if (!existing.closed && existing.nodeType === node.node_type) {
+          this.activeNvimId = existing.editorId;
+          if (opts.error) existing.error = opts.error;
+          await this.switchNvimTabAwait(tab, cx, existing.editorId);
+          return existing;
+        }
+      }
     }
 
     this.nvimLaunching = true;
     try {
       if (this.textEdit) this.cancelActiveTextEdit(cx, true);
       this.closeQuickAdd(cx, true);
-      await this.closeNvimEditorAwait(cx, { save: false, quiet: true });
 
-      const newFamily = String(opts.family || "yours");
+      // Enforce bounded multi-editor cap (`MAX_NVIM_EDITORS = 4`): recycle oldest clean window if full
+      if (this.nvimEditors && this.nvimEditors.size >= MAX_NVIM_EDITORS) {
+        const cleanVictim = [...this.nvimEditors.values()].find(e => !e.closed && !e.dirty);
+        if (cleanVictim) {
+          await this.closeNvimEditorAwait(cx, { editorId: cleanVictim.editorId, save: false, quiet: true });
+        } else {
+          this.statusMsg = { err: true, text: `Max ${MAX_NVIM_EDITORS} node editors open with unsaved edits — save or close one first.` };
+          this.notifyAll(cx);
+          return null;
+        }
+      }
+
+      const newFamily = String(opts.family || this.defaultUnlockedCategoryId());
       const nodeType = isNew ? this.pickUniqueNewNodeSlug() : String(node.node_type || "custom");
       let draftKdl = null;
       let draftSh = null;
@@ -1693,9 +1946,11 @@ export default class MatrixView extends View {
         return null;
       }
 
+      const editorId = `ed${++this.nvimSeq}`;
+      const slot = this.allocateNvimSlot();
       const stamp = Date.now();
-      const sock = `/tmp/mx_nvim_${paths.node_type}_${stamp}.sock`;
-      const stateFile = `/tmp/mx_nvim_${paths.node_type}_${stamp}.state`;
+      const sock = `/tmp/mx_nvim_${paths.node_type}_${editorId}_${stamp}.sock`;
+      const stateFile = `/tmp/mx_nvim_${paths.node_type}_${editorId}_${stamp}.state`;
       const luaPath = `${home()}/.config/matrix/nvim_embed.lua`;
       const wantSplit = Boolean(opts.split);
       const fileOrder = wantSplit
@@ -1728,13 +1983,15 @@ export default class MatrixView extends View {
 
       const ownerTab = String(this.openReq?.tab || this.activeHerdrTabId() || "");
       const ed = {
+        editorId,
+        slot,
         key: isNew ? `new:${paths.node_type}` : (node.id != null ? `node:${node.id}` : `pal:${paths.node_type}`),
         isNew,
         everSaved: false,
         nodeId: (!isNew && node?.id != null) ? node.id : null,
         nodeType: paths.node_type,
         name: isNew ? paths.node_type : (node.name || paths.node_type),
-        family: isNew ? newFamily : (node.family || "yours"),
+        family: isNew ? newFamily : (node.family || this.defaultUnlockedCategoryId()),
         tab,
         split: wantSplit,
         fullscreen: Boolean(opts.fullscreen),
@@ -1754,7 +2011,9 @@ export default class MatrixView extends View {
         error: opts.error || null,
         closed: false,
       };
-      this.nvimEd = ed;
+      if (!this.nvimEditors) this.nvimEditors = new Map();
+      this.nvimEditors.set(editorId, ed);
+      this.activeNvimId = editorId;
       try {
         ed.overlayId = this.openNvimOverlayWindow(ed);
       } catch (_) {}
@@ -1767,9 +2026,10 @@ export default class MatrixView extends View {
     }
   }
 
-  async switchNvimTabAwait(tab, cx) {
-    const ed = this.nvimEd;
+  async switchNvimTabAwait(tab, cx, editorId = null) {
+    const ed = this.resolveNvimEditor(editorId);
     if (!ed || ed.closed) return;
+    this.activeNvimId = ed.editorId;
     const nextTab = tab === "kdl" ? "kdl" : tab === "help" ? "help" : "bash";
     const targetFile = nextTab === "kdl"
       ? ed.paths.node_kdl
@@ -1788,7 +2048,7 @@ export default class MatrixView extends View {
       this.syncNvimState();
     }
     const luaStr = s => JSON.stringify(String(s || ""));
-    // Explicit-save-only (`set hidden`): switch buffers WITHOUT `:wa` (safe even when clicking active modified tab)!
+    // Explicit-save-only (`set hidden`): switch buffers WITHOUT `:wa`!
     try {
       await exec("nvim", [
         "--server", ed.sock,
@@ -1798,9 +2058,10 @@ export default class MatrixView extends View {
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
   }
 
-  async toggleNvimSplitAwait(cx) {
-    const ed = this.nvimEd;
+  async toggleNvimSplitAwait(cx, editorId = null) {
+    const ed = this.resolveNvimEditor(editorId);
     if (!ed || ed.closed || ed.isTogglingFullscreen) return;
+    this.activeNvimId = ed.editorId;
     const nextSplit = !Boolean(ed.split);
     ed.split = nextSplit;
     ed.confirmClose = false;
@@ -1814,7 +2075,6 @@ export default class MatrixView extends View {
     }
     const luaStr = s => JSON.stringify(String(s || ""));
     const activeFile = ed.tab === "kdl" ? ed.paths.node_kdl : ed.paths.run_sh;
-    // Explicit-save-only (`set hidden`): toggle split WITHOUT `:wa`!
     const cmd = nextSplit
       ? `<C-\\><C-n>:lua _G.MatrixOpenSplit(${luaStr(ed.paths.run_sh)},${luaStr(ed.paths.node_kdl)})<CR>`
       : `<C-\\><C-n>:lua _G.MatrixSwitchTab(${luaStr(activeFile)})<CR>`;
@@ -1824,9 +2084,10 @@ export default class MatrixView extends View {
     cx?.notify?.();
   }
 
-  async toggleNvimFullscreenAwait(cx) {
-    const ed = this.nvimEd;
+  async toggleNvimFullscreenAwait(cx, editorId = null) {
+    const ed = this.resolveNvimEditor(editorId);
     if (!ed || ed.closed || ed.isTogglingFullscreen) return;
+    this.activeNvimId = ed.editorId;
     ed.fullscreen = !ed.fullscreen;
     await this.reattachNvimOverlayAwait(ed, cx);
     if (ed.split) {
@@ -1837,9 +2098,10 @@ export default class MatrixView extends View {
     cx?.notify?.();
   }
 
-  async resizeNvimOverlayAwait(width, height, done, cx) {
-    const ed = this.nvimEd;
+  async resizeNvimOverlayAwait(width, height, done, cx, editorId = null) {
+    const ed = this.resolveNvimEditor(editorId);
     if (!ed || ed.closed || ed.hiddenByTab || !Number.isFinite(width) || !Number.isFinite(height)) return;
+    this.activeNvimId = ed.editorId;
     const nextW = clamp(Math.round(width), 460, 1680);
     const nextH = clamp(Math.round(height), 300, 980);
     if (nextW === ed.width && nextH === ed.height && !done) return;
@@ -1855,8 +2117,8 @@ export default class MatrixView extends View {
     }
   }
 
-  async requestCloseNvimEditorAwait(cx) {
-    const ed = this.nvimEd;
+  async requestCloseNvimEditorAwait(cx, editorId = null) {
+    const ed = this.resolveNvimEditor(editorId);
     if (!ed || ed.closed) return;
     const isDirty = await this.refreshNvimDirtyStateAwait(ed);
     if (isDirty) {
@@ -1864,7 +2126,12 @@ export default class MatrixView extends View {
       this.syncNvimState();
       return;
     }
-    await this.closeNvimEditorAwait(cx, { save: false, discardNew: Boolean(ed.isNew && !ed.everSaved), quiet: false });
+    await this.closeNvimEditorAwait(cx, {
+      editorId: ed.editorId,
+      save: false,
+      discardNew: Boolean(ed.isNew && !ed.everSaved),
+      quiet: false,
+    });
   }
 
   herdrTabExists(tabId) {
@@ -1879,54 +2146,106 @@ export default class MatrixView extends View {
   }
 
   syncNvimTabVisibility(cx = null) {
-    const ed = this.nvimEd;
-    if (!ed || ed.closed) return;
-    // If the owner tab itself was closed, cleanly terminate the hidden Neovim & temp files!
-    if (ed.ownerTab && !this.herdrTabExists(ed.ownerTab)) {
-      if (cx?.spawn) {
-        cx.spawn(async c => {
-          await this.closeNvimEditorAwait(c, { save: false, discardNew: Boolean(ed.isNew && !ed.everSaved), quiet: true });
-        });
-      } else {
-        this.closeAllFloatingEditors(null, true);
+    this.syncRunPtyTabVisibility();
+    if (!this.nvimEditors || this.nvimEditors.size === 0) return;
+    const curTab = this.activeHerdrTabId();
+    const mOpen = shared(MATRIX_OPEN_KEY);
+    let changed = false;
+    for (const ed of [...this.nvimEditors.values()]) {
+      if (ed.closed) continue;
+      if (ed.ownerTab && !this.herdrTabExists(ed.ownerTab)) {
+        if (cx?.spawn) {
+          cx.spawn(async c => {
+            await this.closeNvimEditorAwait(c, {
+              editorId: ed.editorId,
+              save: false,
+              discardNew: Boolean(ed.isNew && !ed.everSaved),
+              quiet: true,
+            });
+          });
+        } else {
+          this.closeSingleEditorSync(ed);
+        }
+        continue;
       }
-      return;
+      const matrixVisibleOnOwner = Boolean(
+        mOpen && typeof mOpen === "object"
+        && (!ed.ownerTab || !curTab || (curTab === ed.ownerTab && (!mOpen.tab || mOpen.tab === ed.ownerTab)))
+      );
+      if (!matrixVisibleOnOwner) {
+        if (!ed.hiddenByTab) {
+          ed.hiddenByTab = true;
+          const ov = ed.overlayId;
+          ed.overlayId = null;
+          try { if (ov) closeOverlay(ov); } catch (_) {}
+          changed = true;
+        }
+      } else if (ed.hiddenByTab) {
+        ed.hiddenByTab = false;
+        try { ed.overlayId = this.openNvimOverlayWindow(ed); } catch (_) {}
+        changed = true;
+      }
     }
+    if (changed) this.syncNvimState();
+  }
+
+  syncRunPtyTabVisibility() {
+    const rp = this.runPty;
+    if (!rp || rp.closed) return;
     const curTab = this.activeHerdrTabId();
     const mOpen = shared(MATRIX_OPEN_KEY);
     const matrixVisibleOnOwner = Boolean(
       mOpen && typeof mOpen === "object"
-      && (!ed.ownerTab || !curTab || (curTab === ed.ownerTab && (!mOpen.tab || mOpen.tab === ed.ownerTab)))
+      && (!rp.ownerTab || !curTab || (curTab === rp.ownerTab && (!mOpen.tab || mOpen.tab === rp.ownerTab)))
     );
     if (!matrixVisibleOnOwner) {
-      if (!ed.hiddenByTab) {
-        ed.hiddenByTab = true;
-        const ov = ed.overlayId;
-        ed.overlayId = null;
+      if (!rp.hiddenByTab) {
+        rp.hiddenByTab = true;
+        const ov = rp.overlayId;
+        rp.overlayId = null;
         try { if (ov) closeOverlay(ov); } catch (_) {}
-        this.syncNvimState();
+        this.syncRunPtyState();
       }
-    } else if (ed.hiddenByTab) {
-      ed.hiddenByTab = false;
-      try { ed.overlayId = this.openNvimOverlayWindow(ed); } catch (_) {}
-      this.syncNvimState();
+    } else if (rp.hiddenByTab) {
+      rp.hiddenByTab = false;
+      try { rp.overlayId = this.openRunPtyOverlay(rp); } catch (_) {}
+      this.syncRunPtyState();
+    }
+  }
+
+  closeSingleEditorSync(ed) {
+    if (!ed || ed.closed) return;
+    ed.closed = true;
+    this.nvimEditors?.delete(ed.editorId);
+    if (this.activeNvimId === ed.editorId) this.activeNvimId = null;
+    try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
+    try { hc(["kill", ed.tid]); } catch (_) {}
+    try { exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 400 }); } catch (_) {}
+  }
+
+  async closeAllFloatingEditorsAwait(cx, quiet = false) {
+    if (!this.nvimEditors || this.nvimEditors.size === 0) return;
+    const all = [...this.nvimEditors.values()];
+    for (let i = 0; i < all.length; i++) {
+      await this.closeNvimEditorAwait(cx, {
+        editorId: all[i].editorId,
+        save: false,
+        quiet: quiet || i < all.length - 1,
+      });
     }
   }
 
   closeAllFloatingEditors(cx = null, quiet = false) {
-    if (!this.nvimEd) return;
+    if (!this.nvimEditors || this.nvimEditors.size === 0) return;
     if (cx?.spawn) {
       cx.spawn(async c => {
-        await this.closeNvimEditorAwait(c, { save: false, quiet });
+        await this.closeAllFloatingEditorsAwait(c, quiet);
       });
     } else {
-      const ed = this.nvimEd;
-      ed.closed = true;
-      this.nvimEd = null;
-      try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
-      try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
-      try { hc(["kill", ed.tid]); } catch (_) {}
-      try { exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 400 }); } catch (_) {}
+      for (const ed of [...this.nvimEditors.values()]) {
+        this.closeSingleEditorSync(ed);
+      }
+      this.syncNvimState();
     }
   }
 
@@ -1934,11 +2253,13 @@ export default class MatrixView extends View {
     const save = typeof opts === "boolean" ? false : Boolean(opts.save);
     const discardNew = typeof opts === "boolean" ? false : Boolean(opts.discardNew);
     const quiet = typeof opts === "boolean" ? opts : Boolean(opts.quiet);
-    const ed = this.nvimEd;
+    const targetId = typeof opts === "object" ? (opts.editorId || null) : null;
+    const ed = this.resolveNvimEditor(targetId);
     if (!ed || ed.closed) return;
     ed.closed = true;
-    this.nvimEd = null;
-    try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
+    this.nvimEditors?.delete(ed.editorId);
+    if (this.activeNvimId === ed.editorId) this.activeNvimId = null;
+    this.syncNvimState();
 
     // Explicit-save-only: ONLY write (`:wa`) when user explicitly chose "Save & Close"!
     const quitCmd = save ? "<C-\\><C-n>:silent! wa<CR>:qa!<CR>" : "<C-\\><C-n>:qa!<CR>";
@@ -1961,7 +2282,7 @@ export default class MatrixView extends View {
     if (this.alive && !quiet) {
       await this.reloadOpenBundlesAwait(cx);
       const curTab = this.activeHerdrTabId();
-      if (!ed.ownerTab || !curTab || curTab === ed.ownerTab) {
+      if (!this.hasVisibleFloatingEditor() && (!ed.ownerTab || !curTab || curTab === ed.ownerTab)) {
         this.focusSelf(cx);
       }
       this.notifyAll(cx);
@@ -1975,13 +2296,12 @@ export default class MatrixView extends View {
       let missCount = 0;
       let ticks = 0;
       try {
-        while (this.alive && this.nvimEd === ed && !ed.closed) {
+        while (this.alive && this.nvimEditors?.get(ed.editorId) === ed && !ed.closed) {
           ticks += 1;
 
-          // 1. Tab-scoped visibility: hide overlay immediately when switching tabs (keeping live `tid`!),
-          //    auto-cleanup if the owner tab was closed, and restore exact same live `tid` on return!
+          // 1. Tab-scoped visibility across all open editors
           this.syncNvimTabVisibility(c);
-          if (!this.alive || this.nvimEd !== ed || ed.closed) break;
+          if (!this.alive || this.nvimEditors?.get(ed.editorId) !== ed || ed.closed) break;
 
           // 2. Check if user exited Neovim directly via `:q` / `:wq`
           if (!ed.isTogglingFullscreen) {
@@ -2002,19 +2322,20 @@ export default class MatrixView extends View {
                 } catch (_) {
                   reallyLive = true;
                 }
-                if (!this.alive || this.nvimEd !== ed || ed.closed) break;
+                if (!this.alive || this.nvimEditors?.get(ed.editorId) !== ed || ed.closed) break;
                 if (reallyLive) {
                   seenLive = true;
                   missCount = 0;
                 } else {
                   ed.closed = true;
-                  this.nvimEd = null;
+                  this.nvimEditors?.delete(ed.editorId);
+                  if (this.activeNvimId === ed.editorId) this.activeNvimId = null;
                   try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
-                  try { setShared(MATRIX_NVIM_STATE_KEY, null); } catch (_) {}
+                  this.syncNvimState();
                   try { await exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 500 }); } catch (_) {}
                   await this.reloadOpenBundlesAwait(c);
                   const nowTab = this.activeHerdrTabId();
-                  if (!ed.ownerTab || !nowTab || nowTab === ed.ownerTab) {
+                  if (!this.hasVisibleFloatingEditor() && (!ed.ownerTab || !nowTab || nowTab === ed.ownerTab)) {
                     this.focusSelf(c);
                   }
                   this.notifyAll(c);
@@ -2027,7 +2348,7 @@ export default class MatrixView extends View {
           // 3. Event-driven dirty (`● unsaved`) & explicit `:w` save detection via tiny state file!
           if (!ed.hiddenByTab) {
             const st = await this.readNvimStateFileAwait(ed);
-            if (!this.alive || this.nvimEd !== ed || ed.closed) break;
+            if (!this.alive || this.nvimEditors?.get(ed.editorId) !== ed || ed.closed) break;
             if (st) {
               if (st.dirty !== Boolean(ed.dirty)) {
                 ed.dirty = st.dirty;
@@ -2039,7 +2360,7 @@ export default class MatrixView extends View {
                 ed.everSaved = true;
                 ed.confirmClose = false;
                 await c.sleep(60);
-                if (!this.alive || this.nvimEd !== ed || ed.closed) break;
+                if (!this.alive || this.nvimEditors?.get(ed.editorId) !== ed || ed.closed) break;
                 await this.reloadOpenBundlesAwait(c);
               }
             }
@@ -2053,9 +2374,10 @@ export default class MatrixView extends View {
   async reloadOpenBundlesAwait(cx) {
     const view = await this.dispatchCmdAwait({ op: "reload_node_bundles" }, cx);
     if (!this.alive || !view) return;
-    if (this.nvimEd && !this.nvimEd.closed) {
-      const prob = (view.problems || []).find(p => p.severity === "error");
-      this.nvimEd.error = prob ? prob.message : null;
+    if (this.nvimEditors && this.nvimEditors.size > 0) {
+      for (const ed of this.nvimEditors.values()) {
+        if (!ed.closed) ed.error = this.findEditorError(ed, view.problems);
+      }
       this.syncNvimState();
     }
     this.notifyAll(cx);
@@ -2119,8 +2441,19 @@ export default class MatrixView extends View {
   }
 
   runButtonHintText() {
+    if (this.runPty && !this.runPty.closed) {
+      return "Stop running interactive terminal process";
+    }
     if (this.runHereConfirm) {
       return "Modifies files on disk · Click or press ^R again to confirm running in Matrix";
+    }
+    if (this.graph?.debug?.active) {
+      return this.graph.debug.paused_at_breakpoint
+        ? "Continue running past breakpoint until the next breakpoint or end"
+        : "Run remaining steps until next breakpoint or end";
+    }
+    if (this.graph?.has_interactive) {
+      return "Run interactively inside a floating terminal window (pauses for prompts/TUIs and resumes)";
     }
     const lr = this.graph?.last_run;
     if (lr) {
@@ -2137,7 +2470,328 @@ export default class MatrixView extends View {
     return "Run the full graph inside Matrix without closing";
   }
 
+  toggleBreakpoint(nodeId, cx) {
+    if (nodeId == null) return;
+    this.dispatchCmd({ op: "toggle_breakpoint", node_id: Number(nodeId) }, cx);
+  }
+
+  debugReset(cx) {
+    this.runHereConfirm = false;
+    this.statusMsg = null;
+    if (this.runPty && !this.runPty.closed) {
+      cx.spawn(async c => {
+        await this.stopRunPtyAwait(c);
+        await this.dispatchCmdAwait({ op: "debug_reset" }, c);
+      });
+      return;
+    }
+    this.dispatchCmd({ op: "debug_reset" }, cx);
+  }
+
+  debugStep(cx) {
+    if (this.runPty && !this.runPty.closed) return;
+    this.runHereConfirm = false;
+    this.statusMsg = null;
+    this.dispatchCmd({ op: "debug_step" }, cx, () => {
+      this.handlePendingInteractiveStep(cx, false);
+    });
+  }
+
+  handlePendingInteractiveStep(cx, continueAfter = false) {
+    const pi = this.graph?.debug?.pending_interactive;
+    if (!pi) return;
+    this.launchRunPty({
+      cmd: pi.cmd,
+      cwd: pi.cwd || this.graph?.cwd || ".",
+      title: `Step: ${pi.node_name || `#${pi.node_id}`}`,
+      isStep: true,
+      nodeId: pi.node_id,
+      stdinFile: pi.stdin_file || "",
+      continueAfter: Boolean(continueAfter),
+    }, cx);
+  }
+
+  syncRunPtyState() {
+    const rp = this.runPty;
+    if (!rp || rp.closed) {
+      try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
+      return;
+    }
+    try {
+      setShared(MATRIX_RUN_PTY_KEY, {
+        title: rp.title,
+        isStep: Boolean(rp.isStep),
+        overlayId: rp.overlayId || null,
+        tid: rp.tid || null,
+        ownerTab: rp.ownerTab || null,
+      });
+    } catch (_) {}
+  }
+
+  openRunPtyOverlay(rp) {
+    return openOverlay({
+      kind: "window",
+      key: "matrix-run-pty",
+      width: 820,
+      height: 500,
+      layout: {
+        type: "column",
+        children: [
+          { type: "block", size: { px: 34 }, content: { mod: "matrix-editor-chrome", props: { role: "run_pty_titlebar" } } },
+          { type: "block", content: { terminal: rp.tid } },
+        ],
+      },
+    });
+  }
+
+  stopRunPtySync() {
+    const rp = this.runPty;
+    if (!rp || rp.closed) return;
+    rp.closed = true;
+    rp.stopped = true;
+    this.runPty = null;
+    try { if (rp.overlayId) closeOverlay(rp.overlayId); } catch (_) {}
+    try { if (rp.tid) hc(["kill", rp.tid]); } catch (_) {}
+    try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
+    if (rp.prefix) {
+      try {
+        exec("rm", ["-f", `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`, `${rp.prefix}.rc`, `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`], { timeout: 500 });
+      } catch (_) {}
+    }
+  }
+
+  async stopRunPtyAwait(cx = null) {
+    const rp = this.runPty;
+    if (!rp || rp.closed) return;
+    rp.closed = true;
+    rp.stopped = true;
+    this.runPty = null;
+    try { if (rp.overlayId) closeOverlay(rp.overlayId); } catch (_) {}
+    if (rp.tid) {
+      try { await hc(["kill", rp.tid]); } catch (_) {}
+    }
+    try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
+    if (rp.prefix) {
+      try {
+        await exec("rm", ["-f", `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`, `${rp.prefix}.rc`, `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`], { timeout: 800 });
+      } catch (_) {}
+    }
+    if (cx) {
+      this.focusSelf(cx);
+      this.notifyAll(cx);
+    }
+  }
+
+  launchRunPty(opts, cx) {
+    if (this.runPty && !this.runPty.closed) return;
+    cx.spawn(async c => {
+      await this.launchRunPtyAwait(opts, c);
+    });
+  }
+
+  async launchRunPtyAwait(opts, cx) {
+    const cmd = String(opts?.cmd || "").trim();
+    if (!cmd) {
+      this.statusMsg = { err: false, text: "Nothing to run — wire a node first." };
+      this.notifyAll(cx);
+      return;
+    }
+    const cwd = String(opts?.cwd || this.graph?.cwd || ".");
+    const stamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
+    const prefix = `/tmp/mx_pty_${stamp}`;
+    const scriptFile = `${prefix}.sh`;
+    const outFile = `${prefix}.out`;
+    const errFile = `${prefix}.err`;
+    const rcFile = `${prefix}.rc`;
+    const outFifo = `${prefix}.ofifo`;
+    const errFifo = `${prefix}.efifo`;
+    const stdinFile = String(opts?.stdinFile || "");
+
+    const wr = await exec(
+      "sh",
+      ["-c", 'umask 077; printf "%s\\n" "$2" > "$1"', "--", scriptFile, cmd],
+      { timeout: 2000 }
+    );
+    if (wr?.code !== 0) {
+      this.statusMsg = { err: true, text: "Failed to prepare interactive script" };
+      this.notifyAll(cx);
+      return;
+    }
+
+    const wrapper = [
+      'S="$1"; O="$2"; E="$3"; R="$4"; IN="$5"; OF="$6"; EF="$7"',
+      'umask 077; : > "$O"; : > "$E"; rc=0',
+      'if [ -n "$IN" ] && [ -f "$IN" ]; then',
+      '  mkfifo "$OF" "$EF"',
+      '  tee "$O" < "$OF" & t1=$!',
+      '  tee "$E" < "$EF" >&2 & t2=$!',
+      '  bash "$S" < "$IN" > "$OF" 2> "$EF"; rc=$?',
+      '  wait "$t1" "$t2" 2>/dev/null || true; rm -f "$OF" "$EF"',
+      'elif grep -Eq \'(^|[;&|[:space:]])(nvim|vim|vi|less|more|htop|btop|top|lazygit|ranger|yazi|mc)([[:space:]]|$)\' "$S"; then',
+      '  bash "$S"; rc=$?',
+      'else',
+      '  mkfifo "$OF" "$EF"',
+      '  tee "$O" < "$OF" & t1=$!',
+      '  tee "$E" < "$EF" >&2 & t2=$!',
+      '  bash "$S" > "$OF" 2> "$EF"; rc=$?',
+      '  wait "$t1" "$t2" 2>/dev/null || true; rm -f "$OF" "$EF"',
+      'fi',
+      'printf "%d" "$rc" > "$R"',
+    ].join("\n");
+
+    let tid = null;
+    try {
+      const sp = await hc([
+        "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json",
+        "--cwd", cwd, "--",
+        "bash", "-c", wrapper, "--", scriptFile, outFile, errFile, rcFile, stdinFile, outFifo, errFifo,
+      ]);
+      const parsed = safeJson(typeof sp === "string" ? sp : sp?.stdout);
+      tid = (parsed?.address || parsed?.id) ? String(parsed.address || parsed.id) : null;
+    } catch (_) {}
+
+    if (!tid) {
+      try { await exec("rm", ["-f", scriptFile, outFile, errFile, rcFile, outFifo, errFifo], { timeout: 500 }); } catch (_) {}
+      this.statusMsg = { err: true, text: "Failed to launch interactive terminal" };
+      this.notifyAll(cx);
+      return;
+    }
+
+    const rp = {
+      tid,
+      prefix,
+      cmd,
+      cwd,
+      title: String(opts?.title || "Interactive Run"),
+      isStep: Boolean(opts?.isStep),
+      nodeId: opts?.nodeId ?? null,
+      continueAfter: Boolean(opts?.continueAfter),
+      ownerTab: this.activeHerdrTabId(),
+      overlayId: null,
+      hiddenByTab: false,
+      closed: false,
+      stopped: false,
+      startedAt: Date.now(),
+    };
+    this.runPty = rp;
+    try {
+      rp.overlayId = this.openRunPtyOverlay(rp);
+    } catch (_) {}
+    this.syncRunPtyState();
+    this.notifyAll(cx);
+
+    let exitCode = 0;
+    let seenLive = false;
+    let missCount = 0;
+    let ticks = 0;
+    try {
+      while (this.alive && !rp.closed) {
+        if (cx?.sleep) await cx.sleep(120);
+        if (!this.alive || rp.closed) break;
+        ticks += 1;
+        this.syncRunPtyTabVisibility();
+        const rcCheck = await exec("sh", ["-c", '[ -f "$1" ] && cat "$1"', "--", rcFile], { timeout: 800 });
+        if (rcCheck?.code === 0 && String(rcCheck.stdout || "").trim() !== "") {
+          exitCode = parseInt(String(rcCheck.stdout).trim(), 10);
+          if (!Number.isFinite(exitCode)) exitCode = 0;
+          break;
+        }
+        let inTerms = false;
+        try {
+          const list = terminals() || [];
+          inTerms = list.some(t => (t.id === tid || t.address === tid) && t.state !== "exited");
+        } catch (_) {}
+        if (inTerms) {
+          seenLive = true;
+          missCount = 0;
+        } else if (seenLive || ticks >= 10) {
+          missCount += 1;
+          if (missCount >= 3) {
+            // One last re-check in case rcFile was written milliseconds before exit
+            const rcLate = await exec("sh", ["-c", '[ -f "$1" ] && cat "$1"', "--", rcFile], { timeout: 500 });
+            if (rcLate?.code === 0 && String(rcLate.stdout || "").trim() !== "") {
+              exitCode = parseInt(String(rcLate.stdout).trim(), 10);
+              if (!Number.isFinite(exitCode)) exitCode = 0;
+            }
+            break;
+          }
+        }
+      }
+    } finally {
+      const wasStopped = rp.stopped;
+      const durMs = Math.max(1, Date.now() - rp.startedAt);
+      rp.closed = true;
+      if (this.runPty === rp) this.runPty = null;
+      try { if (rp.overlayId) closeOverlay(rp.overlayId); } catch (_) {}
+      try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
+
+      if (this.alive && !wasStopped) {
+        if (rp.isStep && rp.nodeId != null) {
+          await this.dispatchCmdAwait({
+            op: "record_debug_step_result",
+            node_id: rp.nodeId,
+            stdout_file: outFile,
+            stderr_file: errFile,
+            exit_code: exitCode,
+            duration_ms: durMs,
+          }, cx);
+        } else {
+          await this.dispatchCmdAwait({
+            op: "record_run_result",
+            cmd: rp.cmd,
+            stdout_file: outFile,
+            stderr_file: errFile,
+            exit_code: exitCode,
+            duration_ms: durMs,
+          }, cx);
+          this.sel = { nodeIds: [], wireIds: [] };
+          this.inspectorOpen = true;
+          this.scrollInspectorTo(0);
+          this.liveOutScroll = 0;
+        }
+      }
+
+      try {
+        await exec("rm", ["-f", scriptFile, outFile, errFile, rcFile, outFifo, errFifo], { timeout: 800 });
+      } catch (_) {}
+
+      if (this.alive) {
+        this.focusSelf(cx);
+        this.notifyAll(cx);
+        // Seamless multi-prompt auto-resume when running with breakpoints / Continue!
+        if (!wasStopped && rp.isStep && rp.continueAfter && exitCode === 0) {
+          const dbg = this.graph?.debug;
+          if (dbg?.active && dbg.next_node_id != null && !dbg.paused_at_breakpoint) {
+            await this.dispatchCmdAwait({ op: "debug_continue" }, cx);
+            this.handlePendingInteractiveStep(cx, true);
+          }
+        }
+      }
+    }
+  }
+
   runInMatrix(cx) {
+    if (this.runPty && !this.runPty.closed) {
+      cx.spawn(async c => { await this.stopRunPtyAwait(c); });
+      return;
+    }
+
+    // 1. If mid-step OR active breakpoints exist, `Run` drives `DebugContinue` (pausing at breakpoints & interactive TUIs!)
+    if (this.graph?.debug?.active || this.graph?.has_breakpoints) {
+      this.runHereConfirm = false;
+      this.statusMsg = null;
+      this.dispatchCmd({ op: "debug_continue" }, cx, () => {
+        this.handlePendingInteractiveStep(cx, true);
+        if (!this.graph?.debug?.paused_at_breakpoint && !this.graph?.debug?.pending_interactive && this.graph?.last_run) {
+          this.sel = { nodeIds: [], wireIds: [] };
+          this.inspectorOpen = true;
+          this.scrollInspectorTo(0);
+          this.liveOutScroll = 0;
+        }
+      });
+      return;
+    }
+
     const hasMutating = this.graph?.gate_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
     if (hasMutating && !this.runHereConfirm) {
       this.runHereConfirm = true;
@@ -2151,6 +2805,22 @@ export default class MatrixView extends View {
     const force = this.runHereConfirm;
     this.runHereConfirm = false;
     this.statusMsg = null;
+
+    // 2. If any active routed node is `effect="interactive"` (read/fzf/gum/nvim), launch floating Interactive PTY!
+    if (this.graph?.has_interactive) {
+      this.launchRunPty({
+        cmd: this.graph?.bash || "",
+        cwd: this.graph?.cwd || ".",
+        title: this.graph?.title ? `Run · ${this.graph.title}` : "Interactive Run",
+        isStep: false,
+        nodeId: null,
+        stdinFile: "",
+        continueAfter: false,
+      }, cx);
+      return;
+    }
+
+    // 3. Fast headless execution inside Matrix
     this.dispatchCmd({ op: "run_in_matrix", force }, cx, () => {
       this.sel = { nodeIds: [], wireIds: [] };
       this.inspectorOpen = true;
@@ -2584,6 +3254,15 @@ export default class MatrixView extends View {
     if (!ed || !item?.path) return;
     const nextVal = String(item.path);
     ed.value = nextVal;
+    if (ed.kind === "session_cwd") {
+      this.pathSuggestions = [];
+      this.textEdit = null;
+      this.retireTextEdit(ed, cx);
+      this.dispatchCmd({ op: "set_session_cwd", cwd: nextVal }, cx);
+      this.focusSelf(cx);
+      this.notifyAll(cx);
+      return;
+    }
     if (item.is_dir) {
       // Directory picked: drill into folder smoothly and refresh suggestions!
       ed.focused = true;
@@ -2608,7 +3287,9 @@ export default class MatrixView extends View {
   // ---- Herdr Files Drag-and-Drop into `cat` node, Inspector, or Canvas ----
 
   findPathFieldForNode(node) {
-    if (!node || !Array.isArray(node.controls)) return null;
+    if (!node) return null;
+    if (node.node_type === "in") return "cwd";
+    if (!Array.isArray(node.controls)) return null;
     const hit = node.controls.find(c => !c.wired && (c.widget === "file" || c.widget === "glob"))
       || node.controls.find(c => !c.wired && c.widget === "text");
     return hit ? hit.field : null;
@@ -2750,6 +3431,12 @@ export default class MatrixView extends View {
     const joined = formatted[0];
 
     if (target?.kind === "node" && target.node) {
+      if (target.node.node_type === "in") {
+        if (this.textEdit?.kind === "session_cwd") this.cancelActiveTextEdit(cx, true);
+        this.sel = { nodeIds: [target.node.id], wireIds: [] };
+        await this.dispatchCmdAwait({ op: "set_session_cwd", cwd: accepted[0] }, cx);
+        return;
+      }
       const field = target.field || this.findPathFieldForNode(target.node);
       if (field) {
         if (this.textEdit?.kind === "field" && this.textEdit.nodeId === target.node.id && this.textEdit.field === field) {
@@ -2762,8 +3449,14 @@ export default class MatrixView extends View {
     }
 
     if (target?.kind === "inspector") {
+      const selNode = (this.graph?.nodes || []).find(n => this.sel.nodeIds.includes(n.id));
+      if (selNode?.node_type === "in") {
+        if (this.textEdit?.kind === "session_cwd") this.cancelActiveTextEdit(cx, true);
+        await this.dispatchCmdAwait({ op: "set_session_cwd", cwd: accepted[0] }, cx);
+        return;
+      }
       const node = target.node
-        || (this.graph?.nodes || []).find(n => this.sel.nodeIds.includes(n.id))
+        || selNode
         || (this.graph?.nodes || []).find(n => this.findPathFieldForNode(n) != null);
       const field = target.field || (node ? this.findPathFieldForNode(node) : null);
       if (node && field) {
@@ -2880,7 +3573,7 @@ export default class MatrixView extends View {
     this.camera.zoom = newZ;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     if (this.hasWorldOverlays()) this.notifyOverlayOnly(cx);
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   onCanvasWheel(ev, cx) {
@@ -4472,6 +5165,25 @@ export default class MatrixView extends View {
     }
   }
 
+  beginInCwdEdit(node, inline, cx) {
+    if (!node) return;
+    this.sel = { nodeIds: [node.id], wireIds: [] };
+    this.beginTextEdit({
+      kind: "session_cwd",
+      nodeId: node.id,
+      field: "cwd",
+      value: String(this.graph?.cwd || ""),
+      placeholder: "Directory path (empty to reset)…",
+      multiLine: false,
+      inline: Boolean(inline),
+      suggestPaths: true,
+    }, cx);
+  }
+
+  setSessionCwd(cwd, cx) {
+    this.dispatchCmd({ op: "set_session_cwd", cwd: String(cwd ?? "") }, cx);
+  }
+
   beginInlineFieldEdit(node, fieldName, cx) {
     if (!node) return;
     const ctrl = (node.controls || []).find(c => c.field === fieldName);
@@ -4551,6 +5263,17 @@ export default class MatrixView extends View {
           try { if (this.palette) c.notify(this.palette); } catch (_) {}
         } else if (ed.suggestPaths) {
           this.queryPathSuggestions(next, c);
+        } else if (ed.kind === "field" && ed.field === "extra_flags") {
+          const toks = String(next || "").split(/\s+/);
+          const lastTok = toks[toks.length - 1] || "";
+          const liveNode = (this.graph?.nodes || []).find(n => n.id === ed.nodeId);
+          if (liveNode && lastTok.startsWith("-")) {
+            this.showFlagHints = true;
+            const ntype = liveNode.node_type;
+            c.spawn(async c2 => {
+              await this.loadFlagHintsAwait(ntype, lastTok, c2);
+            });
+          }
         }
       });
       state.on("focus", () => { ed.focused = true; });
@@ -4618,6 +5341,8 @@ export default class MatrixView extends View {
         field: ed.field,
         value: val,
       }, cx);
+    } else if (ed.kind === "session_cwd") {
+      this.dispatchCmd({ op: "set_session_cwd", cwd: val }, cx);
     } else if (ed.kind === "bash") {
       if (val.trim()) {
         this.dispatchCmd({ op: "parse_bash_line", text: val, commit: true }, cx, () => {
@@ -4647,7 +5372,7 @@ export default class MatrixView extends View {
       node_ids: nodeIds || [],
       script_node_id: scriptNodeId ?? null,
       name,
-      family: "yours",
+      family: this.defaultUnlockedCategoryId(),
       project_only: false,
     }, cx);
   }
@@ -4656,8 +5381,12 @@ export default class MatrixView extends View {
     this.dispatchCmd({ op: "reset_factory_node", node_type: nodeType }, cx, view => {
       if (!view?.problems?.length) {
         this.statusMsg = { err: false, text: `Factory reset restored ${nodeType} bundle` };
-        if (this.nvimEd && !this.nvimEd.closed && this.nvimEd.nodeType === nodeType) {
-          this.closeAllFloatingEditors(cx, true);
+        if (this.nvimEditors) {
+          for (const ed of [...this.nvimEditors.values()]) {
+            if (!ed.closed && ed.nodeType === nodeType) {
+              cx.spawn(async c => this.closeNvimEditorAwait(c, { editorId: ed.editorId, save: false, quiet: true }));
+            }
+          }
         }
       }
     });
@@ -4878,24 +5607,45 @@ export default class MatrixView extends View {
         })
         .child(svg(iconPath).size(14).text_color(active ? CYAN : MUTED));
 
+    const dbg = g?.debug || null;
+    const dbgActive = Boolean(dbg?.active);
+    const ptyRunning = Boolean(this.runPty && !this.runPty.closed);
     const lr = g?.last_run || null;
     const curDataRev = g?.data_rev ?? g?.rev ?? 0;
     const lrFresh = Boolean(lr && (lr.data_rev || lr.rev || 0) >= curDataRev);
     const runOk = lrFresh ? lr.exit_code === 0 : null;
-    const runCol = this.runHereConfirm
-      ? ORANGE
-      : runOk === true
-        ? GREEN
-        : runOk === false
+    const runCol = ptyRunning
+      ? RED
+      : this.runHereConfirm
+        ? ORANGE
+        : dbg?.paused_at_breakpoint
+          ? GREEN
+          : g?.has_interactive
+            ? VIOLET
+            : runOk === true
+              ? GREEN
+              : runOk === false
+                ? RED
+                : CYAN;
+    const runDotCol = ptyRunning
+      ? RED
+      : this.runHereConfirm
+        ? ORANGE
+        : dbg?.paused_at_breakpoint
           ? RED
-          : CYAN;
-    const runDotCol = this.runHereConfirm
-      ? ORANGE
-      : runOk === true
-        ? GREEN
-        : runOk === false
-          ? RED
-          : null;
+          : runOk === true
+            ? GREEN
+            : runOk === false
+              ? RED
+              : null;
+    const runLabel = ptyRunning
+      ? "Stop"
+      : this.runHereConfirm
+        ? "Confirm"
+        : dbg?.paused_at_breakpoint
+          ? "Continue"
+          : "Run";
+    const stepLabel = dbgActive ? `${dbg.done_count}/${dbg.total_count}` : "Step";
 
     const header = h_flex()
       .id("mx-header")
@@ -4979,35 +5729,100 @@ export default class MatrixView extends View {
           )
       )
       .child(
-        // CENTER ZONE: Transport Run button (always dead center!)
+        // CENTER ZONE: Transport Bar — [ ↺ ] (left when mid-step) + [ ▶ Run / ■ Stop ] + [ ⏭ Step ]
         h_flex()
-          .id("mx-btn-run-here")
+          .id("mx-transport-bar")
           .flex_none()
-          .h(28)
           .items_center()
           .gap(6)
-          .px(14)
-          .rounded(6)
-          .bg(alpha(runCol, runOk === false ? 0.26 : 0.18))
-          .border(1)
-          .border_color(runCol)
-          .text_size(12.5)
-          .font_weight(700)
-          .text_color(WHITE)
-          .cursor_pointer()
-          .on_hover((entering, cx) => {
-            this.runBtnHovered = entering;
-            this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", entering);
-            cx.notify();
-          })
-          .on_mouse_down("left", (_e, cx) => {
-            this.runInMatrix(cx);
-          })
-          .when(Boolean(runDotCol), el =>
-            el.child(div().w(7).h(7).flex_none().rounded_full().bg(runDotCol))
+          .when(dbgActive, el =>
+            el.child(
+              div()
+                .id("mx-btn-debug-reset")
+                .w(28)
+                .h(28)
+                .flex_none()
+                .rounded(6)
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(INPUT_BG)
+                .border(1)
+                .border_color(alpha(AMBER, 0.55))
+                .cursor_pointer()
+                .hover(s => s.bg(alpha(AMBER, 0.18)))
+                .on_hover((entering, cx) => {
+                  this.setGlobalHint("mx-btn-debug-reset", "Reset step debugger back to start", "", entering);
+                  if (entering) cx.notify();
+                })
+                .on_mouse_down("left", (_e, cx) => {
+                  this.debugReset(cx);
+                })
+                .child(svg(ICON_RESET).size(13).text_color(AMBER))
+            )
           )
-          .child(svg(ICON_PLAY).size(11).text_color(runCol))
-          .child(this.runHereConfirm ? "Confirm" : "Run")
+          .child(
+            h_flex()
+              .id("mx-btn-run-here")
+              .flex_none()
+              .h(28)
+              .items_center()
+              .gap(6)
+              .px(13)
+              .rounded(6)
+              .bg(alpha(runCol, ptyRunning || runOk === false ? 0.26 : 0.18))
+              .border(1)
+              .border_color(runCol)
+              .text_size(12.5)
+              .font_weight(700)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_hover((entering, cx) => {
+                this.runBtnHovered = entering;
+                this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", entering);
+                cx.notify();
+              })
+              .on_mouse_down("left", (_e, cx) => {
+                this.runInMatrix(cx);
+              })
+              .when(Boolean(runDotCol), el =>
+                el.child(div().w(7).h(7).flex_none().rounded_full().bg(runDotCol))
+              )
+              .child(svg(ptyRunning ? ICON_STOP : ICON_PLAY).size(11).text_color(runCol))
+              .child(runLabel)
+          )
+          .child(
+            h_flex()
+              .id("mx-btn-debug-step")
+              .flex_none()
+              .h(28)
+              .items_center()
+              .gap(5)
+              .px(11)
+              .rounded(6)
+              .bg(dbgActive ? alpha(CYAN, 0.2) : INPUT_BG)
+              .border(1)
+              .border_color(ptyRunning ? BORDER_SUBTLE : dbgActive ? CYAN : BORDER)
+              .text_size(12)
+              .font_weight(600)
+              .text_color(ptyRunning ? DIM : WHITE)
+              .cursor_pointer()
+              .hover(s => ptyRunning ? s : s.bg(alpha(CYAN, 0.16)).border_color(CYAN))
+              .on_hover((entering, cx) => {
+                this.setGlobalHint(
+                  "mx-btn-debug-step",
+                  "Step one node at a time (runs regardless of node effect)",
+                  "",
+                  entering
+                );
+                if (entering) cx.notify();
+              })
+              .on_mouse_down("left", (_e, cx) => {
+                this.debugStep(cx);
+              })
+              .child(svg(ICON_STEP).size(12).text_color(ptyRunning ? DIM : CYAN))
+              .child(stepLabel)
+          )
       )
       .child(
         // RIGHT ZONE: Canvas controls + single crisp Close icon
@@ -5462,6 +6277,121 @@ export default class MatrixView extends View {
 
     const hasExtDrag = Boolean(shared(FILES_DRAG_KEY));
 
+    const pm = this.palNodeMenu;
+    const palNodeMenuOverlay = pm
+      ? div()
+          .id("mx-palnode-menu-backdrop")
+          .absolute()
+          .inset_0()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            this.closePaletteNodeMenu(cx);
+          })
+          .on_mouse_down("right", (_e, cx) => {
+            cx.stop_propagation();
+            this.closePaletteNodeMenu(cx);
+          })
+          .child(
+            v_flex()
+              .id("mx-palnode-menu")
+              .absolute()
+              .left(pm.x)
+              .top(pm.y)
+              .w(196)
+              .p(5)
+              .gap(3)
+              .rounded(7)
+              .bg("#0e1913")
+              .border(1)
+              .border_color(BORDER_HI)
+              .shadow_lg()
+              .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+              .child(
+                div()
+                  .px(7)
+                  .py(3)
+                  .text_size(10.5)
+                  .font_weight(700)
+                  .text_color(MUTED)
+                  .truncate()
+                  .child(safeText(pm.name))
+              )
+              .child(
+                div()
+                  .id("mx-palnode-menu-edit")
+                  .w_full()
+                  .px(7)
+                  .py(5)
+                  .rounded(4)
+                  .text_size(12)
+                  .font_weight(600)
+                  .text_color(CYAN)
+                  .cursor_pointer()
+                  .hover(st => st.bg(alpha(CYAN, 0.16)))
+                  .on_mouse_down("left", (_e, cx) => {
+                    cx.stop_propagation();
+                    const nd = pm.node;
+                    this.closePaletteNodeMenu(cx, true);
+                    this.openFloatingEditorForPaletteNode(nd, cx);
+                  })
+                  .child("✎ Edit run.sh · node.kdl")
+              )
+              .when(pm.isFactoryOverride, el =>
+                el.child(
+                  div()
+                    .id("mx-palnode-menu-reset")
+                    .w_full()
+                    .px(7)
+                    .py(5)
+                    .rounded(4)
+                    .text_size(12)
+                    .text_color(AMBER)
+                    .cursor_pointer()
+                    .hover(st => st.bg(alpha(AMBER, 0.16)))
+                    .on_mouse_down("left", (_e, cx) => {
+                      cx.stop_propagation();
+                      const nt = pm.nodeType;
+                      this.closePaletteNodeMenu(cx, true);
+                      this.resetFactoryNode(nt, cx);
+                    })
+                    .child("↺ Reset to Default")
+                )
+              )
+              .when(pm.canDelete, el =>
+                el.child(
+                  div()
+                    .id("mx-palnode-menu-del")
+                    .w_full()
+                    .px(7)
+                    .py(5)
+                    .rounded(4)
+                    .text_size(12)
+                    .text_color(RED)
+                    .cursor_pointer()
+                    .hover(st => st.bg(alpha(RED, 0.18)))
+                    .on_mouse_down("left", (_e, cx) => {
+                      cx.stop_propagation();
+                      const nt = pm.nodeType;
+                      const nm = pm.name;
+                      this.closePaletteNodeMenu(cx, true);
+                      this.openDeleteModal(nt, nm, cx);
+                    })
+                    .child("Delete Node")
+                )
+              )
+              .when(!pm.canDelete && pm.catLocked, el =>
+                el.child(
+                  div()
+                    .px(7)
+                    .py(4)
+                    .text_size(10.5)
+                    .text_color(DIM)
+                    .child("Category locked · unlock to delete")
+                )
+              )
+          )
+      : null;
+
     let root = v_flex()
       .id("matrix-root")
       .relative()
@@ -5478,6 +6408,8 @@ export default class MatrixView extends View {
         const activeSearch = this.activePinnedWireSearch();
         if (this.catMenu) {
           this.closeCategoryMenu(cx);
+        } else if (this.palNodeMenu) {
+          this.closePaletteNodeMenu(cx);
         } else if (this.closeModal) {
           this.closeCloseModal(cx);
         } else if (this.deleteModal) {
@@ -5571,7 +6503,8 @@ export default class MatrixView extends View {
       )
       .when(Boolean(subgridBar), el => el.child(subgridBar))
       .child(workspace)
-      .when(Boolean(catMenuOverlay), el => el.child(catMenuOverlay));
+      .when(Boolean(catMenuOverlay), el => el.child(catMenuOverlay))
+      .when(Boolean(palNodeMenuOverlay), el => el.child(palNodeMenuOverlay));
 
     // Attach global window drag listeners ONLY while a Matrix drag or Files sidebar drag is active!
     // (0 idle overhead across Herdr when not dragging!)

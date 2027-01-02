@@ -29,6 +29,10 @@ pub struct GraphNode {
     pub span: Option<(usize, usize)>,
     #[serde(default)]
     pub bypassed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_cmd: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_matches: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -60,6 +64,9 @@ pub struct GraphState {
     /// Optional Gated node ID (`s`): previews/runs only the ancestor subgraph up to this node.
     #[serde(default, alias = "solo_node_id")]
     pub gate_node_id: Option<u32>,
+    /// Active step-debugger breakpoint node IDs (sorted & deduplicated).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub breakpoints: Vec<u32>,
 }
 
 impl GraphState {
@@ -73,6 +80,7 @@ impl GraphState {
             dirty_topology: false,
             dirty_nodes: Vec::new(),
             gate_node_id: None,
+            breakpoints: Vec::new(),
         }
     }
 
@@ -120,6 +128,7 @@ impl GraphState {
             dirty_topology: true,
             dirty_nodes: Vec::new(),
             gate_node_id: None,
+            breakpoints: Vec::new(),
         };
         sub.emit_bash(reg)
     }

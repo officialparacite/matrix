@@ -419,6 +419,8 @@ export class InspectorView extends View {
     const byp = Boolean(node.bypassed);
 
     const items = [];
+    const dbgBanner = this.renderDebugBanner();
+    if (dbgBanner) items.push(dbgBanner);
 
     // Header card with plain-English tag explanation
     items.push(
@@ -598,6 +600,176 @@ export class InspectorView extends View {
         );
       }
       items.push(diagBox);
+    }
+
+    // 1-click Read-Rule Conflict Switcher (`[cat] [bat] [script]` preserving args & wires!)
+    const altMatches = Array.isArray(node.alt_matches) ? node.alt_matches : [];
+    if (altMatches.length >= 2) {
+      const choices = [...altMatches];
+      if (!choices.includes("script")) choices.push("script");
+      const pillRow = h_flex().w_full().gap(6).flex_wrap();
+      for (let i = 0; i < choices.length; i++) {
+        const cid = choices[i];
+        const active = cid === node.node_type;
+        pillRow.child(
+          div()
+            .id(`mx-swap-match-${node.id}-${cid}`)
+            .px(9)
+            .py(4)
+            .rounded(5)
+            .bg(active ? alpha(CYAN, 0.24) : INPUT_BG)
+            .border(1)
+            .border_color(active ? CYAN : BORDER)
+            .text_size(12)
+            .font_weight(active ? 700 : 500)
+            .text_color(active ? WHITE : FG)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              if (!active) h.swapMatchedNode(node.id, cid, cx);
+            })
+            .child(cid === "script" ? "script (raw)" : safeText(cid))
+        );
+      }
+      items.push(
+        v_flex()
+          .w_full()
+          .flex_none()
+          .p(10)
+          .rounded(8)
+          .bg(CARD_BG)
+          .border(1)
+          .border_color(alpha(AMBER, 0.55))
+          .gap(6)
+          .child(
+            div()
+              .text_size(11.5)
+              .font_weight(700)
+              .text_color(AMBER)
+              .child(`MATCHED ${altMatches.length} NODES · SWAP IN PLACE`)
+          )
+          .child(pillRow)
+      );
+    }
+
+    // Editable `IN` Working Directory (`cwd`) inside Inspector (with path suggestions, Files drop & Reset!)
+    if (node.node_type === "in") {
+      const curCwd = h.graph?.cwd || "";
+      const origCwd = h.graph?.orig_cwd || curCwd;
+      const cwdChanged = Boolean(origCwd && curCwd && curCwd !== origCwd);
+      const editingCwd =
+        h.textEdit &&
+        h.textEdit.kind === "session_cwd" &&
+        !h.textEdit.inline &&
+        Boolean(h.textEdit.state);
+      const sugs = editingCwd && Array.isArray(h.pathSuggestions) ? h.pathSuggestions : [];
+      const cwdBox = v_flex()
+        .w_full()
+        .flex_none()
+        .p(11)
+        .rounded(9)
+        .bg(CARD_BG)
+        .border(1)
+        .border_color(cwdChanged ? alpha(CYAN, 0.72) : alpha(GREEN, 0.45))
+        .gap(7)
+        .child(
+          h_flex()
+            .justify_between()
+            .items_center()
+            .gap(6)
+            .child(div().text_size(11.5).font_weight(700).text_color(cwdChanged ? CYAN : GREEN).child("WORKING DIRECTORY (IN.cwd)"))
+            .when(cwdChanged, el =>
+              el.child(
+                div()
+                  .id("mx-in-cwd-reset")
+                  .px(7)
+                  .py(2)
+                  .rounded(4)
+                  .bg(alpha(AMBER, 0.16))
+                  .border(1)
+                  .border_color(alpha(AMBER, 0.6))
+                  .text_size(10.5)
+                  .font_weight(600)
+                  .text_color(AMBER)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_e, cx) => {
+                    h.setSessionCwd("", cx);
+                  })
+                  .child("↺ Reset")
+              )
+            )
+        )
+        .child(
+          editingCwd
+            ? div()
+                .id("mx-insp-in-cwd-input")
+                .w_full()
+                .h(34)
+                .px(10)
+                .flex()
+                .items_center()
+                .rounded(6)
+                .bg(INPUT_BG)
+                .border(1.5)
+                .border_color(CYAN)
+                .on_mouse_down("left", (_e, cx) => cx.stop_propagation())
+                .child(Input.new(h.textEdit.state).w_full().h_full().text_size(13).text_color(WHITE))
+            : div()
+                .id("mx-insp-in-cwd-btn")
+                .w_full()
+                .px(10)
+                .py(7)
+                .rounded(6)
+                .bg(INPUT_BG)
+                .border(1)
+                .border_color(BORDER)
+                .text_size(12.5)
+                .text_color(cwdChanged ? CYAN : FG)
+                .truncate()
+                .cursor_text()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.beginInCwdEdit(node, false, cx);
+                })
+                .child(safeText(curCwd || "~"))
+        )
+        .child(
+          div()
+            .text_size(11)
+            .text_color(DIM)
+            .child(
+              cwdChanged
+                ? "Changed from terminal cwd — Bash wraps cleanly in `(cd ... && ...)`."
+                : "Matches terminal cwd (zero extra Bash). Click to edit or drop a folder from Files."
+            )
+        );
+      if (sugs.length > 0) {
+        const sugList = v_flex().w_full().gap(3);
+        for (let i = 0; i < Math.min(6, sugs.length); i++) {
+          const sg = sugs[i];
+          if (!sg?.path) continue;
+          sugList.child(
+            div()
+              .id(`mx-in-cwd-sug-${i}`)
+              .w_full()
+              .px(8)
+              .py(4)
+              .rounded(4)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER_SUBTLE)
+              .text_size(11.5)
+              .text_color(sg.is_dir ? CYAN : FG)
+              .truncate()
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => {
+                cx.stop_propagation();
+                h.pickPathSuggestion(sg, cx);
+              })
+              .child(safeText(sg.path))
+          );
+        }
+        cwdBox.child(sugList);
+      }
+      items.push(cwdBox);
     }
 
     // Sub-Grid Dive Controls (Nested visual graphs for block & script nodes)
@@ -961,6 +1133,28 @@ export class InspectorView extends View {
             .child(isGatedHere ? "⇥ Gated here" : "⇥ Gate")
         );
       }
+      if (node.node_type !== "tap" && node.node_type !== "in" && node.node_type !== "out") {
+        const hasBp = Boolean(node.breakpoint);
+        actions.child(
+          div()
+            .id("mx-insp-bp-btn")
+            .flex_1()
+            .px(9)
+            .py(8)
+            .rounded(6)
+            .bg(hasBp ? alpha(RED, 0.24) : CARD_BG)
+            .border(1)
+            .border_color(hasBp ? RED : BORDER)
+            .text_size(12.5)
+            .font_weight(600)
+            .text_color(hasBp ? RED : FG)
+            .cursor_pointer()
+            .on_mouse_down("left", (_e, cx) => {
+              h.toggleBreakpoint(node.id, cx);
+            })
+            .child(hasBp ? "● Breakpoint" : "○ Breakpoint")
+        );
+      }
       if (node.node_type !== "tap" && node.node_type !== "in") {
         actions.child(
           div()
@@ -1029,52 +1223,31 @@ export class InspectorView extends View {
       );
     }
 
-    // Bundle lifecycle actions (Reset to Default / Delete custom bundle)
-    if (node.is_factory_override || node.can_delete) {
-      const bundleRow = h_flex().gap(7).w_full().flex_none();
-      if (node.is_factory_override) {
-        bundleRow.child(
-          div()
-            .id(`mx-insp-reset-${node.id}`)
-            .flex_1()
-            .px(9)
-            .py(6)
-            .rounded(6)
-            .bg(alpha(AMBER, 0.16))
-            .border(1)
-            .border_color(alpha(AMBER, 0.6))
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(AMBER)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.resetFactoryNode(node.node_type, cx);
-            })
-            .child("↺ Reset to Default")
-        );
-      }
-      if (node.can_delete) {
-        bundleRow.child(
-          div()
-            .id(`mx-insp-del-bundle-${node.id}`)
-            .flex_1()
-            .px(9)
-            .py(6)
-            .rounded(6)
-            .bg(alpha(RED, 0.14))
-            .border(1)
-            .border_color(alpha(RED, 0.55))
-            .text_size(11.5)
-            .font_weight(600)
-            .text_color(RED)
-            .cursor_pointer()
-            .on_mouse_down("left", (_e, cx) => {
-              h.openDeleteModal(node.node_type, node.name, cx);
-            })
-            .child("Delete Node Bundle")
-        );
-      }
-      items.push(bundleRow);
+    // Factory Reset (permanent deletion of user nodes lives in Mods Browser right-click menu!)
+    if (node.is_factory_override) {
+      items.push(
+        div()
+          .id(`mx-insp-reset-${node.id}`)
+          .w_full()
+          .flex_none()
+          .px(9)
+          .py(6)
+          .rounded(6)
+          .bg(alpha(AMBER, 0.16))
+          .border(1)
+          .border_color(alpha(AMBER, 0.6))
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(11.5)
+          .font_weight(600)
+          .text_color(AMBER)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            h.resetFactoryNode(node.node_type, cx);
+          })
+          .child("↺ Reset to Default")
+      );
     }
 
     if (node.node_type === "script" || node.node_type === "command" || node.node_type === "block") {
@@ -1131,7 +1304,7 @@ export class InspectorView extends View {
 
     // Live Scopes (stdout + stderr + exit code + bytes + ms)
     if (scope) {
-      const hasErr = Boolean(scope.stderr_head?.length) || (scope.exit_code != null && scope.exit_code !== 0);
+      const hasErr = Boolean(scope.stderr_head?.length) || Boolean(scope.exit_failed);
       const statusCol = scope.pinned ? CYAN : node.effect === "changes" ? ORANGE : hasErr ? RED : GREEN;
       const metaBits = [];
       if (scope.exit_code != null) metaBits.push(`exit ${scope.exit_code}`);
@@ -1272,9 +1445,11 @@ export class InspectorView extends View {
 
     if (c.widget === "select" && Array.isArray(c.options) && c.options.length > 0) {
       const cur = String(c.value ?? c.options[0]);
+      const labels = Array.isArray(c.option_labels) && c.option_labels.length === c.options.length ? c.option_labels : null;
       const optRow = h_flex().w_full().gap(6).flex_wrap();
       for (let i = 0; i < c.options.length; i++) {
         const opt = String(c.options[i]);
+        const lbl = labels ? String(labels[i]) : opt;
         const active = opt === cur;
         optRow.child(
           div()
@@ -1297,7 +1472,7 @@ export class InspectorView extends View {
             .on_mouse_down("left", (_e, cx) => {
               h.setNodeField(node.id, c.field, opt, cx);
             })
-            .child(safeText(opt))
+            .child(safeText(lbl))
         );
       }
       return v_flex()
@@ -1327,7 +1502,10 @@ export class InspectorView extends View {
       Boolean(h.textEdit.state);
     const isMulti = ((node.node_type === "script" || node.node_type === "block") && c.field === "code") || c.widget === "code";
     const rawVal = String(c.value ?? "");
-    const displayVal = rawVal || "(click to type)";
+    const isSecret = Boolean(c.secret);
+    const displayVal = rawVal
+      ? (isSecret ? "•".repeat(Math.min(16, Math.max(6, rawVal.length))) : rawVal)
+      : (c.required ? "(required — click to type)" : "(click to type)");
     const isPathWidget = c.widget === "file" || c.widget === "glob";
     const suggestions = editing && isPathWidget && Array.isArray(h.pathSuggestions) ? h.pathSuggestions : [];
 
@@ -1829,6 +2007,118 @@ export class InspectorView extends View {
     return card;
   }
 
+  renderDebugBanner() {
+    const h = this.host;
+    const g = h.graph;
+    const dbg = g?.debug;
+    if (!dbg?.active) return null;
+    const nodes = g?.nodes || [];
+    const nextNd = dbg.next_node_id != null ? nodes.find(n => n.id === dbg.next_node_id) : null;
+    const col = dbg.pending_interactive ? VIOLET : dbg.paused_at_breakpoint ? RED : dbg.next_node_id != null ? CYAN : GREEN;
+    const statusLine = dbg.pending_interactive
+      ? `Waiting for interactive PTY on '${dbg.pending_interactive.node_name}'`
+      : dbg.paused_at_breakpoint
+        ? `Paused at breakpoint before '${nextNd?.name || `#${dbg.next_node_id}`}'`
+        : nextNd
+          ? `Next step: '${nextNd.name}' (${dbg.done_count}/${dbg.total_count} done)`
+          : `All ${dbg.total_count} step(s) completed`;
+    return v_flex()
+      .w_full()
+      .flex_none()
+      .p(10)
+      .rounded(8)
+      .bg(alpha(col, 0.12))
+      .border(1)
+      .border_color(alpha(col, 0.72))
+      .gap(7)
+      .child(
+        h_flex()
+          .w_full()
+          .justify_between()
+          .items_center()
+          .child(
+            div()
+              .text_size(11.5)
+              .font_weight(700)
+              .text_color(col)
+              .child(`STEP DEBUGGER · ${dbg.done_count}/${dbg.total_count}`)
+          )
+          .when(Boolean(nextNd), el =>
+            el.child(
+              div()
+                .id("mx-insp-dbg-focus")
+                .px(6)
+                .py(1.5)
+                .rounded(4)
+                .bg(INPUT_BG)
+                .border(1)
+                .border_color(alpha(col, 0.5))
+                .text_size(10.5)
+                .text_color(WHITE)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => h.focusNodeById(nextNd.id, cx))
+                .child("Focus →")
+            )
+          )
+      )
+      .child(div().text_size(12).text_color(FG).child(safeText(statusLine)))
+      .child(
+        h_flex()
+          .w_full()
+          .gap(6)
+          .child(
+            div()
+              .id("mx-insp-dbg-reset")
+              .px(9)
+              .py(5)
+              .rounded(5)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER)
+              .text_size(11.5)
+              .font_weight(600)
+              .text_color(MUTED)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => h.debugReset(cx))
+              .child("↺ Reset")
+          )
+          .child(
+            div()
+              .id("mx-insp-dbg-run")
+              .flex_1()
+              .px(9)
+              .py(5)
+              .rounded(5)
+              .bg(alpha(GREEN, 0.18))
+              .border(1)
+              .border_color(alpha(GREEN, 0.65))
+              .text_size(11.5)
+              .font_weight(700)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => h.runInMatrix(cx))
+              .child(dbg.paused_at_breakpoint ? "▶ Continue" : "▶ Run")
+          )
+          .child(
+            div()
+              .id("mx-insp-dbg-step")
+              .flex_1()
+              .px(9)
+              .py(5)
+              .rounded(5)
+              .bg(alpha(CYAN, 0.18))
+              .border(1)
+              .border_color(alpha(CYAN, 0.65))
+              .text_size(11.5)
+              .font_weight(700)
+              .text_color(WHITE)
+              .cursor_pointer()
+              .on_mouse_down("left", (_e, cx) => h.debugStep(cx))
+              .child("⏭ Step")
+          )
+      );
+  }
+
   renderGraphOverview() {
     const h = this.host;
     const g = h.graph;
@@ -1841,6 +2131,8 @@ export class InspectorView extends View {
     const lastRun = g?.last_run || null;
 
     const items = [];
+    const dbgBanner = this.renderDebugBanner();
+    if (dbgBanner) items.push(dbgBanner);
 
     // Strict Bitwig Audio-Out rule for Inspector LIVE OUTPUT:
     //   1. If Gate (`s`) is active -> inspect Gated node.

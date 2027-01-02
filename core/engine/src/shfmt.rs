@@ -432,6 +432,8 @@ impl<'a> AstToGraph<'a> {
                 fields: n.fields,
                 span: None,
                 bypassed: n.bypassed,
+                raw_cmd: n.raw_cmd,
+                alt_matches: n.alt_matches,
             });
         }
         for w in sub.wires {
@@ -670,6 +672,8 @@ impl<'a> AstToGraph<'a> {
                 gy,
                 fields: matched.fields,
                 span: span_of(st),
+                raw_cmd: Some(matched.raw_cmd),
+                alt_matches: matched.alt_matches,
                 ..Default::default()
             });
             for (field_name, prod_id) in wired_sources {
@@ -803,6 +807,103 @@ struct MatchedCall {
     node_type: String,
     fields: HashMap<String, Value>,
     wired_fields: Vec<(String, WiredArgSource)>,
+    raw_cmd: String,
+    alt_matches: Vec<String>,
+}
+
+fn try_match_item(
+    src: &str,
+    cmd_name: &str,
+    args: &[Value],
+    item: &crate::nodes::RegisteredNode,
+    reg: &NodeRegistry,
+) -> Option<(HashMap<String, Value>, Vec<(String, WiredArgSource)>, i32, usize)> {
+    let read = item.spec.read.as_ref()?;
+    if read.command != cmd_name {
+        return None;
+    }
+    let mut fields = reg.default_fields(&item.spec.id);
+    for c in &item.spec.ui.controls {
+        if c.widget == "switch" {
+            fields.insert(c.field.clone(), Value::Bool(false));
+        }
+    }
+    let mut seen_required: Vec<String> = Vec::new();
+    let mut matched_flag_count: usize = 0;
+    let mut positionals: Vec<&Value> = Vec::new();
+    let mut after_eoo = false;
+
+    for arg in &args[1..] {
+        if !after_eoo {
+            if let Some(lit) = word_literal(arg) {
+                if read.end_of_options.as_deref() == Some(lit.as_str()) {
+                    after_eoo = true;
+                    continue;
+                }
+                if lit.starts_with('-') && lit.len() > 1 {
+                    if let Some(field) = read.flags.get(&lit) {
+                        fields.insert(field.clone(), Value::Bool(true));
+                        matched_flag_count += 1;
+                        continue;
+                    }
+                    if read.required_flags.contains(&lit) {
+                        seen_required.push(lit);
+                        matched_flag_count += 2;
+                        continue;
+                    }
+                    return None;
+                }
+            }
+        }
+        positionals.push(arg);
+    }
+    if !read.required_flags.iter().all(|rf| seen_required.contains(rf)) {
+        return None;
+    }
+    if positionals.len() != read.positional.len() {
+        let accepts_multi_paths = read.positional.len() == 1
+            && read.positional[0] == "paths"
+            && !positionals.is_empty();
+        if !accepts_multi_paths {
+            return None;
+        }
+    }
+
+    let mut wired_fields = Vec::new();
+    if read.positional.len() == 1 && read.positional[0] == "paths" && positionals.len() > 1 {
+        let mut lits = Vec::new();
+        for w in &positionals {
+            if let Some(lit) = word_literal(w) {
+                lits.push(lit);
+            } else {
+                return None;
+            }
+        }
+        fields.insert("paths".into(), Value::String(lits.join(" ")));
+    } else {
+        for (pos_w, fname) in positionals.iter().zip(read.positional.iter()) {
+            if let Some(inner) = word_cmd_subst(src, pos_w) {
+                wired_fields.push((fname.clone(), WiredArgSource::CmdSubst(inner.to_string())));
+                fields.insert(fname.clone(), Value::String(String::new()));
+            } else if let Some(vref) = word_param_ref(pos_w) {
+                if is_matrix_fanout_var(&vref) {
+                    wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
+                    fields.insert(fname.clone(), Value::String(String::new()));
+                } else if fname == "paths" {
+                    fields.insert(fname.clone(), Value::String(format!("${vref}")));
+                } else {
+                    return None;
+                }
+            } else if let Some(lit) = word_literal(pos_w) {
+                fields.insert(fname.clone(), Value::String(lit));
+            } else {
+                return None;
+            }
+        }
+    }
+
+    let specificity = matched_flag_count + read.required_flags.len() * 2 + read.positional.len();
+    Some((fields, wired_fields, read.priority, specificity))
 }
 
 fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedCall> {
@@ -823,99 +924,123 @@ fn match_call_expr(src: &str, st: &Value, reg: &NodeRegistry) -> Option<MatchedC
     }
     let cmd_name = word_literal(&args[0])?;
 
-    for item in reg.all() {
-        let Some(read) = &item.spec.read else {
-            continue;
-        };
-        if read.command != cmd_name {
-            continue;
-        }
-        let mut fields = reg.default_fields(&item.spec.id);
-        for c in &item.spec.ui.controls {
-            if c.widget == "switch" {
-                fields.insert(c.field.clone(), Value::Bool(false));
-            }
-        }
-        let mut seen_required: Vec<String> = Vec::new();
-        let mut positionals: Vec<&Value> = Vec::new();
-        let mut after_eoo = false;
-        let mut ok = true;
+    struct Candidate {
+        node_type: String,
+        fields: HashMap<String, Value>,
+        wired_fields: Vec<(String, WiredArgSource)>,
+        priority: i32,
+        specificity: usize,
+        exact_name: bool,
+    }
 
-        for arg in &args[1..] {
-            if !after_eoo {
-                if let Some(lit) = word_literal(arg) {
-                    if read.end_of_options.as_deref() == Some(lit.as_str()) {
-                        after_eoo = true;
+    let mut cands: Vec<Candidate> = Vec::new();
+    for item in reg.all() {
+        if let Some((fields, wired_fields, priority, specificity)) =
+            try_match_item(src, &cmd_name, args, item, reg)
+        {
+            cands.push(Candidate {
+                node_type: item.spec.id.clone(),
+                fields,
+                wired_fields,
+                priority,
+                specificity,
+                exact_name: item.spec.id == cmd_name,
+            });
+        }
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    // Deterministic smart ranking:
+    // 1) Explicit `priority` in node.kdl (higher wins)
+    // 2) Higher specificity (more matched/required flags)
+    // 3) Exact ID match (`cat` beats `bat` for `command="cat"`)
+    // 4) Alphabetical tie-break
+    cands.sort_by(|a, b| {
+        b.priority
+            .cmp(&a.priority)
+            .then_with(|| b.specificity.cmp(&a.specificity))
+            .then_with(|| b.exact_name.cmp(&a.exact_name))
+            .then_with(|| a.node_type.cmp(&b.node_type))
+    });
+
+    let alt_matches: Vec<String> = if cands.len() >= 2 {
+        cands.iter().map(|c| c.node_type.clone()).collect()
+    } else {
+        Vec::new()
+    };
+    let best = cands.into_iter().next()?;
+    let raw_cmd = slice_span(src, st).trim().to_string();
+    Some(MatchedCall {
+        node_type: best.node_type,
+        fields: best.fields,
+        wired_fields: best.wired_fields,
+        raw_cmd,
+        alt_matches,
+    })
+}
+
+/// Re-parse a single raw Bash command string into a specific target node's fields (for 1-click conflict swap).
+pub fn reparse_single_command_as(
+    raw_cmd: &str,
+    target_type: &str,
+    reg: &NodeRegistry,
+) -> Option<HashMap<String, Value>> {
+    let trimmed = raw_cmd.trim();
+    if target_type == "script" {
+        let mut f = reg.default_fields("script");
+        f.insert("code".into(), Value::String(trimmed.to_string()));
+        return Some(f);
+    }
+    let item = reg.get(target_type)?;
+    let ast = parse_to_json(trimmed).ok()?;
+    let st = ast.get("Stmts")?.as_array()?.first()?;
+    let cmd = st.get("Cmd")?;
+    if cmd.get("Type")?.as_str()? != "CallExpr" {
+        return None;
+    }
+    let args = cmd.get("Args")?.as_array()?;
+    let cmd_name = word_literal(args.first()?)?;
+    if let Some((fields, _, _, _)) = try_match_item(trimmed, &cmd_name, args, item, reg) {
+        return Some(fields);
+    }
+    // Fallback if user swaps to another node whose `read.command` differs: forward positionals + unknown flags cleanly!
+    let mut fields = reg.default_fields(&item.spec.id);
+    let mut extra: Vec<String> = Vec::new();
+    let mut pos: Vec<String> = Vec::new();
+    for arg in &args[1..] {
+        if let Some(lit) = word_literal(arg) {
+            if lit.starts_with('-') && lit.len() > 1 {
+                if let Some(ref rd) = item.spec.read {
+                    if let Some(fl) = rd.flags.get(&lit) {
+                        fields.insert(fl.clone(), Value::Bool(true));
                         continue;
                     }
-                    if lit.starts_with('-') && lit.len() > 1 {
-                        if let Some(field) = read.flags.get(&lit) {
-                            fields.insert(field.clone(), Value::Bool(true));
-                            continue;
-                        }
-                        if read.required_flags.contains(&lit) {
-                            seen_required.push(lit);
-                            continue;
-                        }
-                        ok = false;
-                        break;
-                    }
                 }
-            }
-            positionals.push(arg);
-        }
-        if !ok {
-            continue;
-        }
-        if !read.required_flags.iter().all(|rf| seen_required.contains(rf)) {
-            continue;
-        }
-        if positionals.len() != read.positional.len() {
-            if !(item.spec.id == "cat" && !positionals.is_empty()) {
-                continue;
+                extra.push(lit);
+            } else {
+                pos.push(lit);
             }
         }
-
-        let mut wired_fields = Vec::new();
-        if item.spec.id == "cat" && positionals.len() > 1 {
-            let mut lits = Vec::new();
-            for w in &positionals {
-                if let Some(lit) = word_literal(w) {
-                    lits.push(lit);
-                } else {
-                    return None;
-                }
-            }
-            fields.insert("paths".into(), Value::String(lits.join(" ")));
-        } else {
-            for (pos_w, fname) in positionals.iter().zip(read.positional.iter()) {
-                if let Some(inner) = word_cmd_subst(src, pos_w) {
-                    wired_fields.push((fname.clone(), WiredArgSource::CmdSubst(inner.to_string())));
-                    fields.insert(fname.clone(), Value::String(String::new()));
-                } else if let Some(vref) = word_param_ref(pos_w) {
-                    if is_matrix_fanout_var(&vref) {
-                        wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
-                        fields.insert(fname.clone(), Value::String(String::new()));
-                    } else if item.spec.id == "cat" && fname == "paths" {
-                        fields.insert(fname.clone(), Value::String(format!("${vref}")));
-                    } else {
-                        return None;
-                    }
-                } else if let Some(lit) = word_literal(pos_w) {
-                    fields.insert(fname.clone(), Value::String(lit));
-                } else {
-                    return None;
-                }
-            }
-        }
-
-        return Some(MatchedCall {
-            node_type: item.spec.id.clone(),
-            fields,
-            wired_fields,
-        });
     }
-    None
+    if !pos.is_empty() {
+        if let Some(ref rd) = item.spec.read {
+            if rd.positional.len() == 1 && rd.positional[0] == "paths" {
+                fields.insert("paths".into(), Value::String(pos.join(" ")));
+            } else {
+                for (p, fname) in pos.iter().zip(rd.positional.iter()) {
+                    fields.insert(fname.clone(), Value::String(p.clone()));
+                }
+            }
+        } else if let Some(first_txt) = item.spec.ui.controls.iter().find(|c| matches!(c.widget.as_str(), "glob" | "file" | "text")) {
+            fields.insert(first_txt.field.clone(), Value::String(pos.join(" ")));
+        }
+    }
+    if !extra.is_empty() {
+        fields.insert("extra_flags".into(), Value::String(extra.join(" ")));
+    }
+    Some(fields)
 }
 
 /// Match multi-stage custom nodes against a bash slice via template extraction.

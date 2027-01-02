@@ -4,7 +4,7 @@ node "Container" family="io" effect="reads" summary="Modern Term container outpu
 
   ports {
     out "out" kind="stream" help="container stdout stream (from spool)"
-    out "status" kind="status" help="container exit code"
+    out "status" kind="exit" help="container exit code"
   }
 
   layout badge="container" {

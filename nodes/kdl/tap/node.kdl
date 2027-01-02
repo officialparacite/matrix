@@ -5,7 +5,7 @@ node "Tap" family="io" effect="pure" summary="Live stream tap" resizable=#true g
   ports {
     in "in" kind="any" help="any signal (stream, value, exit, stderr) to tap live"
     out "out" kind="any" help="identical signal forwarded with zero bash overhead"
-    out "status" kind="status" help="upstream exit status"
+    out "status" kind="exit" help="upstream exit status"
   }
 
   layout display="tap" badge="live tap" {

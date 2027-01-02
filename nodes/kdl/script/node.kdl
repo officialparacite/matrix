@@ -5,7 +5,7 @@ node "script" family="shell" effect="unknown" summary="Raw bash block" visible=#
   ports {
     in "in" kind="stream" help="stdin passed to this bash block"
     out "out" kind="stream" help="stdout from this bash block"
-    out "status" kind="status" help="exit status of last command"
+    out "status" kind="exit" help="exit status of last command"
   }
 
   layout badge="{script_badge}" {

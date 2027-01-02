@@ -97,6 +97,7 @@ export const FILES_DRAG_KEY = "ram.files.drag";
 export const HINT_KEY = "ram.hint";
 export const MATRIX_BAR_KEY = "matrix.bar";
 export const MATRIX_NVIM_STATE_KEY = "matrix.nvim.state";
+export const MATRIX_RUN_PTY_KEY = "matrix.runpty.state";
 export const MATRIX_TERM_BLOCKS_KEY = "comet.term.blocks";
 export const KB_TOOK_KEY = "ram.kb.took";
 export const KEY_CONTEXT = "MatrixCanvas";
@@ -109,6 +110,9 @@ export const ICON_BASH = "mods/matrix/icons/bash.svg";
 export const ICON_INSPECTOR = "mods/matrix/icons/inspector.svg";
 export const ICON_CLOSE = "mods/matrix/icons/close.svg";
 export const ICON_PLAY = "mods/matrix/icons/play.svg";
+export const ICON_STEP = "mods/matrix/icons/step.svg";
+export const ICON_RESET = "mods/matrix/icons/reset.svg";
+export const ICON_STOP = "mods/matrix/icons/stop.svg";
 export const ICON_LOCK = "mods/matrix/icons/lock.svg";
 export const ICON_UNLOCK = "mods/matrix/icons/unlock.svg";
 

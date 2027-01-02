@@ -319,6 +319,45 @@ pub enum MatrixCommand {
         id: String,
         locked: bool,
     },
+    /// Swap a matched Bash node between competing `read` candidates or raw `script` (preserving args & wires).
+    SwapMatchedNode {
+        node_id: u32,
+        target_type: String,
+    },
+    /// Change the `IN` boundary node's working directory (`cwd`) for live preview & scoped Bash output.
+    SetSessionCwd {
+        cwd: String,
+    },
+    /// Toggle a step-debugger breakpoint on a node.
+    ToggleBreakpoint {
+        node_id: u32,
+    },
+    /// Execute only the next routed node in topological order (regardless of `effect`).
+    DebugStep,
+    /// Run routed nodes sequentially until hitting an active breakpoint or interactive node (or end).
+    DebugContinue,
+    /// Clear active step-debugger state and clean up temporary step spool files.
+    DebugReset,
+    /// Record captured output from a floating-PTY interactive step node back into the step debugger.
+    RecordDebugStepResult {
+        node_id: u32,
+        stdout_file: String,
+        #[serde(default)]
+        stderr_file: String,
+        exit_code: i32,
+        #[serde(default)]
+        duration_ms: u64,
+    },
+    /// Record captured output from a full interactive floating-PTY `Run` back into `last_run`.
+    RecordRunResult {
+        cmd: String,
+        stdout_file: String,
+        #[serde(default)]
+        stderr_file: String,
+        exit_code: i32,
+        #[serde(default)]
+        duration_ms: u64,
+    },
     Undo,
     Redo,
     WriteScratch {
@@ -354,10 +393,16 @@ pub struct ControlView {
     pub step: Option<i64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub options: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub option_labels: Vec<String>,
     #[serde(default)]
     pub has_port: bool,
     #[serde(default)]
     pub wired: bool,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub visible_when: Option<String>,
     pub help: String,
@@ -396,6 +441,10 @@ pub enum LayoutItemView {
         lines: Option<usize>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         visible_when: Option<String>,
+        #[serde(default)]
+        required: bool,
+        #[serde(default)]
+        secret: bool,
     },
     Preview {
         #[serde(default = "default_one_usize")]
@@ -448,6 +497,10 @@ pub struct NodeView {
     #[serde(default)]
     pub gated: bool,
     #[serde(default)]
+    pub breakpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug_state: Option<String>,
+    #[serde(default)]
     pub locked: bool,
     #[serde(default)]
     pub has_error: bool,
@@ -469,6 +522,10 @@ pub struct NodeView {
     pub extra_flags: String,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub missing_bins: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub alt_matches: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub raw_cmd: Option<String>,
     pub is_user_node: bool,
     pub can_delete: bool,
     #[serde(default)]
@@ -571,7 +628,7 @@ pub struct SnapRules {
     pub forbidden_pairs: Vec<(u32, u32)>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct NodeScope {
     pub in_lines: usize,
     pub out_lines: usize,
@@ -583,6 +640,8 @@ pub struct NodeScope {
     pub stderr_head: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub exit_failed: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
     pub status_text: String,
@@ -699,6 +758,29 @@ pub struct BundlePathsView {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InteractiveStepSpec {
+    pub node_id: u32,
+    pub node_name: String,
+    pub cmd: String,
+    pub cwd: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdin_file: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugView {
+    pub active: bool,
+    pub done_count: usize,
+    pub total_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_node_id: Option<u32>,
+    #[serde(default)]
+    pub paused_at_breakpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_interactive: Option<InteractiveStepSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphView {
     pub rev: u64,
     #[serde(default)]
@@ -707,6 +789,8 @@ pub struct GraphView {
     pub mode: SessionMode,
     pub title: String,
     pub cwd: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub orig_cwd: String,
     pub bash: String,
     pub palette: Vec<PaletteCategory>,
     pub nodes: Vec<NodeView>,
@@ -724,6 +808,12 @@ pub struct GraphView {
     pub last_run: Option<RunResult>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub gate_node_id: Option<u32>,
+    #[serde(default)]
+    pub has_interactive: bool,
+    #[serde(default)]
+    pub has_breakpoints: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub debug: Option<DebugView>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subgrid: Option<SubGridView>,
     #[serde(default)]

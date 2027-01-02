@@ -259,7 +259,7 @@ def test_gestures_autopush_dock_and_kdl_factory_reset(tmp):
 
     # Extra flags + `--help` CLI hints + Group Mute + Run-in-Matrix Diff
     hints = json.loads(subprocess.check_output([MATRIX_BIN, "flags", "--node-type", "grep", "--query", "line-number"], text=True))
-    assert any(h["flag"] == "-n" for h in hints), hints
+    assert any(h["flag"] in ("-n", "--line-number") for h in hints), hints
 
     sample = os.path.join(tmp, "lines.txt")
     with open(sample, "w") as f:
@@ -387,8 +387,51 @@ def test_directory_node_bundles_env_stub_and_hot_reload(tmp):
     print("[PASS] Directory-per-node bundles (node.kdl + run.sh + .matrix_env.sh + README.md) & hoisted execution")
 
 
+def test_phases_a_b_d_cli(tmp):
+    sid = f"e2e-phases-abd-{os.getpid()}"
+    sub = os.path.join(tmp, "worksub")
+    os.makedirs(sub, exist_ok=True)
+    with open(os.path.join(sub, "events.log"), "w") as f:
+        f.write("OK ready\nERR boom1\nOK ping\nERR boom2\n")
+
+    v = run_cmd(sid, {
+        "op": "open_session",
+        "session_id": sid,
+        "mode": "scratch",
+        "cwd": tmp,
+    })
+    out_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "out")
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "cat", "gx": 18, "gy": 4})
+    cat_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "cat")
+    run_cmd(sid, {"op": "set_field", "node_id": cat_id, "field": "paths", "value": "events.log"})
+    v = run_cmd(sid, {"op": "drop_node_on_canvas", "node_type": "grep", "gx": 36, "gy": 4})
+    grep_id = next(n["id"] for n in v["nodes"] if n["node_type"] == "grep")
+    run_cmd(sid, {"op": "set_field", "node_id": grep_id, "field": "text", "value": "ERR"})
+    run_cmd(sid, {"op": "connect", "from_node": cat_id, "from_port": "out", "to_node": grep_id, "to_port": "in"})
+    v = run_cmd(sid, {"op": "connect", "from_node": grep_id, "from_port": "out", "to_node": out_id, "to_port": "stdout"})
+
+    # Phase B: editable IN.cwd scopes Bash + live preview!
+    v = run_cmd(sid, {"op": "set_session_cwd", "cwd": "worksub"})
+    assert v["cwd"].endswith("/worksub") and v["bash"].startswith("(cd "), v["bash"]
+    assert v["scopes"][str(out_id)]["out_head"] == ["ERR boom1", "ERR boom2"], v["scopes"][str(out_id)]
+
+    # Phase D: Breakpoint + DebugContinue pauses before grep, DebugStep completes, DebugReset clears!
+    v = run_cmd(sid, {"op": "toggle_breakpoint", "node_id": grep_id})
+    assert v["has_breakpoints"] is True
+    v = run_cmd(sid, {"op": "debug_continue"})
+    dbg = v.get("debug") or {}
+    assert dbg.get("active") is True and dbg.get("done_count") == 1 and dbg.get("paused_at_breakpoint") is True and dbg.get("next_node_id") == grep_id, dbg
+    v = run_cmd(sid, {"op": "debug_step"})
+    assert v["debug"]["done_count"] == 2 and v["last_run"]["stdout_lines"] == ["ERR boom1", "ERR boom2"], v
+    v = run_cmd(sid, {"op": "debug_reset"})
+    assert v.get("debug") is None
+    run_cmd(sid, {"op": "close_session"})
+    print("[PASS] Phases A/B/D CLI: editable IN.cwd, breakpoints, DebugContinue/Step/Reset")
+
+
 def main():
     tmp = tempfile.mkdtemp(prefix="matrix-e2e-")
+    os.environ["XDG_CONFIG_HOME"] = os.path.join(tmp, "xdg_config")
     try:
         test_doctor_and_clean_slate_kdl_palette()
         test_law1_law2_custom_kdl_and_fanout_real_bash(tmp)
@@ -396,6 +439,7 @@ def main():
         test_gestures_autopush_dock_and_kdl_factory_reset(tmp)
         test_in_out_routing_ansi_and_paths(tmp)
         test_directory_node_bundles_env_stub_and_hot_reload(tmp)
+        test_phases_a_b_d_cli(tmp)
         print("\nALL MATRIX E2E CHECKS PASSED")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

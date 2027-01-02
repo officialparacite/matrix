@@ -132,6 +132,19 @@ pub fn sanitize_category_id(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
+/// Pick the first unlocked custom category from `categories.json`, or `"uncategorized"`
+/// (never resurrecting `"yours"` if the user renamed or deleted it).
+pub fn default_unlocked_category() -> String {
+    let store = load_categories_store();
+    for c in &store.custom {
+        let locked = store.locks.get(&c.id).copied().unwrap_or(false);
+        if !locked && !c.id.is_empty() && !is_builtin_family(&c.id) {
+            return c.id.clone();
+        }
+    }
+    "uncategorized".to_string()
+}
+
 pub fn normalize_family(fam: &str) -> String {
     let low = fam.trim().to_ascii_lowercase();
     match low.as_str() {
@@ -141,7 +154,7 @@ pub fn normalize_family(fam: &str) -> String {
         _ => {
             let clean = sanitize_category_id(&low);
             if clean.is_empty() || clean == "all" || clean == "blocks" {
-                "yours".to_string()
+                default_unlocked_category()
             } else {
                 clean
             }
@@ -420,6 +433,8 @@ pub struct ReadSpec {
     #[serde(default)]
     pub command: String,
     #[serde(default)]
+    pub priority: i32,
+    #[serde(default)]
     pub flags: HashMap<String, String>,
     #[serde(default)]
     pub required_flags: Vec<String>,
@@ -447,9 +462,15 @@ pub struct ControlSpec {
     #[serde(default)]
     pub options: Vec<String>,
     #[serde(default)]
+    pub option_labels: Vec<String>,
+    #[serde(default)]
     pub port: bool,
     #[serde(default)]
     pub mode: Option<PortMode>,
+    #[serde(default)]
+    pub required: bool,
+    #[serde(default)]
+    pub secret: bool,
     #[serde(default)]
     pub visible_when: Option<String>,
     #[serde(default)]
@@ -507,6 +528,39 @@ pub struct NodeFileSpec {
     pub ui: UiSpec,
     #[serde(default)]
     pub exit: BTreeMap<String, ExitSpec>,
+}
+
+impl NodeFileSpec {
+    /// Look up the declared `exit` spec for `code`, matching exact codes (`"1"`) first
+    /// and inclusive ranges (`"2..255"`, `"2..=255"`) second.
+    pub fn exit_info(&self, code: i32) -> Option<&ExitSpec> {
+        if let Some(exact) = self.exit.get(&code.to_string()) {
+            return Some(exact);
+        }
+        for (k, spec) in &self.exit {
+            if let Some((lo_s, hi_s)) = k.split_once("..=").or_else(|| k.split_once("..")) {
+                if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<i32>(), hi_s.trim().parse::<i32>()) {
+                    if code >= lo && code <= hi {
+                        return Some(spec);
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Data-driven failure predicate: uses `node.kdl`'s `exit ... failed=#false/#true` when declared,
+    /// falling back to standard Unix `code != 0`.
+    pub fn is_exit_failed(&self, code: i32) -> bool {
+        self.exit_info(code).map(|e| e.failed).unwrap_or(code != 0)
+    }
+
+    /// Human-readable exit meaning from `node.kdl`, or `"exit N"` by default.
+    pub fn exit_meaning(&self, code: i32) -> String {
+        self.exit_info(code)
+            .map(|e| e.means.clone())
+            .unwrap_or_else(|| format!("exit {code}"))
+    }
 }
 
 fn default_ver() -> u32 {
@@ -669,7 +723,44 @@ impl NodeRegistry {
                 reg.load_dir(&proj);
             }
         }
+        reg.detect_read_conflicts();
         reg
+    }
+
+    fn detect_read_conflicts(&mut self) {
+        let mut read_groups: BTreeMap<(String, i32, Vec<String>), Vec<String>> = BTreeMap::new();
+        for item in self.all() {
+            if !item.spec.visible || is_internal_node_id(&item.spec.id) {
+                continue;
+            }
+            if let Some(ref rs) = item.spec.read {
+                if rs.command.trim().is_empty() {
+                    continue;
+                }
+                let mut req = rs.required_flags.clone();
+                req.sort();
+                read_groups
+                    .entry((rs.command.clone(), rs.priority, req))
+                    .or_default()
+                    .push(item.spec.id.clone());
+            }
+        }
+        for ((cmd, prio, _req), mut matched_ids) in read_groups {
+            if matched_ids.len() >= 2 {
+                matched_ids.sort();
+                self.load_problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: format!(
+                        "Read rule conflict: nodes [{}] all match `read command=\"{cmd}\"` (priority={prio})",
+                        matched_ids.join(", ")
+                    ),
+                    node_id: None,
+                    help: Some(
+                        "Set a unique `read command=\"...\"`, add `priority=10` to prefer one, or remove the copied `read` block".into(),
+                    ),
+                });
+            }
+        }
     }
 
     fn insert(&mut self, item: RegisteredNode) {
@@ -935,25 +1026,56 @@ impl NodeRegistry {
         if matches!(canon, "in" | "out" | "tap" | "script" | "command" | "block" | "container") {
             return false;
         }
-        self.get(canon)
-            .map(|r| r.spec.bash.run.is_some())
-            .unwrap_or(false)
+        self.get(canon).is_some()
     }
 
     /// Primary CLI executable name for `--help` flag suggestions (strictly validated).
     pub fn primary_binary(&self, node_type: &str) -> Option<String> {
         let r = self.get(node_type)?;
-        let run = r.spec.bash.run.as_deref()?;
-        let first = run.split_whitespace().next()?;
-        if !first.is_empty()
-            && first
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        {
-            Some(first.to_string())
-        } else {
-            None
+        let valid_bin = |s: &str| -> Option<String> {
+            let t = s.trim();
+            if !t.is_empty()
+                && t.len() <= 64
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+                && !matches!(t, "set" | "export" | "local" | "if" | "for" | "while" | "case" | "echo" | "true" | "false")
+            {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        };
+        if let Some(ref rd) = r.spec.read {
+            if let Some(b) = valid_bin(&rd.command) {
+                return Some(b);
+            }
         }
+        if let Some(req0) = r.spec.requires.first() {
+            if let Some(b) = valid_bin(req0) {
+                return Some(b);
+            }
+        }
+        if let Some(run) = r.spec.bash.run.as_deref() {
+            if let Some(first) = run.split_whitespace().next() {
+                if let Some(b) = valid_bin(first) {
+                    return Some(b);
+                }
+            }
+        }
+        if let Some(RunShParsed::Script { ref body, .. }) = r.run_parsed {
+            for line in body.lines() {
+                let t = line.trim();
+                if t.is_empty() || t.starts_with('#') || t.starts_with("set ") {
+                    continue;
+                }
+                if let Some(first) = t.split_whitespace().next() {
+                    if let Some(b) = valid_bin(first) {
+                        return Some(b);
+                    }
+                }
+            }
+        }
+        valid_bin(&r.spec.id)
     }
 
     pub fn default_fields(&self, node_type: &str) -> HashMap<String, Value> {
@@ -999,10 +1121,29 @@ impl NodeRegistry {
                     let val_expr = format_run_sh_env_value(c, fields, wired_args);
                     env_parts.push(format!("{}={}", c.field, val_expr));
                 }
-                let call = if env_parts.is_empty() {
+                let base_call = if env_parts.is_empty() {
                     func_name.clone()
                 } else {
                     format!("{} {func_name}", env_parts.join(" "))
+                };
+                // Inject `EXTRA_FLAGS=(...)` as a quoted Bash array for multi-line `run.sh` nodes (omitted when empty!).
+                let extra_raw = fields
+                    .get("extra_flags")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let call = if !extra_raw.is_empty() {
+                    if let Ok(toks) = split_extra_flags(extra_raw) {
+                        if !toks.is_empty() {
+                            format!("{{ EXTRA_FLAGS=({}); {base_call}; }}", toks.join(" "))
+                        } else {
+                            base_call
+                        }
+                    } else {
+                        base_call
+                    }
+                } else {
+                    base_call
                 };
                 if hoisted_script {
                     return call;
@@ -1165,7 +1306,8 @@ impl NodeRegistry {
                 .unwrap_or_else(|| is_builtin_family(cid))
         };
 
-        let build_nodes = |cid: &str| -> Vec<PaletteNodeView> {
+        let mut bin_cache: HashMap<String, bool> = HashMap::new();
+        let mut build_nodes = |cid: &str| -> Vec<PaletteNodeView> {
             let locked_cat = cat_locked(cid);
             self.all()
                 .filter(|r| {
@@ -1252,13 +1394,16 @@ impl NodeRegistry {
                             max: c.max,
                             step: c.step,
                             options: c.options.clone(),
+                            option_labels: c.option_labels.clone(),
                             has_port: c.port,
                             wired: false,
+                            required: c.required,
+                            secret: c.secret,
                             visible_when: c.visible_when.clone(),
                             help: c.help.clone(),
                         })
                         .collect();
-                    let missing_bins = find_missing_bins(&r.spec.requires);
+                    let missing_bins = find_missing_bins_cached(&r.spec.requires, &mut bin_cache);
                     let (default_gw, default_gh) = compute_default_grid_size(&r.spec);
                     PaletteNodeView {
                         node_type: r.spec.id.clone(),
@@ -1335,39 +1480,54 @@ impl NodeRegistry {
     }
 }
 
-/// Check `requires "jq" "rg"` binaries against `PATH` with zero subprocesses.
-pub fn find_missing_bins(requires: &[String]) -> Vec<String> {
+/// Check `requires "jq" "rg"` binaries against `PATH` with zero subprocesses, deduplicated across a cache.
+pub fn find_missing_bins_cached(requires: &[String], cache: &mut HashMap<String, bool>) -> Vec<String> {
     if requires.is_empty() {
         return Vec::new();
     }
-    let path_var = std::env::var_os("PATH").unwrap_or_default();
-    let dirs: Vec<PathBuf> = std::env::split_paths(&path_var).collect();
+    let mut dirs: Option<Vec<PathBuf>> = None;
     let mut missing = Vec::new();
     for bin in requires {
         let name = bin.trim();
         if name.is_empty() {
             continue;
         }
-        let found = if name.contains('/') {
-            let p = Path::new(name);
-            p.is_file()
-                && std::fs::metadata(p)
-                    .map(|m| m.permissions().mode() & 0o111 != 0)
-                    .unwrap_or(false)
+        let found = if let Some(&cached) = cache.get(name) {
+            cached
         } else {
-            dirs.iter().any(|d| {
-                let p = d.join(name);
+            let ok = if name.contains('/') {
+                let p = Path::new(name);
                 p.is_file()
                     && std::fs::metadata(p)
                         .map(|m| m.permissions().mode() & 0o111 != 0)
                         .unwrap_or(false)
-            })
+            } else {
+                let dlist = dirs.get_or_insert_with(|| {
+                    let path_var = std::env::var_os("PATH").unwrap_or_default();
+                    std::env::split_paths(&path_var).collect()
+                });
+                dlist.iter().any(|d| {
+                    let p = d.join(name);
+                    p.is_file()
+                        && std::fs::metadata(p)
+                            .map(|m| m.permissions().mode() & 0o111 != 0)
+                            .unwrap_or(false)
+                })
+            };
+            cache.insert(name.to_string(), ok);
+            ok
         };
         if !found {
             missing.push(name.to_string());
         }
     }
     missing
+}
+
+/// Check `requires "jq" "rg"` binaries against `PATH` with zero subprocesses.
+pub fn find_missing_bins(requires: &[String]) -> Vec<String> {
+    let mut cache = HashMap::new();
+    find_missing_bins_cached(requires, &mut cache)
 }
 
 fn layout_item_height_px(item: &LayoutItemView) -> f32 {

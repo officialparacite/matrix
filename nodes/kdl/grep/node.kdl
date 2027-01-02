@@ -5,7 +5,7 @@ node "grep" family="text" effect="pure" summary="Filter matching lines" {
   ports {
     in "in" kind="stream" help="lines coming in"
     out "out" kind="stream" help="matching lines"
-    out "status" kind="status" help="0 found, 1 none, 2 error"
+    out "status" kind="exit" help="0 found, 1 none, 2 error"
   }
 
   read command="grep" end_of_options="--" {

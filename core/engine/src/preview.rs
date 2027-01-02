@@ -11,8 +11,12 @@
 //!   - Enforces a 2 s timeout with full process-group (`SIGKILL`) cleanup.
 use crate::graph::GraphState;
 use crate::nodes::NodeRegistry;
-use crate::protocol::{EffectReceipt, FlagHint, NodeEffect, NodeScope, PortKind, PortMode, RunResult, WireRole};
+use crate::protocol::{
+    EffectReceipt, FlagHint, InteractiveStepSpec, NodeEffect, NodeScope, PortKind, PortMode,
+    RunResult, WireRole,
+};
 use crate::quoting::{is_valid_ident, list_glob_matches};
+use crate::session::{write_debug_spool, DebugSessionState, DebugStepRecord};
 use std::collections::{HashMap, HashSet};
 use std::io::{Read, Write};
 use std::os::unix::process::CommandExt;
@@ -29,7 +33,7 @@ pub const RUN_IN_MATRIX_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_HELP_BYTES: u64 = 64 * 1024;
 
 /// On-demand bounded `<bin> --help` flag hint parser for the `Extra flags` escape hatch.
-pub fn suggest_cli_flags(bin: &str, query: &str) -> Vec<FlagHint> {
+pub fn suggest_cli_flags(bin: &str, subcmd: Option<&str>, query: &str) -> Vec<FlagHint> {
     let b = bin.trim();
     if b.is_empty()
         || b.len() > 64
@@ -39,10 +43,21 @@ pub fn suggest_cli_flags(bin: &str, query: &str) -> Vec<FlagHint> {
     {
         return Vec::new();
     }
+    let clean_sub = subcmd
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 48
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        });
+    let mut cmd = Command::new(b);
+    if let Some(sc) = clean_sub {
+        cmd.arg(sc);
+    }
     let mut child = match unsafe {
-        Command::new(b)
-            .arg("--help")
+        cmd.arg("--help")
             .env("LC_ALL", "C")
+            .env("NO_COLOR", "1")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -70,7 +85,7 @@ pub fn suggest_cli_flags(bin: &str, query: &str) -> Vec<FlagHint> {
             buf
         })
     });
-    let deadline = Instant::now() + Duration::from_millis(400);
+    let deadline = Instant::now() + Duration::from_millis(300);
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -111,16 +126,23 @@ pub fn suggest_cli_flags(bin: &str, query: &str) -> Vec<FlagHint> {
         if flag_part.len() > 40 || desc_part.is_empty() {
             continue;
         }
-        // Pick the cleanest short/long token for clicking (e.g. `-n, --line-number` -> `-n`)
-        let primary_flag = flag_part
+        // Prefer `--long-flag` (with trailing `=` if `<VAL>` expected) or short `-f` when no long exists
+        let mut primary_flag = flag_part
             .split(',')
-            .next()
+            .map(|p| p.trim())
+            .find(|p| p.starts_with("--"))
+            .or_else(|| flag_part.split(',').next().map(|p| p.trim()))
             .unwrap_or(flag_part)
             .split_whitespace()
             .next()
             .unwrap_or(flag_part)
             .trim()
             .to_string();
+        if let Some((lhs, rhs)) = primary_flag.split_once('=') {
+            if rhs.starts_with('<') || rhs.starts_with('[') || rhs.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                primary_flag = format!("{lhs}=");
+            }
+        }
         if !primary_flag.starts_with('-') || !seen.insert(primary_flag.clone()) {
             continue;
         }
@@ -851,6 +873,7 @@ pub fn evaluate_live_preview(
                         out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
                         stderr_head: Vec::new(),
                         exit_code: Some(0),
+                        exit_failed: false,
                         duration_ms: Some(0),
                         status_text: format!("pinned ({lines} lines)"),
                         pinned: true,
@@ -883,18 +906,10 @@ pub fn evaluate_live_preview(
                     scopes.insert(
                         n.id,
                         NodeScope {
-                            in_lines: 0,
-                            out_lines: 0,
-                            out_bytes: 0,
-                            in_head: Vec::new(),
-                            out_head: Vec::new(),
-                            stderr_head: Vec::new(),
-                            exit_code: None,
-                            duration_ms: None,
                             status_text: "gated".into(),
-                            pinned: false,
                             lifecycle: "gated".into(),
                             scope_mode: "idle".into(),
+                            ..Default::default()
                         },
                     );
                     evaluated.insert(n.id);
@@ -904,7 +919,7 @@ pub fn evaluate_live_preview(
             }
 
             // Incoming TriggerOk (`&&`) / TriggerFail (`||`) gate directly into this node
-            // (exempt `out` and `tap` so exit 1 from `grep` 0-matches still displays cleanly on `OUT`!)
+            // (exempt `out` and `tap` so non-fatal exit codes like `grep` exit 1 still display cleanly!)
             if let Some(tw) = graph
                 .wires
                 .iter()
@@ -924,22 +939,14 @@ pub fn evaluate_live_preview(
                         scopes.insert(
                             n.id,
                             NodeScope {
-                                in_lines: 0,
-                                out_lines: 0,
-                                out_bytes: 0,
-                                in_head: Vec::new(),
-                                out_head: Vec::new(),
-                                stderr_head: Vec::new(),
-                                exit_code: None,
-                                duration_ms: None,
                                 status_text: if tw.role == WireRole::TriggerFail {
                                     "skipped (exit 0)".into()
                                 } else {
                                     format!("halted (exit {up_code})")
                                 },
-                                pinned: false,
                                 lifecycle: "gated".into(),
                                 scope_mode: "idle".into(),
+                                ..Default::default()
                             },
                         );
                         evaluated.insert(n.id);
@@ -965,18 +972,14 @@ pub fn evaluate_live_preview(
                 scopes.insert(
                     n.id,
                     NodeScope {
-                        in_lines: 0,
-                        out_lines: 0,
-                        out_bytes: 0,
-                        in_head: Vec::new(),
                         out_head: vec![short_cwd.clone()],
-                        stderr_head: Vec::new(),
                         exit_code: Some(0),
+                        exit_failed: false,
                         duration_ms: Some(0),
                         status_text: format!("cwd: {short_cwd}"),
-                        pinned: false,
                         lifecycle: "done_ok".into(),
                         scope_mode: "idle".into(),
+                        ..Default::default()
                     },
                 );
                 data_out.insert(n.id, Vec::new());
@@ -1004,18 +1007,17 @@ pub fn evaluate_live_preview(
                 scopes.insert(
                     n.id,
                     NodeScope {
-                        in_lines: 0,
                         out_lines: lines,
                         out_bytes,
-                        in_head: Vec::new(),
                         out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
-                        stderr_head: Vec::new(),
                         exit_code: Some(rc),
+                        exit_failed: rc != 0,
                         duration_ms: Some(0),
                         status_text: format!("pinned ({lines} lines)"),
                         pinned: true,
                         lifecycle: if rc == 0 { "done_ok".into() } else { "done_err".into() },
                         scope_mode: "stream".into(),
+                        ..Default::default()
                     },
                 );
                 data_out.insert(n.id, bytes);
@@ -1036,18 +1038,10 @@ pub fn evaluate_live_preview(
                     scopes.insert(
                         n.id,
                         NodeScope {
-                            in_lines: 0,
-                            out_lines: 0,
-                            out_bytes: 0,
-                            in_head: Vec::new(),
-                            out_head: Vec::new(),
-                            stderr_head: Vec::new(),
-                            exit_code: None,
-                            duration_ms: None,
                             status_text: "disconnected".into(),
-                            pinned: false,
                             lifecycle: "idle".into(),
                             scope_mode: "stream".into(),
+                            ..Default::default()
                         },
                     );
                     evaluated.insert(n.id);
@@ -1060,12 +1054,16 @@ pub fn evaluate_live_preview(
                 let mut combined_out = Vec::new();
                 let mut combined_err = Vec::new();
                 let mut final_code: Option<i32> = None;
+                let mut any_failed = false;
                 let mut total_ms: u64 = 0;
                 for iw in &in_wires {
                     let up_sc = scopes.get(&iw.from_node);
                     let up_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
                     if let Some(c) = exit_codes.get(&iw.from_node).copied() {
                         final_code = Some(c);
+                    }
+                    if up_sc.map(|s| s.exit_failed).unwrap_or(false) {
+                        any_failed = true;
                     }
                     if let Some(ms) = up_sc.and_then(|s| s.duration_ms) {
                         total_ms = total_ms.saturating_add(ms);
@@ -1089,7 +1087,7 @@ pub fn evaluate_live_preview(
                 let out_lines = count_lines(&combined_out);
                 let out_bytes = combined_out.len();
                 let out_head = head_lines(&combined_out, MAX_SCOPE_HEAD_LINES);
-                let has_err = !combined_err.is_empty() || final_code.unwrap_or(0) != 0;
+                let has_err = !combined_err.is_empty() || any_failed;
                 scopes.insert(
                     n.id,
                     NodeScope {
@@ -1100,6 +1098,7 @@ pub fn evaluate_live_preview(
                         out_head,
                         stderr_head: combined_err,
                         exit_code: final_code.or(Some(0)),
+                        exit_failed: any_failed,
                         duration_ms: Some(total_ms),
                         status_text: if out_lines > 0 {
                             format!("{out_lines} ln · {}", format_bytes(out_bytes))
@@ -1148,6 +1147,7 @@ pub fn evaluate_live_preview(
                         out_head: head,
                         stderr_head: Vec::new(),
                         exit_code: up_code,
+                        exit_failed: false,
                         duration_ms: Some(0),
                         status_text: "muted".to_string(),
                         pinned: false,
@@ -1171,18 +1171,10 @@ pub fn evaluate_live_preview(
                     scopes.insert(
                         n.id,
                         NodeScope {
-                            in_lines: 0,
-                            out_lines: 0,
-                            out_bytes: 0,
-                            in_head: Vec::new(),
-                            out_head: Vec::new(),
-                            stderr_head: Vec::new(),
-                            exit_code: None,
-                            duration_ms: None,
                             status_text: "unwired".to_string(),
-                            pinned: false,
                             lifecycle: "idle".into(),
                             scope_mode: "idle".into(),
+                            ..Default::default()
                         },
                     );
                     evaluated.insert(n.id);
@@ -1194,6 +1186,7 @@ pub fn evaluate_live_preview(
                 }
                 let up_scope = scopes.get(&iw.from_node).cloned();
                 let up_code = exit_codes.get(&iw.from_node).copied().or(Some(0));
+                let up_failed = up_scope.as_ref().map(|s| s.exit_failed).unwrap_or(false);
                 let up_node = graph.node(iw.from_node);
                 let ms = up_scope.as_ref().and_then(|s| s.duration_ms);
                 let err_head = up_scope.as_ref().map(|s| s.stderr_head.clone()).unwrap_or_default();
@@ -1211,6 +1204,7 @@ pub fn evaluate_live_preview(
                             out_head: err_head.clone(),
                             stderr_head: err_head,
                             exit_code: up_code,
+                            exit_failed: ln > 0 || up_failed,
                             duration_ms: ms,
                             status_text: format!("stderr · {ln} ln"),
                             pinned: false,
@@ -1221,8 +1215,8 @@ pub fn evaluate_live_preview(
                     data_out.insert(n.id, Vec::new());
                 } else if matches!(iw.role, WireRole::TriggerOk | WireRole::TriggerFail) || iw.from_port == "status" {
                     let c = up_code.unwrap_or(0);
-                    let pulse_line = if c == 0 {
-                        format!("● PULSE OK · exit 0{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
+                    let pulse_line = if !up_failed {
+                        format!("● PULSE OK · exit {c}{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
                     } else {
                         format!("✕ FAULT · exit {c}{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
                     };
@@ -1243,10 +1237,11 @@ pub fn evaluate_live_preview(
                             out_head: head,
                             stderr_head: Vec::new(),
                             exit_code: Some(c),
+                            exit_failed: up_failed,
                             duration_ms: ms,
                             status_text: if c == 0 { "exit 0".into() } else { format!("exit {c}") },
                             pinned: false,
-                            lifecycle: if c == 0 { "done_ok" } else { "done_err" }.into(),
+                            lifecycle: if !up_failed { "done_ok" } else { "done_err" }.into(),
                             scope_mode: "status".into(),
                         },
                     );
@@ -1270,10 +1265,11 @@ pub fn evaluate_live_preview(
                             out_head: raw_head,
                             stderr_head: err_head,
                             exit_code: up_code,
+                            exit_failed: up_failed,
                             duration_ms: ms,
                             status_text: format!("{lines} val"),
                             pinned: false,
-                            lifecycle: if up_code == Some(0) { "done_ok" } else { "done_err" }.into(),
+                            lifecycle: if !up_failed { "done_ok" } else { "done_err" }.into(),
                             scope_mode: "value".into(),
                         },
                     );
@@ -1293,10 +1289,11 @@ pub fn evaluate_live_preview(
                             out_head: head,
                             stderr_head: err_head.clone(),
                             exit_code: up_code,
+                            exit_failed: up_failed,
                             duration_ms: ms,
                             status_text: format!("{lines} ln · {}", format_bytes(out_b)),
                             pinned: false,
-                            lifecycle: if up_code.unwrap_or(0) != 0 || !err_head.is_empty() {
+                            lifecycle: if up_failed || !err_head.is_empty() {
                                 "done_err"
                             } else {
                                 "done_ok"
@@ -1341,18 +1338,17 @@ pub fn evaluate_live_preview(
                         scopes.insert(
                             n.id,
                             NodeScope {
-                                in_lines: 0,
                                 out_lines: lines,
                                 out_bytes: out_b,
-                                in_head: Vec::new(),
                                 out_head: head_lines(&bytes, MAX_SCOPE_HEAD_LINES),
-                                stderr_head: Vec::new(),
                                 exit_code: Some(0),
+                                exit_failed: false,
                                 duration_ms: Some(0),
                                 status_text: format!("pinned ({lines} lines)"),
                                 pinned: true,
                                 lifecycle: "done_ok".into(),
                                 scope_mode: "stream".into(),
+                                ..Default::default()
                             },
                         );
                         data_out.insert(n.id, bytes);
@@ -1377,17 +1373,11 @@ pub fn evaluate_live_preview(
                         n.id,
                         NodeScope {
                             in_lines,
-                            out_lines: 0,
-                            out_bytes: 0,
                             in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
-                            out_head: Vec::new(),
-                            stderr_head: Vec::new(),
-                            exit_code: None,
-                            duration_ms: None,
                             status_text: "paused".to_string(),
-                            pinned: false,
                             lifecycle: "paused".into(),
                             scope_mode: "idle".into(),
+                            ..Default::default()
                         },
                     );
                     evaluated.insert(n.id);
@@ -1411,6 +1401,7 @@ pub fn evaluate_live_preview(
                                     out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
                                     stderr_head: err_head.clone(),
                                     exit_code: Some(code_rc),
+                                    exit_failed: code_rc != 0,
                                     duration_ms: Some(ms),
                                     status_text: format!("live · exit {code_rc}"),
                                     pinned: false,
@@ -1426,17 +1417,14 @@ pub fn evaluate_live_preview(
                                 n.id,
                                 NodeScope {
                                     in_lines,
-                                    out_lines: 0,
-                                    out_bytes: 0,
                                     in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
-                                    out_head: Vec::new(),
                                     stderr_head: vec![msg.clone()],
                                     exit_code: Some(1),
-                                    duration_ms: None,
+                                    exit_failed: true,
                                     status_text: "error".into(),
-                                    pinned: false,
                                     lifecycle: "done_err".into(),
                                     scope_mode: "stderr".into(),
+                                    ..Default::default()
                                 },
                             );
                             exit_codes.insert(n.id, 1);
@@ -1522,21 +1510,15 @@ pub fn evaluate_live_preview(
                     n.id,
                     NodeScope {
                         in_lines,
-                        out_lines: 0,
-                        out_bytes: 0,
                         in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
-                        out_head: Vec::new(),
-                        stderr_head: Vec::new(),
-                        exit_code: None,
-                        duration_ms: None,
                         status_text: match effect {
                             NodeEffect::Changes => "changes · Run".to_string(),
                             NodeEffect::Interactive => "interactive".to_string(),
                             _ => "paused · Run".to_string(),
                         },
-                        pinned: false,
                         lifecycle: "paused".into(),
                         scope_mode: "idle".into(),
+                        ..Default::default()
                     },
                 );
                 evaluated.insert(n.id);
@@ -1570,23 +1552,46 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
+            // Pre-flight `required=#true` guard: wait quietly instead of running incomplete commands (e.g. `rg ""`)
+            if let Some(missing_req) = reg.get(&n.node_type).and_then(|r| {
+                r.spec.ui.controls.iter().find(|c| {
+                    if !c.required || wired_args.contains_key(&c.field) {
+                        return false;
+                    }
+                    match n.fields.get(&c.field) {
+                        None | Some(serde_json::Value::Null) => true,
+                        Some(serde_json::Value::String(s)) => s.trim().is_empty(),
+                        _ => false,
+                    }
+                })
+            }) {
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines,
+                        in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                        status_text: format!("needs {}", missing_req.label),
+                        lifecycle: "waiting".into(),
+                        scope_mode: "idle".into(),
+                        ..Default::default()
+                    },
+                );
+                evaluated.insert(n.id);
+                progressed = true;
+                continue;
+            }
+
             let cmd = reg.render_bash(&n.node_type, &n.fields, &wired_args);
             if !is_safe_pure_bash(&cmd) {
                 scopes.insert(
                     n.id,
                     NodeScope {
                         in_lines,
-                        out_lines: 0,
-                        out_bytes: 0,
                         in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
-                        out_head: Vec::new(),
-                        stderr_head: Vec::new(),
-                        exit_code: None,
-                        duration_ms: None,
                         status_text: "paused · Run".to_string(),
-                        pinned: false,
                         lifecycle: "paused".into(),
                         scope_mode: "idle".into(),
+                        ..Default::default()
                     },
                 );
                 evaluated.insert(n.id);
@@ -1612,10 +1617,12 @@ pub fn evaluate_live_preview(
                     let out_lines = count_lines(&out_bytes);
                     let out_len = out_bytes.len();
                     let err_head = head_lines(&err_bytes, MAX_STDERR_HEAD_LINES);
-                    let status_text = reg
-                        .get(&n.node_type)
-                        .and_then(|r| r.spec.exit.get(&code.to_string()))
-                        .map(|ex| ex.means.clone())
+                    let spec_opt = reg.get(&n.node_type).map(|r| &r.spec);
+                    let failed = spec_opt
+                        .map(|sp| sp.is_exit_failed(code))
+                        .unwrap_or(code != 0);
+                    let status_text = spec_opt
+                        .map(|sp| sp.exit_meaning(code))
                         .unwrap_or_else(|| format!("exit {code}"));
                     scopes.insert(
                         n.id,
@@ -1627,10 +1634,11 @@ pub fn evaluate_live_preview(
                             out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
                             stderr_head: err_head.clone(),
                             exit_code: Some(code),
+                            exit_failed: failed,
                             duration_ms: Some(ms),
                             status_text,
                             pinned: false,
-                            lifecycle: if code == 0 && err_head.is_empty() { "done_ok" } else { "done_err" }.into(),
+                            lifecycle: if !failed && err_head.is_empty() { "done_ok" } else { "done_err" }.into(),
                             scope_mode: "stream".into(),
                         },
                     );
@@ -1642,17 +1650,14 @@ pub fn evaluate_live_preview(
                         n.id,
                         NodeScope {
                             in_lines,
-                            out_lines: 0,
-                            out_bytes: 0,
                             in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
-                            out_head: Vec::new(),
                             stderr_head: vec![msg],
                             exit_code: Some(1),
-                            duration_ms: None,
+                            exit_failed: true,
                             status_text: "error".into(),
-                            pinned: false,
                             lifecycle: "done_err".into(),
                             scope_mode: "stderr".into(),
+                            ..Default::default()
                         },
                     );
                     exit_codes.insert(n.id, 1);
@@ -1670,18 +1675,10 @@ pub fn evaluate_live_preview(
             scopes.insert(
                 n.id,
                 NodeScope {
-                    in_lines: 0,
-                    out_lines: 0,
-                    out_bytes: 0,
-                    in_head: Vec::new(),
-                    out_head: Vec::new(),
-                    stderr_head: Vec::new(),
-                    exit_code: None,
-                    duration_ms: None,
                     status_text: "waiting".into(),
-                    pinned: false,
                     lifecycle: "idle".into(),
                     scope_mode: "idle".into(),
+                    ..Default::default()
                 },
             );
         }
@@ -1698,4 +1695,688 @@ fn format_bytes(b: usize) -> String {
     } else {
         format!("{:.1} MB", b as f64 / (1024.0 * 1024.0))
     }
+}
+
+/// Build a bounded `RunResult` from captured stdout/stderr bytes (used by both
+/// Interactive Floating-PTY `RecordRunResult` and completed Step-Debugger runs).
+pub fn build_run_result_from_bytes(
+    cmd: &str,
+    out: &[u8],
+    err: &[u8],
+    exit_code: i32,
+    duration_ms: u64,
+    prev: Option<&RunResult>,
+    rev: u64,
+    data_rev: u64,
+) -> RunResult {
+    let total_stdout_lines = count_lines(out);
+    let total_bytes = out.len();
+    let stdout_lines = head_lines(out, MAX_SCOPE_HEAD_LINES);
+    let stderr_lines = head_lines(err, MAX_STDERR_HEAD_LINES);
+    let (diff_added, diff_removed, diff_lines) = if let Some(prev_run) = prev {
+        compute_line_diff(&prev_run.stdout_lines, &stdout_lines)
+    } else {
+        (0, 0, Vec::new())
+    };
+    RunResult {
+        rev,
+        data_rev,
+        cmd: cmd.trim().to_string(),
+        exit_code,
+        duration_ms,
+        stdout_lines,
+        stderr_lines,
+        total_stdout_lines,
+        total_bytes,
+        diff_added,
+        diff_removed,
+        diff_lines,
+    }
+}
+
+/// Read bounded captured stdout/stderr files produced by an Interactive Floating-PTY run.
+pub fn build_run_result_from_files(
+    cmd: &str,
+    stdout_file: &str,
+    stderr_file: &str,
+    exit_code: i32,
+    duration_ms: u64,
+    prev: Option<&RunResult>,
+    rev: u64,
+    data_rev: u64,
+) -> RunResult {
+    let out = if !stdout_file.is_empty() {
+        read_bounded_spool(stdout_file).map(|(b, _)| b).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let err = if !stderr_file.is_empty() {
+        read_bounded_spool(stderr_file).map(|(b, _)| b).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    build_run_result_from_bytes(cmd, &out, &err, exit_code, duration_ms, prev, rev, data_rev)
+}
+
+/// Deterministic topological order of executable routed nodes for Step-by-Step Debugging
+/// (excludes structural `in`, `container`, `out`, `tap`, breaking ties left-to-right, top-to-bottom).
+pub fn compute_step_order(graph: &GraphState, reg: &NodeRegistry) -> Vec<u32> {
+    let gate_allowed: Option<HashSet<u32>> = graph.gate_node_id.map(|gid| graph.ancestors_of(gid));
+    let routed: Option<HashSet<u32>> = graph.active_routed_nodes(reg);
+
+    let eligible: HashSet<u32> = graph
+        .nodes
+        .iter()
+        .filter(|n| !matches!(n.node_type.as_str(), "in" | "container" | "out" | "tap"))
+        .filter(|n| gate_allowed.as_ref().map(|s| s.contains(&n.id)).unwrap_or(true))
+        .filter(|n| routed.as_ref().map(|s| s.contains(&n.id)).unwrap_or(true))
+        .map(|n| n.id)
+        .collect();
+
+    if eligible.is_empty() {
+        return Vec::new();
+    }
+
+    let mut indeg: HashMap<u32, usize> = eligible.iter().map(|&id| (id, 0)).collect();
+    let mut adj: HashMap<u32, Vec<u32>> = HashMap::new();
+    for w in &graph.wires {
+        if eligible.contains(&w.from_node) && eligible.contains(&w.to_node) && w.from_node != w.to_node {
+            let list = adj.entry(w.from_node).or_default();
+            if !list.contains(&w.to_node) {
+                list.push(w.to_node);
+                if let Some(d) = indeg.get_mut(&w.to_node) {
+                    *d += 1;
+                }
+            }
+        }
+    }
+
+    let pos_key = |id: u32| -> (i32, i32, u32) {
+        graph
+            .node(id)
+            .map(|n| (n.gx, n.gy, n.id))
+            .unwrap_or((i32::MAX, i32::MAX, id))
+    };
+
+    let mut ready: Vec<u32> = indeg
+        .iter()
+        .filter(|(_, &d)| d == 0)
+        .map(|(&id, _)| id)
+        .collect();
+    ready.sort_by_key(|&id| pos_key(id));
+
+    let mut order = Vec::with_capacity(eligible.len());
+    while !ready.is_empty() {
+        let cur = ready.remove(0);
+        order.push(cur);
+        if let Some(nexts) = adj.get(&cur) {
+            for &nx in nexts {
+                if let Some(d) = indeg.get_mut(&nx) {
+                    *d = d.saturating_sub(1);
+                    if *d == 0 {
+                        ready.push(nx);
+                    }
+                }
+            }
+            ready.sort_by_key(|&id| pos_key(id));
+        }
+    }
+    // Safety fallback if any disconnected cycle remnant existed
+    if order.len() < eligible.len() {
+        let mut rem: Vec<u32> = eligible.into_iter().filter(|id| !order.contains(id)).collect();
+        rem.sort_by_key(|&id| pos_key(id));
+        order.extend(rem);
+    }
+    order
+}
+
+/// Outcome of attempting to execute a single node in Step-by-Step Debug mode.
+pub enum DebugStepOutcome {
+    Completed(DebugStepRecord),
+    NeedsInteractive(InteractiveStepSpec),
+}
+
+fn read_debug_upstream_bytes(
+    from_node: u32,
+    graph: &GraphState,
+    completed: &HashMap<u32, DebugStepRecord>,
+    pinned_node_id: Option<u32>,
+    session_spool: Option<&str>,
+) -> Vec<u8> {
+    if let Some(rec) = completed.get(&from_node) {
+        if let Some(ref f) = rec.stdout_file {
+            if let Some((b, _)) = read_bounded_spool(f) {
+                return b;
+            }
+        }
+        return Vec::new();
+    }
+    if let Some(src) = graph.node(from_node) {
+        if src.node_type == "container" {
+            let sp = src
+                .fields
+                .get("spool_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty())
+                .or(session_spool);
+            if let Some((b, _)) = sp.and_then(read_bounded_spool) {
+                return b;
+            }
+        } else if src.node_type == "block" {
+            let sp = src
+                .fields
+                .get("spool_path")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.is_empty());
+            if let Some((b, _)) = sp.and_then(read_bounded_spool) {
+                return b;
+            }
+        } else if pinned_node_id == Some(from_node) {
+            if let Some((b, _)) = session_spool.and_then(read_bounded_spool) {
+                return b;
+            }
+        }
+    }
+    Vec::new()
+}
+
+/// Execute ONE node in Step-by-Step debug mode (regardless of `effect`!).
+/// - `Pure` / `Reads` / `Changes` / `Unknown`: runs immediately with real upstream stdin/args and captures bounded stdout/stderr/exit.
+/// - `Interactive`: prepares optional stdin spool file and returns `NeedsInteractive` so the frontend pops a live floating PTY!
+pub fn run_single_debug_node(
+    session_id: &str,
+    node_id: u32,
+    graph: &GraphState,
+    reg: &NodeRegistry,
+    cwd: &str,
+    completed: &HashMap<u32, DebugStepRecord>,
+    pinned_node_id: Option<u32>,
+    session_spool: Option<&str>,
+    var_env: &[(String, String)],
+) -> Result<DebugStepOutcome, String> {
+    let n = graph
+        .node(node_id)
+        .ok_or_else(|| format!("node {node_id} not found"))?;
+    let spec_opt = reg.get(&n.node_type).map(|r| &r.spec);
+    let effect = spec_opt.map(|s| s.effect).unwrap_or(NodeEffect::Unknown);
+    let node_name = spec_opt
+        .map(|s| s.name.clone())
+        .unwrap_or_else(|| n.node_type.clone());
+
+    // 1. Incoming TriggerOk (`&&`) / TriggerFail (`||`) gate check
+    if let Some(tw) = graph
+        .wires
+        .iter()
+        .find(|w| w.to_node == n.id && matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail))
+    {
+        if let Some(up) = completed.get(&tw.from_node) {
+            let should_run = !up.gated
+                && ((tw.role == WireRole::TriggerOk && up.exit_code == 0)
+                    || (tw.role == WireRole::TriggerFail && up.exit_code != 0));
+            if !should_run {
+                return Ok(DebugStepOutcome::Completed(DebugStepRecord {
+                    scope: NodeScope {
+                        status_text: if tw.role == WireRole::TriggerFail {
+                            "skipped (exit 0)".into()
+                        } else {
+                            format!("halted (exit {})", up.exit_code)
+                        },
+                        lifecycle: "gated".into(),
+                        scope_mode: "idle".into(),
+                        ..Default::default()
+                    },
+                    stdout_file: None,
+                    exit_code: up.exit_code,
+                    duration_ms: 0,
+                    gated: true,
+                }));
+            }
+        }
+    }
+
+    // 2. Incoming stdin bytes from wired Pipe (if any)
+    let in_wire = graph
+        .wires
+        .iter()
+        .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
+    let in_bytes: Vec<u8> = if let Some(iw) = in_wire {
+        read_debug_upstream_bytes(iw.from_node, graph, completed, pinned_node_id, session_spool)
+    } else {
+        Vec::new()
+    };
+    let in_lines = count_lines(&in_bytes);
+
+    // 3. Bypassed / Muted pass-through
+    if n.bypassed {
+        let up_code = in_wire
+            .and_then(|iw| completed.get(&iw.from_node).map(|r| r.exit_code))
+            .unwrap_or(0);
+        let stdout_file = if !in_bytes.is_empty() {
+            write_debug_spool(session_id, n.id, "out", &in_bytes).ok()
+        } else {
+            None
+        };
+        let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
+        return Ok(DebugStepOutcome::Completed(DebugStepRecord {
+            scope: NodeScope {
+                in_lines,
+                out_lines: in_lines,
+                out_bytes: in_bytes.len(),
+                in_head: head.clone(),
+                out_head: head,
+                stderr_head: Vec::new(),
+                exit_code: Some(up_code),
+                exit_failed: false,
+                duration_ms: Some(0),
+                status_text: "muted (pass-through)".into(),
+                pinned: false,
+                lifecycle: "muted".into(),
+                scope_mode: "stream".into(),
+            },
+            stdout_file,
+            exit_code: up_code,
+            duration_ms: 0,
+            gated: false,
+        }));
+    }
+
+    // 4. Collect wired scalar/int args from upstream completed outputs
+    let mut wired_args = HashMap::new();
+    for cw in graph
+        .wires
+        .iter()
+        .filter(|w| w.to_node == n.id && w.role == WireRole::Capture)
+    {
+        let arg_bytes = read_debug_upstream_bytes(
+            cw.from_node,
+            graph,
+            completed,
+            pinned_node_id,
+            session_spool,
+        );
+        let s = String::from_utf8_lossy(&arg_bytes)
+            .trim_end_matches(&['\r', '\n'][..])
+            .to_string();
+        let field = cw.to_port.strip_prefix("arg:").unwrap_or(&cw.to_port).to_string();
+        let mode = reg.input_port_mode(&n.node_type, &cw.to_port);
+        if mode == PortMode::Int {
+            let num = s.trim().parse::<i64>().unwrap_or(0);
+            wired_args.insert(field, num.to_string());
+        } else {
+            wired_args.insert(field, crate::quoting::quote_arg(&s));
+        }
+    }
+
+    let raw_cmd = if n.node_type == "block" {
+        n.fields
+            .get("code")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string()
+    } else {
+        reg.render_bash(&n.node_type, &n.fields, &wired_args)
+    };
+    let eff_cwd = if n.node_type == "block" {
+        n.fields
+            .get("block_cwd")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty() && Path::new(s).is_dir())
+            .unwrap_or(cwd)
+    } else {
+        cwd
+    };
+    let exec_cmd = if raw_cmd.contains('$') && !var_env.is_empty() {
+        format!("{}{raw_cmd}", build_var_prelude(var_env))
+    } else {
+        raw_cmd
+    };
+
+    // 5. Interactive TUI / prompt node -> hand off to floating Herdr PTY!
+    if effect == NodeEffect::Interactive {
+        let stdin_file = if !in_bytes.is_empty() {
+            write_debug_spool(session_id, n.id, "in", &in_bytes).ok()
+        } else {
+            None
+        };
+        return Ok(DebugStepOutcome::NeedsInteractive(InteractiveStepSpec {
+            node_id: n.id,
+            node_name,
+            cmd: exec_cmd,
+            cwd: eff_cwd.to_string(),
+            stdin_file,
+        }));
+    }
+
+    // 6. Execute single step node regardless of effect (Pure, Reads, Changes, Unknown)!
+    match run_bash_bounded(&exec_cmd, eff_cwd, &in_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
+        Ok((out_bytes, err_bytes, code, ms)) => {
+            let stdout_file = write_debug_spool(session_id, n.id, "out", &out_bytes).ok();
+            let out_lines = count_lines(&out_bytes);
+            let out_len = out_bytes.len();
+            let err_head = head_lines(&err_bytes, MAX_STDERR_HEAD_LINES);
+            let failed = spec_opt
+                .map(|sp| sp.is_exit_failed(code))
+                .unwrap_or(code != 0);
+            let meaning = spec_opt
+                .map(|sp| sp.exit_meaning(code))
+                .unwrap_or_else(|| format!("exit {code}"));
+            Ok(DebugStepOutcome::Completed(DebugStepRecord {
+                scope: NodeScope {
+                    in_lines,
+                    out_lines,
+                    out_bytes: out_len,
+                    in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                    out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
+                    stderr_head: err_head.clone(),
+                    exit_code: Some(code),
+                    exit_failed: failed,
+                    duration_ms: Some(ms),
+                    status_text: format!("step · {meaning}"),
+                    pinned: false,
+                    lifecycle: if !failed && err_head.is_empty() {
+                        "done_ok"
+                    } else {
+                        "done_err"
+                    }
+                    .into(),
+                    scope_mode: "stream".into(),
+                },
+                stdout_file,
+                exit_code: code,
+                duration_ms: ms,
+                gated: false,
+            }))
+        }
+        Err(msg) => Ok(DebugStepOutcome::Completed(DebugStepRecord {
+            scope: NodeScope {
+                in_lines,
+                in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                stderr_head: vec![msg],
+                exit_code: Some(124),
+                exit_failed: true,
+                duration_ms: Some(RUN_IN_MATRIX_TIMEOUT_MS),
+                status_text: "step error".into(),
+                lifecycle: "done_err".into(),
+                scope_mode: "stderr".into(),
+                ..Default::default()
+            },
+            stdout_file: None,
+            exit_code: 124,
+            duration_ms: RUN_IN_MATRIX_TIMEOUT_MS,
+            gated: false,
+        })),
+    }
+}
+
+/// Convert captured files from an Interactive Floating-PTY step back into a `DebugStepRecord`.
+pub fn record_interactive_debug_step(
+    session_id: &str,
+    node_id: u32,
+    graph: &GraphState,
+    reg: &NodeRegistry,
+    completed: &HashMap<u32, DebugStepRecord>,
+    pinned_node_id: Option<u32>,
+    session_spool: Option<&str>,
+    stdout_file_in: &str,
+    stderr_file_in: &str,
+    exit_code: i32,
+    duration_ms: u64,
+) -> DebugStepRecord {
+    let spec_opt = graph
+        .node(node_id)
+        .and_then(|n| reg.get(&n.node_type))
+        .map(|r| &r.spec);
+    let in_wire = graph
+        .wires
+        .iter()
+        .find(|w| w.to_node == node_id && w.role == WireRole::Pipe);
+    let in_bytes: Vec<u8> = if let Some(iw) = in_wire {
+        read_debug_upstream_bytes(iw.from_node, graph, completed, pinned_node_id, session_spool)
+    } else {
+        Vec::new()
+    };
+    let out_bytes = if !stdout_file_in.is_empty() {
+        read_bounded_spool(stdout_file_in).map(|(b, _)| b).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let err_bytes = if !stderr_file_in.is_empty() {
+        read_bounded_spool(stderr_file_in).map(|(b, _)| b).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let stdout_file = write_debug_spool(session_id, node_id, "out", &out_bytes).ok();
+    let out_lines = count_lines(&out_bytes);
+    let err_head = head_lines(&err_bytes, MAX_STDERR_HEAD_LINES);
+    let failed = spec_opt
+        .map(|sp| sp.is_exit_failed(exit_code))
+        .unwrap_or(exit_code != 0);
+    let meaning = spec_opt
+        .map(|sp| sp.exit_meaning(exit_code))
+        .unwrap_or_else(|| format!("exit {exit_code}"));
+    DebugStepRecord {
+        scope: NodeScope {
+            in_lines: count_lines(&in_bytes),
+            out_lines,
+            out_bytes: out_bytes.len(),
+            in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+            out_head: head_lines(&out_bytes, MAX_SCOPE_HEAD_LINES),
+            stderr_head: err_head.clone(),
+            exit_code: Some(exit_code),
+            exit_failed: failed,
+            duration_ms: Some(duration_ms),
+            status_text: format!("pty · {meaning}"),
+            pinned: false,
+            lifecycle: if !failed && err_head.is_empty() {
+                "done_ok"
+            } else {
+                "done_err"
+            }
+            .into(),
+            scope_mode: "stream".into(),
+        },
+        stdout_file,
+        exit_code,
+        duration_ms,
+        gated: false,
+    }
+}
+
+/// Overlay completed Step-Debugger scopes onto `build_view`'s `scopes` map and refresh
+/// `tap` and `out` scopes from the real stepped outputs so Taps, Wires, and OUT reflect each step live!
+pub fn overlay_debug_scopes(
+    dbg: &DebugSessionState,
+    graph: &GraphState,
+    scopes: &mut HashMap<u32, NodeScope>,
+    pinned_node_id: Option<u32>,
+    session_spool: Option<&str>,
+) {
+    if !dbg.active {
+        return;
+    }
+    for (&nid, rec) in &dbg.completed {
+        scopes.insert(nid, rec.scope.clone());
+    }
+    // Refresh `tap` nodes fed by a stepped node
+    for n in &graph.nodes {
+        if n.node_type != "tap" {
+            continue;
+        }
+        let Some(iw) = graph.wires.iter().find(|w| w.to_node == n.id) else {
+            continue;
+        };
+        let Some(rec) = dbg.completed.get(&iw.from_node) else {
+            continue;
+        };
+        let up_sc = &rec.scope;
+        if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+            let ln = up_sc.stderr_head.len();
+            scopes.insert(
+                n.id,
+                NodeScope {
+                    in_lines: ln,
+                    out_lines: ln,
+                    out_bytes: up_sc.stderr_head.iter().map(|s| s.len() + 1).sum(),
+                    in_head: up_sc.stderr_head.clone(),
+                    out_head: up_sc.stderr_head.clone(),
+                    stderr_head: up_sc.stderr_head.clone(),
+                    exit_code: Some(rec.exit_code),
+                    exit_failed: ln > 0 || up_sc.exit_failed,
+                    duration_ms: Some(rec.duration_ms),
+                    status_text: format!("step stderr · {ln} ln"),
+                    pinned: false,
+                    lifecycle: if ln > 0 { "done_err" } else { "done_ok" }.into(),
+                    scope_mode: "stderr".into(),
+                },
+            );
+        } else {
+            scopes.insert(
+                n.id,
+                NodeScope {
+                    in_lines: up_sc.out_lines,
+                    out_lines: up_sc.out_lines,
+                    out_bytes: up_sc.out_bytes,
+                    in_head: up_sc.out_head.clone(),
+                    out_head: up_sc.out_head.clone(),
+                    stderr_head: up_sc.stderr_head.clone(),
+                    exit_code: Some(rec.exit_code),
+                    exit_failed: up_sc.exit_failed,
+                    duration_ms: Some(rec.duration_ms),
+                    status_text: format!("step · {} ln", up_sc.out_lines),
+                    pinned: false,
+                    lifecycle: up_sc.lifecycle.clone(),
+                    scope_mode: "stream".into(),
+                },
+            );
+        }
+    }
+    // Refresh `out` nodes when any upstream node has stepped
+    for n in &graph.nodes {
+        if n.node_type != "out" {
+            continue;
+        }
+        let in_wires: Vec<&crate::graph::GraphWire> =
+            graph.wires.iter().filter(|w| w.to_node == n.id).collect();
+        if in_wires.is_empty() || !in_wires.iter().any(|w| dbg.completed.contains_key(&w.from_node)) {
+            continue;
+        }
+        let mut combined_out = Vec::new();
+        let mut combined_err = Vec::new();
+        let mut final_code: Option<i32> = None;
+        let mut any_failed = false;
+        let mut total_ms: u64 = 0;
+        for iw in &in_wires {
+            if let Some(rec) = dbg.completed.get(&iw.from_node) {
+                final_code = Some(rec.exit_code);
+                if rec.scope.exit_failed {
+                    any_failed = true;
+                }
+                total_ms = total_ms.saturating_add(rec.duration_ms);
+                let b = read_debug_upstream_bytes(
+                    iw.from_node,
+                    graph,
+                    &dbg.completed,
+                    pinned_node_id,
+                    session_spool,
+                );
+                if iw.to_port == "stderr" {
+                    combined_err.extend(rec.scope.stderr_head.iter().cloned());
+                } else if iw.to_port != "exit" {
+                    combined_out.extend_from_slice(&b);
+                    combined_err.extend(rec.scope.stderr_head.iter().cloned());
+                }
+            }
+        }
+        combined_err.truncate(MAX_STDERR_HEAD_LINES);
+        let out_lines = count_lines(&combined_out);
+        let out_bytes = combined_out.len();
+        let out_head = head_lines(&combined_out, MAX_SCOPE_HEAD_LINES);
+        let has_err = !combined_err.is_empty() || any_failed;
+        scopes.insert(
+            n.id,
+            NodeScope {
+                in_lines: out_lines,
+                out_lines,
+                out_bytes,
+                in_head: out_head.clone(),
+                out_head,
+                stderr_head: combined_err,
+                exit_code: final_code.or(Some(0)),
+                exit_failed: any_failed,
+                duration_ms: Some(total_ms),
+                status_text: format!("step · {out_lines} ln"),
+                pinned: false,
+                lifecycle: if has_err { "done_err" } else { "done_ok" }.into(),
+                scope_mode: "stream".into(),
+            },
+        );
+    }
+}
+
+/// Synthesize a `RunResult` when all nodes in `dbg.order` have finished stepping.
+pub fn synthesize_debug_run_result(
+    dbg: &DebugSessionState,
+    graph: &GraphState,
+    bash: &str,
+    prev: Option<&RunResult>,
+    rev: u64,
+    data_rev: u64,
+    pinned_node_id: Option<u32>,
+    session_spool: Option<&str>,
+) -> RunResult {
+    let mut final_out = Vec::new();
+    let mut final_err = Vec::new();
+    let mut final_code = 0i32;
+    let mut total_ms = 0u64;
+    for rec in dbg.completed.values() {
+        total_ms = total_ms.saturating_add(rec.duration_ms);
+    }
+    let out_node = graph.nodes.iter().find(|n| n.node_type == "out");
+    if let Some(on) = out_node {
+        for iw in graph.wires.iter().filter(|w| w.to_node == on.id) {
+            if let Some(rec) = dbg.completed.get(&iw.from_node) {
+                final_code = rec.exit_code;
+                let b = read_debug_upstream_bytes(
+                    iw.from_node,
+                    graph,
+                    &dbg.completed,
+                    pinned_node_id,
+                    session_spool,
+                );
+                if iw.to_port != "stderr" && iw.to_port != "exit" {
+                    final_out.extend_from_slice(&b);
+                }
+                for l in &rec.scope.stderr_head {
+                    final_err.extend_from_slice(l.as_bytes());
+                    final_err.push(b'\n');
+                }
+            }
+        }
+    } else if let Some(&last_id) = dbg.order.last() {
+        if let Some(rec) = dbg.completed.get(&last_id) {
+            final_code = rec.exit_code;
+            final_out = read_debug_upstream_bytes(
+                last_id,
+                graph,
+                &dbg.completed,
+                pinned_node_id,
+                session_spool,
+            );
+            for l in &rec.scope.stderr_head {
+                final_err.extend_from_slice(l.as_bytes());
+                final_err.push(b'\n');
+            }
+        }
+    }
+    build_run_result_from_bytes(
+        bash,
+        &final_out,
+        &final_err,
+        final_code,
+        total_ms,
+        prev,
+        rev,
+        data_rev,
+    )
 }

@@ -13,12 +13,16 @@ use crate::nodes::{
     port_display_label, rename_custom_category, reset_factory_node, toggle_category_lock,
     write_user_node_bundle, NodeRegistry,
 };
-use crate::preview::{evaluate_live_preview, run_full_graph_in_matrix};
+use crate::preview::{
+    build_run_result_from_files, compute_step_order, evaluate_live_preview, overlay_debug_scopes,
+    record_interactive_debug_step, run_full_graph_in_matrix, run_single_debug_node,
+    synthesize_debug_run_result, DebugStepOutcome,
+};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, sanitize_slug, split_extra_flags};
 use crate::session::{
-    delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData,
-    SubGridFrame, MAX_SUBGRID_DEPTH,
+    delete_session, load_session, lock_session, save_session, sessions_dir, write_scratch_script,
+    DebugSessionState, SessionData, SubGridFrame, MAX_SUBGRID_DEPTH,
 };
 use crate::shfmt::{parse_bash_to_graph, script_can_split, split_script_one_level};
 use serde_json::Value;
@@ -128,6 +132,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     fields: cfields,
                     span: None,
                     bypassed: false,
+                    ..Default::default()
                 });
                 let oid = g.alloc_node_id();
                 g.nodes.push(GraphNode {
@@ -140,6 +145,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     fields: reg.default_fields("out"),
                     span: None,
                     bypassed: false,
+                    ..Default::default()
                 });
                 let wid = g.alloc_wire_id();
                 g.wires.push(GraphWire {
@@ -169,6 +175,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                         fields: reg.default_fields("in"),
                         span: None,
                         bypassed: false,
+                        ..Default::default()
                     });
                     let oid_n = g.alloc_node_id();
                     g.nodes.push(GraphNode {
@@ -181,6 +188,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                         fields: reg.default_fields("out"),
                         span: None,
                         bypassed: false,
+                        ..Default::default()
                     });
                 }
                 g
@@ -209,6 +217,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             fields,
                             span: Some((0, raw_bash.len())),
                             bypassed: false,
+                            ..Default::default()
                         });
                         g
                     }
@@ -262,6 +271,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                         fields: reg.default_fields("in"),
                         span: None,
                         bypassed: false,
+                        ..Default::default()
                     });
                 }
                 if reg.get("out").is_some() && !graph.nodes.iter().any(|n| n.node_type == "out") {
@@ -295,6 +305,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                                 fields: reg.default_fields("out"),
                                 span: None,
                                 bypassed: false,
+                                ..Default::default()
                             });
                             let wid = graph.alloc_wire_id();
                             graph.wires.push(GraphWire {
@@ -315,6 +326,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 session_id: sid.clone(),
                 mode,
                 title,
+                orig_cwd: cwd.clone(),
                 cwd,
                 origin_cmd,
                 file,
@@ -329,6 +341,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 scratch: None,
                 last_run: None,
                 subgrid_stack: Vec::new(),
+                debug: None,
             };
             let bash = fold_full_bash(&sess, &reg);
             if !bash.trim().is_empty() {
@@ -376,7 +389,25 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     | MatrixCommand::MoveNode { .. }
                     | MatrixCommand::MoveNodes { .. }
                     | MatrixCommand::ResizeNode { .. }
+                    | MatrixCommand::ToggleBreakpoint { .. }
+                    | MatrixCommand::DebugStep
+                    | MatrixCommand::DebugContinue
+                    | MatrixCommand::DebugReset
+                    | MatrixCommand::RecordDebugStepResult { .. }
+                    | MatrixCommand::RecordRunResult { .. }
             );
+            let preserve_debug = layout_only
+                || matches!(
+                    &other,
+                    MatrixCommand::WriteScratch { .. }
+                        | MatrixCommand::CreateCategory { .. }
+                        | MatrixCommand::RenameCategory { .. }
+                        | MatrixCommand::DeleteCategory { .. }
+                        | MatrixCommand::ToggleCategoryLock { .. }
+                );
+            if !preserve_debug {
+                sess.clear_debug();
+            }
             apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
             sess.rev += 1;
             if !layout_only {
@@ -427,6 +458,7 @@ pub fn apply_in_memory(
                 fields: reg.default_fields(&canon),
                 span: None,
                 bypassed: false,
+                ..Default::default()
             });
             resolve_collisions(&mut sess.graph, &[nid], reg);
             sess.graph.dirty_topology = true;
@@ -470,6 +502,7 @@ pub fn apply_in_memory(
                 fields,
                 span: None,
                 bypassed: false,
+                ..Default::default()
             });
             resolve_collisions(&mut sess.graph, &[nid], reg);
             sess.graph.dirty_topology = true;
@@ -532,6 +565,7 @@ pub fn apply_in_memory(
                 fields: reg.default_fields(&canon),
                 span: None,
                 bypassed: false,
+                ..Default::default()
             });
 
             let new_in = default_in_port(&canon, reg);
@@ -727,6 +761,7 @@ pub fn apply_in_memory(
                 fields: reg.default_fields(&canon),
                 span: None,
                 bypassed: false,
+                ..Default::default()
             });
             sess.graph.wires.retain(|w| w.id != wire_id);
             add_wire_checked(
@@ -920,6 +955,7 @@ pub fn apply_in_memory(
                     fields: reg.default_fields(&b_type),
                     span: None,
                     bypassed: false,
+                    ..Default::default()
                 });
                 nid
             };
@@ -1068,6 +1104,7 @@ pub fn apply_in_memory(
                     fields: n.fields.clone(),
                     span: None,
                     bypassed: n.bypassed,
+                    ..Default::default()
                 });
             }
             let internal_wires: Vec<GraphWire> = sess
@@ -1288,6 +1325,7 @@ pub fn apply_in_memory(
                 if sess.pinned_node_id == Some(nid) {
                     sess.pinned_node_id = None;
                 }
+                sess.graph.breakpoints.retain(|&id| id != nid);
                 sess.graph.dirty_topology = true;
                 return Ok(());
             }
@@ -1300,6 +1338,7 @@ pub fn apply_in_memory(
                     && !nset.contains(&w.from_node)
                     && !nset.contains(&w.to_node)
             });
+            sess.graph.breakpoints.retain(|id| !nset.contains(id));
             if let Some(gid) = sess.graph.gate_node_id {
                 if nset.contains(&gid) {
                     sess.graph.gate_node_id = None;
@@ -1540,6 +1579,7 @@ pub fn apply_in_memory(
                     fields: sn.fields,
                     span: None,
                     bypassed: false,
+                    ..Default::default()
                 });
             }
             for sw in sub.wires {
@@ -1648,6 +1688,7 @@ pub fn apply_in_memory(
                 fields,
                 span: None,
                 bypassed: false,
+                ..Default::default()
             });
             for iw in ext_in {
                 let wid = sess.graph.alloc_wire_id();
@@ -1738,6 +1779,7 @@ pub fn apply_in_memory(
                     fields: pn.fields,
                     span: None,
                     bypassed: false,
+                    ..Default::default()
                 });
             }
             for pw in parsed.wires {
@@ -1771,7 +1813,7 @@ pub fn apply_in_memory(
             project_only,
         } => {
             let slug = sanitize_slug(&name, "custom-node");
-            let fam = family.unwrap_or_else(|| "yours".into());
+            let fam = family.unwrap_or_else(crate::nodes::default_unlocked_category);
             let (bash_body, effect_str) = if let Some(sid) = script_node_id {
                 let n = sess.graph.node(sid).ok_or("script node not found")?;
                 let code = n
@@ -1914,6 +1956,7 @@ pub fn apply_in_memory(
                     fields: reg.default_fields(&spec.id),
                     span: None,
                     bypassed: false,
+                    ..Default::default()
                 });
                 resolve_collisions(&mut sess.graph, &[nid], reg);
                 sess.graph.dirty_topology = true;
@@ -2060,6 +2103,489 @@ pub fn apply_in_memory(
                     help: None,
                 });
             }
+        }
+
+        MatrixCommand::SwapMatchedNode { node_id, target_type } => {
+            let target_canon = canonical_node_type(&target_type).to_string();
+            if reg.get(&target_canon).is_none() {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("Unknown target node type '{target_type}'"),
+                    node_id: Some(node_id),
+                    help: None,
+                });
+            } else if let Some(idx) = sess.graph.nodes.iter().position(|n| n.id == node_id) {
+                let raw_cmd = sess.graph.nodes[idx]
+                    .raw_cmd
+                    .clone()
+                    .unwrap_or_else(|| {
+                        let cur = &sess.graph.nodes[idx];
+                        reg.render_bash(&cur.node_type, &cur.fields, &HashMap::new())
+                    });
+                let new_fields = crate::shfmt::reparse_single_command_as(&raw_cmd, &target_canon, &reg)
+                    .unwrap_or_else(|| reg.default_fields(&target_canon));
+                sess.push_undo();
+                {
+                    let n = &mut sess.graph.nodes[idx];
+                    n.node_type = target_canon.clone();
+                    n.fields = new_fields;
+                    n.gw = None;
+                    n.gh = None;
+                    if n.raw_cmd.is_none() {
+                        n.raw_cmd = Some(raw_cmd);
+                    }
+                    // Preserve `alt_matches` so user can keep toggling between tied candidates + script!
+                    if !n.alt_matches.contains(&target_canon) && target_canon != "script" {
+                        n.alt_matches.push(target_canon.clone());
+                    }
+                }
+                // Keep all incoming/outgoing wires whose port IDs exist on the swapped node
+                if let Some(target_reg) = reg.get(&target_canon) {
+                    let valid_in: HashSet<String> = target_reg
+                        .spec
+                        .ports
+                        .inputs
+                        .iter()
+                        .map(|p| p.id.clone())
+                        .chain(
+                            target_reg
+                                .spec
+                                .ui
+                                .controls
+                                .iter()
+                                .filter(|c| c.port)
+                                .map(|c| format!("arg:{}", c.field)),
+                        )
+                        .collect();
+                    let valid_out: HashSet<String> = target_reg
+                        .spec
+                        .ports
+                        .outputs
+                        .iter()
+                        .map(|p| p.id.clone())
+                        .collect();
+                    sess.graph.wires.retain(|w| {
+                        if w.to_node == node_id && !valid_in.contains(&w.to_port) {
+                            return false;
+                        }
+                        if w.from_node == node_id && !valid_out.contains(&w.from_port) {
+                            return false;
+                        }
+                        true
+                    });
+                }
+                sess.graph.dirty_topology = true;
+                sess.rev += 1;
+                sess.data_rev += 1;
+            }
+        }
+
+        MatrixCommand::SetSessionCwd { cwd: raw_cwd } => {
+            if sess.orig_cwd.is_empty() {
+                sess.orig_cwd = sess.cwd.clone();
+            }
+            let trimmed = raw_cwd.trim();
+            let resolved = if trimmed.is_empty() {
+                sess.orig_cwd.clone()
+            } else {
+                let expanded = if trimmed == "~" {
+                    std::env::var("HOME").unwrap_or_else(|_| trimmed.to_string())
+                } else if let Some(rest) = trimmed.strip_prefix("~/") {
+                    if let Ok(home) = std::env::var("HOME") {
+                        format!("{home}/{rest}")
+                    } else {
+                        trimmed.to_string()
+                    }
+                } else if trimmed.starts_with('/') {
+                    trimmed.to_string()
+                } else {
+                    std::path::Path::new(&sess.cwd)
+                        .join(trimmed)
+                        .to_string_lossy()
+                        .to_string()
+                };
+                match std::fs::canonicalize(&expanded) {
+                    Ok(p) => p.to_string_lossy().to_string(),
+                    Err(_) => expanded,
+                }
+            };
+            let p_raw = std::path::Path::new(&resolved);
+            let final_dir = if p_raw.is_file() {
+                p_raw
+                    .parent()
+                    .map(|pp| pp.to_string_lossy().to_string())
+                    .unwrap_or_else(|| resolved.clone())
+            } else {
+                resolved.clone()
+            };
+            let p = std::path::Path::new(&final_dir);
+            if !p.is_dir() {
+                let in_id = sess.graph.nodes.iter().find(|n| n.node_type == "in").map(|n| n.id);
+                problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: format!("Directory not found: {resolved}"),
+                    node_id: in_id,
+                    help: Some("Enter an existing folder path or drop a folder from the Files sidebar".into()),
+                });
+            } else if final_dir != sess.cwd {
+                sess.cwd = final_dir;
+                sess.rev += 1;
+                sess.data_rev += 1;
+            }
+        }
+
+        MatrixCommand::ToggleBreakpoint { node_id } => {
+            let Some(n) = sess.graph.node(node_id) else {
+                return Err(format!("node {node_id} not found"));
+            };
+            if matches!(n.node_type.as_str(), "in" | "out" | "tap" | "container") {
+                return Ok(());
+            }
+            if let Some(pos) = sess.graph.breakpoints.iter().position(|&id| id == node_id) {
+                sess.graph.breakpoints.remove(pos);
+            } else {
+                sess.graph.breakpoints.push(node_id);
+                sess.graph.breakpoints.sort_unstable();
+                sess.graph.breakpoints.dedup();
+            }
+        }
+
+        MatrixCommand::DebugReset => {
+            sess.clear_debug();
+        }
+
+        MatrixCommand::DebugStep => {
+            let restart = sess
+                .debug
+                .as_ref()
+                .map(|d| !d.active || d.order.is_empty() || d.completed.len() >= d.order.len())
+                .unwrap_or(true);
+            if restart {
+                sess.clear_debug();
+                let order = compute_step_order(&sess.graph, reg);
+                if order.is_empty() {
+                    problems.push(Diagnostic {
+                        severity: "warn".into(),
+                        message: "Nothing to step — add or wire a node into OUT first.".into(),
+                        node_id: None,
+                        help: None,
+                    });
+                    return Ok(());
+                }
+                sess.debug = Some(DebugSessionState {
+                    active: true,
+                    order,
+                    completed: HashMap::new(),
+                    paused_at_breakpoint: false,
+                    paused_node_id: None,
+                    pending_interactive: None,
+                });
+            }
+            let ctx_vars = sess.active_context_vars();
+            let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
+                (sess.pinned_node_id, sess.spool_path.clone())
+            } else {
+                (None, None)
+            };
+            let next_id = sess
+                .debug
+                .as_ref()
+                .and_then(|d| d.order.iter().copied().find(|id| !d.completed.contains_key(id)));
+            let Some(nid) = next_id else {
+                return Ok(());
+            };
+            let completed_snap = sess
+                .debug
+                .as_ref()
+                .map(|d| d.completed.clone())
+                .unwrap_or_default();
+            let outcome = run_single_debug_node(
+                &sess.session_id,
+                nid,
+                &sess.graph,
+                reg,
+                &sess.cwd,
+                &completed_snap,
+                pin_id,
+                sp_path.as_deref(),
+                &ctx_vars,
+            )?;
+            let mut all_done = false;
+            if let Some(dbg) = sess.debug.as_mut() {
+                dbg.paused_at_breakpoint = false;
+                match outcome {
+                    DebugStepOutcome::Completed(rec) => {
+                        dbg.pending_interactive = None;
+                        dbg.completed.insert(nid, rec);
+                        let upcoming = dbg
+                            .order
+                            .iter()
+                            .copied()
+                            .find(|id| !dbg.completed.contains_key(id));
+                        dbg.paused_node_id = upcoming;
+                        if let Some(up_id) = upcoming {
+                            if sess.graph.breakpoints.contains(&up_id) {
+                                dbg.paused_at_breakpoint = true;
+                            }
+                        } else {
+                            all_done = true;
+                        }
+                    }
+                    DebugStepOutcome::NeedsInteractive(spec) => {
+                        dbg.paused_node_id = Some(nid);
+                        dbg.pending_interactive = Some(spec);
+                    }
+                }
+            }
+            if all_done {
+                if let Some(ref dbg) = sess.debug {
+                    let bash = fold_full_bash(sess, reg);
+                    sess.last_run = Some(synthesize_debug_run_result(
+                        dbg,
+                        &sess.graph,
+                        &bash,
+                        sess.last_run.as_ref(),
+                        sess.rev + 1,
+                        sess.data_rev,
+                        pin_id,
+                        sp_path.as_deref(),
+                    ));
+                }
+            }
+        }
+
+        MatrixCommand::DebugContinue => {
+            let restart = sess
+                .debug
+                .as_ref()
+                .map(|d| !d.active || d.order.is_empty() || d.completed.len() >= d.order.len())
+                .unwrap_or(true);
+            let mut resumed_bp_id: Option<u32> = None;
+            if restart {
+                sess.clear_debug();
+                let order = compute_step_order(&sess.graph, reg);
+                if order.is_empty() {
+                    problems.push(Diagnostic {
+                        severity: "warn".into(),
+                        message: "Nothing to run — add or wire a node into OUT first.".into(),
+                        node_id: None,
+                        help: None,
+                    });
+                    return Ok(());
+                }
+                sess.debug = Some(DebugSessionState {
+                    active: true,
+                    order,
+                    completed: HashMap::new(),
+                    paused_at_breakpoint: false,
+                    paused_node_id: None,
+                    pending_interactive: None,
+                });
+            } else if let Some(ref dbg) = sess.debug {
+                if dbg.paused_at_breakpoint {
+                    resumed_bp_id = dbg.paused_node_id;
+                }
+            }
+
+            let ctx_vars = sess.active_context_vars();
+            let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
+                (sess.pinned_node_id, sess.spool_path.clone())
+            } else {
+                (None, None)
+            };
+
+            let max_steps = sess
+                .debug
+                .as_ref()
+                .map(|d| d.order.len())
+                .unwrap_or(0)
+                .min(128);
+            let mut all_done = false;
+            for _ in 0..=max_steps {
+                let next_id = sess
+                    .debug
+                    .as_ref()
+                    .and_then(|d| d.order.iter().copied().find(|id| !d.completed.contains_key(id)));
+                let Some(nid) = next_id else {
+                    all_done = true;
+                    break;
+                };
+                // Pause RIGHT BEFORE an active breakpoint (unless we were already paused on it and just resumed!).
+                if sess.graph.breakpoints.contains(&nid) && resumed_bp_id != Some(nid) {
+                    if let Some(dbg) = sess.debug.as_mut() {
+                        dbg.paused_at_breakpoint = true;
+                        dbg.paused_node_id = Some(nid);
+                        dbg.pending_interactive = None;
+                    }
+                    break;
+                }
+                // Consume the single-resume allowance once we step past `resumed_bp_id`.
+                if resumed_bp_id == Some(nid) {
+                    resumed_bp_id = None;
+                }
+                let completed_snap = sess
+                    .debug
+                    .as_ref()
+                    .map(|d| d.completed.clone())
+                    .unwrap_or_default();
+                let outcome = run_single_debug_node(
+                    &sess.session_id,
+                    nid,
+                    &sess.graph,
+                    reg,
+                    &sess.cwd,
+                    &completed_snap,
+                    pin_id,
+                    sp_path.as_deref(),
+                    &ctx_vars,
+                )?;
+                match outcome {
+                    DebugStepOutcome::Completed(rec) => {
+                        if let Some(dbg) = sess.debug.as_mut() {
+                            dbg.paused_at_breakpoint = false;
+                            dbg.pending_interactive = None;
+                            dbg.completed.insert(nid, rec);
+                            dbg.paused_node_id = dbg
+                                .order
+                                .iter()
+                                .copied()
+                                .find(|id| !dbg.completed.contains_key(id));
+                        }
+                    }
+                    DebugStepOutcome::NeedsInteractive(spec) => {
+                        if let Some(dbg) = sess.debug.as_mut() {
+                            dbg.paused_at_breakpoint = false;
+                            dbg.paused_node_id = Some(nid);
+                            dbg.pending_interactive = Some(spec);
+                        }
+                        break;
+                    }
+                }
+            }
+            if all_done {
+                if let Some(ref dbg) = sess.debug {
+                    let bash = fold_full_bash(sess, reg);
+                    sess.last_run = Some(synthesize_debug_run_result(
+                        dbg,
+                        &sess.graph,
+                        &bash,
+                        sess.last_run.as_ref(),
+                        sess.rev + 1,
+                        sess.data_rev,
+                        pin_id,
+                        sp_path.as_deref(),
+                    ));
+                }
+            }
+        }
+
+        MatrixCommand::RecordDebugStepResult {
+            node_id,
+            stdout_file,
+            stderr_file,
+            exit_code,
+            duration_ms,
+        } => {
+            if sess.debug.is_none() {
+                let order = compute_step_order(&sess.graph, reg);
+                sess.debug = Some(DebugSessionState {
+                    active: true,
+                    order,
+                    completed: HashMap::new(),
+                    paused_at_breakpoint: false,
+                    paused_node_id: None,
+                    pending_interactive: None,
+                });
+            }
+            let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
+                (sess.pinned_node_id, sess.spool_path.clone())
+            } else {
+                (None, None)
+            };
+            // Clean up any temporary `.in` file prepared for this interactive step.
+            if let Some(ref dbg) = sess.debug {
+                if let Some(ref pi) = dbg.pending_interactive {
+                    if let Some(ref f) = pi.stdin_file {
+                        let p = std::path::PathBuf::from(f);
+                        if p.starts_with(sessions_dir()) {
+                            let _ = std::fs::remove_file(p);
+                        }
+                    }
+                }
+            }
+            let completed_snap = sess
+                .debug
+                .as_ref()
+                .map(|d| d.completed.clone())
+                .unwrap_or_default();
+            let rec = record_interactive_debug_step(
+                &sess.session_id,
+                node_id,
+                &sess.graph,
+                reg,
+                &completed_snap,
+                pin_id,
+                sp_path.as_deref(),
+                &stdout_file,
+                &stderr_file,
+                exit_code,
+                duration_ms,
+            );
+            let mut all_done = false;
+            if let Some(dbg) = sess.debug.as_mut() {
+                dbg.active = true;
+                dbg.pending_interactive = None;
+                dbg.paused_at_breakpoint = false;
+                dbg.completed.insert(node_id, rec);
+                let upcoming = dbg
+                    .order
+                    .iter()
+                    .copied()
+                    .find(|id| !dbg.completed.contains_key(id));
+                dbg.paused_node_id = upcoming;
+                if let Some(up_id) = upcoming {
+                    if sess.graph.breakpoints.contains(&up_id) {
+                        dbg.paused_at_breakpoint = true;
+                    }
+                } else {
+                    all_done = true;
+                }
+            }
+            if all_done {
+                if let Some(ref dbg) = sess.debug {
+                    let bash = fold_full_bash(sess, reg);
+                    sess.last_run = Some(synthesize_debug_run_result(
+                        dbg,
+                        &sess.graph,
+                        &bash,
+                        sess.last_run.as_ref(),
+                        sess.rev + 1,
+                        sess.data_rev,
+                        pin_id,
+                        sp_path.as_deref(),
+                    ));
+                }
+            }
+        }
+
+        MatrixCommand::RecordRunResult {
+            cmd,
+            stdout_file,
+            stderr_file,
+            exit_code,
+            duration_ms,
+        } => {
+            let res = build_run_result_from_files(
+                &cmd,
+                &stdout_file,
+                &stderr_file,
+                exit_code,
+                duration_ms,
+                sess.last_run.as_ref(),
+                sess.rev + 1,
+                sess.data_rev,
+            );
+            sess.last_run = Some(res);
         }
 
         MatrixCommand::Undo => {
@@ -2769,8 +3295,11 @@ pub fn build_view(
     } else {
         (None, None)
     };
-    let (scopes, mut effects, _data_out) =
+    let (mut scopes, mut effects, _data_out) =
         evaluate_live_preview(&sess.graph, reg, &sess.cwd, pin_id, sp_path, &ctx_vars);
+    if let Some(ref dbg) = sess.debug {
+        overlay_debug_scopes(dbg, &sess.graph, &mut scopes, pin_id, sp_path);
+    }
     if sess
         .last_run
         .as_ref()
@@ -2795,6 +3324,7 @@ pub fn build_view(
         defined_ctx_vars.insert(ck.trim_start_matches('$').to_string());
     }
 
+    let mut bin_cache: HashMap<String, bool> = HashMap::new();
     for n in &sess.graph.nodes {
         let item = reg.get(&n.node_type);
         let spec = item.map(|r| &r.spec);
@@ -2812,7 +3342,7 @@ pub fn build_view(
         }
 
         if let Some(sp) = spec {
-            let missing = crate::nodes::find_missing_bins(&sp.requires);
+            let missing = crate::nodes::find_missing_bins_cached(&sp.requires, &mut bin_cache);
             if !missing.is_empty() {
                 problems.push(Diagnostic {
                     severity: "warn".into(),
@@ -2820,6 +3350,37 @@ pub fn build_view(
                     node_id: Some(n.id),
                     help: Some("Install the tool or update `requires` in node.kdl".into()),
                 });
+            }
+
+            // Pre-flight `required=#true` control checks (quiet warning instead of running incomplete command!)
+            if !n.bypassed {
+                for c in &sp.ui.controls {
+                    if !c.required {
+                        continue;
+                    }
+                    let arg_port = format!("arg:{}", c.field);
+                    let wired = sess
+                        .graph
+                        .wires
+                        .iter()
+                        .any(|w| w.to_node == n.id && w.to_port == arg_port);
+                    if wired {
+                        continue;
+                    }
+                    let is_empty = match n.fields.get(&c.field) {
+                        None | Some(Value::Null) => true,
+                        Some(Value::String(s)) => s.trim().is_empty(),
+                        _ => false,
+                    };
+                    if is_empty {
+                        problems.push(Diagnostic {
+                            severity: "warn".into(),
+                            message: format!("Waiting for required input: {}", c.label),
+                            node_id: Some(n.id),
+                            help: Some(format!("Fill in '{}' or wire its input port", c.label)),
+                        });
+                    }
+                }
             }
         }
 
@@ -2836,16 +3397,29 @@ pub fn build_view(
             }
         }
 
-        // Scope runtime stderr / non-zero exit diagnostics (ignoring grep exit 1 = 0 matches!)
+        // Ambiguous `read` match warning (non-blocking — offers 1-click swap in Inspector!)
+        if n.alt_matches.len() >= 2 {
+            problems.push(Diagnostic {
+                severity: "warn".into(),
+                message: format!(
+                    "Matched {} nodes ({}) — pick the one you want below",
+                    n.alt_matches.len(),
+                    n.alt_matches.join(", ")
+                ),
+                node_id: Some(n.id),
+                help: Some("Use the 1-click switcher in the Inspector to swap without losing arguments or wires".into()),
+            });
+        }
+
+        // Data-driven runtime stderr / exit diagnostics (reads `exit ... failed=#false` from node.kdl!)
         if let Some(sc) = scope {
-            let is_grep_no_match = n.node_type == "grep" && sc.exit_code == Some(1);
+            let exit_failed = sc
+                .exit_code
+                .map(|c| spec.map(|sp| sp.is_exit_failed(c)).unwrap_or(c != 0))
+                .unwrap_or(false);
             if !sc.stderr_head.is_empty() {
                 let first_err = sc.stderr_head[0].trim();
-                let sev = if sc.exit_code.map(|c| c != 0 && !is_grep_no_match).unwrap_or(false) {
-                    "error"
-                } else {
-                    "warn"
-                };
+                let sev = if exit_failed { "error" } else { "warn" };
                 problems.push(Diagnostic {
                     severity: sev.into(),
                     message: if first_err.is_empty() {
@@ -2854,15 +3428,21 @@ pub fn build_view(
                         first_err.to_string()
                     },
                     node_id: Some(n.id),
-                    help: sc
-                        .exit_code
-                        .map(|c| format!("Exit code {c} (see Live Output / stderr below)")),
+                    help: sc.exit_code.map(|c| {
+                        let meaning = spec
+                            .map(|sp| sp.exit_meaning(c))
+                            .unwrap_or_else(|| format!("exit {c}"));
+                        format!("Exit {c}: {meaning} (see Live Output / stderr below)")
+                    }),
                 });
             } else if let Some(code) = sc.exit_code {
-                if code != 0 && !is_grep_no_match && n.node_type != "out" {
+                if exit_failed && n.node_type != "out" {
+                    let meaning = spec
+                        .map(|sp| sp.exit_meaning(code))
+                        .unwrap_or_else(|| format!("Exited with status {code}"));
                     problems.push(Diagnostic {
                         severity: "error".into(),
-                        message: format!("Exited with status {code}"),
+                        message: format!("Exit {code} — {meaning}"),
                         node_id: Some(n.id),
                         help: Some("Check the node's arguments, file paths, or run.sh".into()),
                     });
@@ -2874,6 +3454,17 @@ pub fn build_view(
     let mut mutating_nodes = Vec::new();
     let mut touched_files = Vec::new();
     let routed_set = sess.graph.active_routed_nodes(reg);
+    let mut has_interactive = false;
+    let mut has_breakpoints = false;
+
+    let dbg_opt = sess.debug.as_ref().filter(|d| d.active);
+    let dbg_next_id = dbg_opt.and_then(|d| {
+        d.paused_node_id
+            .or_else(|| d.order.iter().copied().find(|id| !d.completed.contains_key(id)))
+    });
+    let dbg_waiting_pty_id = dbg_opt
+        .and_then(|d| d.pending_interactive.as_ref())
+        .map(|p| p.node_id);
 
     let mut nodes: Vec<NodeView> = sess
         .graph
@@ -2998,8 +3589,11 @@ pub fn build_view(
                                 max: c.max,
                                 step: c.step,
                                 options: c.options.clone(),
+                                option_labels: c.option_labels.clone(),
                                 has_port: c.port,
                                 wired,
+                                required: c.required,
+                                secret: c.secret,
                                 visible_when: c.visible_when.clone(),
                                 help: c.help.clone(),
                             }
@@ -3144,7 +3738,30 @@ pub fn build_view(
                         r.rev == sess.rev
                     }
                 })
-                .unwrap_or(false);
+                .unwrap_or(false)
+                || dbg_opt.map(|d| d.completed.contains_key(&n.id)).unwrap_or(false);
+            let is_routed_active = routed_set
+                .as_ref()
+                .map(|r| r.contains(&n.id))
+                .unwrap_or(true);
+            if !n.bypassed && is_routed_active && effect == NodeEffect::Interactive {
+                has_interactive = true;
+            }
+            let has_bp = sess.graph.breakpoints.contains(&n.id);
+            if !n.bypassed && is_routed_active && has_bp {
+                has_breakpoints = true;
+            }
+            let debug_state = dbg_opt.and_then(|d| {
+                if dbg_waiting_pty_id == Some(n.id) {
+                    Some("waiting_pty".to_string())
+                } else if d.completed.contains_key(&n.id) {
+                    Some("done".to_string())
+                } else if dbg_next_id == Some(n.id) {
+                    Some(if d.paused_at_breakpoint { "paused_bp" } else { "next" }.to_string())
+                } else {
+                    None
+                }
+            });
             let needs_trigger = !n.bypassed
                 && !ran_fresh
                 && !has_spool
@@ -3225,7 +3842,7 @@ pub fn build_view(
                 .to_string();
             let can_dive = can_dive_node_type(&n.node_type);
             let missing_bins = spec
-                .map(|sp| crate::nodes::find_missing_bins(&sp.requires))
+                .map(|sp| crate::nodes::find_missing_bins_cached(&sp.requires, &mut bin_cache))
                 .unwrap_or_default();
             let src_text = item.map(|r| r.source.clone()).unwrap_or_default();
             let locked_cat = crate::nodes::is_category_locked(&family);
@@ -3254,6 +3871,8 @@ pub fn build_view(
                 can_dive,
                 bypassed: n.bypassed,
                 gated: sess.graph.gate_node_id == Some(n.id),
+                breakpoint: has_bp,
+                debug_state,
                 locked: n.node_type == "container",
                 has_error: false,
                 has_warning: false,
@@ -3265,6 +3884,8 @@ pub fn build_view(
                 supports_extra_flags,
                 extra_flags,
                 missing_bins,
+                alt_matches: n.alt_matches.clone(),
+                raw_cmd: n.raw_cmd.clone(),
                 is_user_node: item.map(|r| r.is_user).unwrap_or(false),
                 can_delete: item
                     .map(|r| r.bundle_dir.is_some() && !r.has_factory_default && !locked_cat)
@@ -3413,6 +4034,7 @@ pub fn build_view(
         mode: sess.mode,
         title: sess.title.clone(),
         cwd: sess.cwd.clone(),
+        orig_cwd: if sess.orig_cwd.is_empty() { sess.cwd.clone() } else { sess.orig_cwd.clone() },
         bash,
         palette: reg.to_palette_views(),
         nodes,
@@ -3427,6 +4049,16 @@ pub fn build_view(
         scratch: sess.scratch.clone(),
         last_run: sess.last_run.clone(),
         gate_node_id: sess.graph.gate_node_id,
+        has_interactive,
+        has_breakpoints,
+        debug: dbg_opt.map(|d| DebugView {
+            active: d.active,
+            done_count: d.completed.len(),
+            total_count: d.order.len(),
+            next_node_id: dbg_next_id,
+            paused_at_breakpoint: d.paused_at_breakpoint,
+            pending_interactive: d.pending_interactive.clone(),
+        }),
         subgrid,
         starter_kdl: STARTER_KDL_TEMPLATE.to_string(),
         starter_run_sh: STARTER_RUN_SH.to_string(),
@@ -3627,6 +4259,7 @@ fn parse_subgrid_lane_body(
                 fields,
                 span: Some((0, trimmed.len())),
                 bypassed: false,
+                ..Default::default()
             });
             g
         }
@@ -3660,16 +4293,32 @@ fn fold_into_parent(
 
 /// Non-destructively fold any active Sub-Grid stack back to the complete root Bash script.
 pub fn fold_full_bash(sess: &SessionData, reg: &NodeRegistry) -> String {
-    if sess.subgrid_stack.is_empty() {
-        return sess.graph.emit_bash(reg);
+    let raw = if sess.subgrid_stack.is_empty() {
+        sess.graph.emit_bash(reg)
+    } else {
+        let mut cur = sess.graph.clone();
+        for frame in sess.subgrid_stack.iter().rev() {
+            let mut parent = frame.parent_graph.clone();
+            fold_into_parent(&mut parent, frame.parent_node_id, &cur, reg);
+            cur = parent;
+        }
+        cur.emit_bash(reg)
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return raw;
     }
-    let mut cur = sess.graph.clone();
-    for frame in sess.subgrid_stack.iter().rev() {
-        let mut parent = frame.parent_graph.clone();
-        fold_into_parent(&mut parent, frame.parent_node_id, &cur, reg);
-        cur = parent;
+    let orig = if sess.orig_cwd.is_empty() { &sess.cwd } else { &sess.orig_cwd };
+    if sess.cwd != *orig && !sess.cwd.trim().is_empty() {
+        let qcwd = crate::quoting::quote_arg(&sess.cwd);
+        if trimmed.contains('\n') {
+            format!("(\n  cd {qcwd} || exit 1\n  {}\n)", trimmed.replace('\n', "\n  "))
+        } else {
+            format!("(cd {qcwd} && {trimmed})")
+        }
+    } else {
+        raw
     }
-    cur.emit_bash(reg)
 }
 
 /// Extract up to 4 undefined `$VAR` / `${VAR}` / `$1` references for Inspector diagnostics.

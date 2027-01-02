@@ -2,9 +2,10 @@
 //!
 //! Hard-bounded (max 32 sessions, max 32 scratch scripts, automatic >24h stale sweep).
 use crate::graph::GraphState;
-use crate::protocol::{RunResult, ScratchInfo, SessionMode};
+use crate::protocol::{InteractiveStepSpec, NodeScope, RunResult, ScratchInfo, SessionMode};
 use crate::quoting::sanitize_slug;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -33,11 +34,39 @@ pub struct SubGridFrame {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DebugStepRecord {
+    pub scope: NodeScope,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stdout_file: Option<String>,
+    pub exit_code: i32,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub gated: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DebugSessionState {
+    pub active: bool,
+    #[serde(default)]
+    pub order: Vec<u32>,
+    #[serde(default)]
+    pub completed: HashMap<u32, DebugStepRecord>,
+    #[serde(default)]
+    pub paused_at_breakpoint: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paused_node_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pending_interactive: Option<InteractiveStepSpec>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionData {
     pub session_id: String,
     pub mode: SessionMode,
     pub title: String,
     pub cwd: String,
+    #[serde(default)]
+    pub orig_cwd: String,
     #[serde(default)]
     pub origin_cmd: Option<String>,
     pub file: Option<String>,
@@ -58,6 +87,8 @@ pub struct SessionData {
     pub last_run: Option<RunResult>,
     #[serde(default)]
     pub subgrid_stack: Vec<SubGridFrame>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub debug: Option<DebugSessionState>,
 }
 
 impl SessionData {
@@ -68,6 +99,12 @@ impl SessionData {
             self.undo.drain(0..excess);
         }
         self.redo.clear();
+    }
+
+    pub fn clear_debug(&mut self) {
+        if let Some(dbg) = self.debug.take() {
+            cleanup_debug_files(&self.session_id, Some(&dbg));
+        }
     }
 
     /// Collect active Sub-Grid parent context variables (outermost -> innermost)
@@ -258,6 +295,52 @@ pub fn save_session(sess: &SessionData) -> Result<(), String> {
     Ok(())
 }
 
+pub fn debug_spool_path(session_id: &str, node_id: u32, ext: &str) -> Result<PathBuf, String> {
+    let dir = sessions_dir();
+    ensure_private_dir(&dir)?;
+    let safe = sanitize_slug(session_id, "default");
+    Ok(dir.join(format!("dbg-{safe}-{node_id}.{ext}")))
+}
+
+pub fn write_debug_spool(session_id: &str, node_id: u32, ext: &str, bytes: &[u8]) -> Result<String, String> {
+    let p = debug_spool_path(session_id, node_id, ext)?;
+    std::fs::write(&p, bytes).map_err(|e| format!("write debug spool: {e}"))?;
+    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    Ok(p.to_string_lossy().to_string())
+}
+
+pub fn cleanup_debug_files(session_id: &str, dbg: Option<&DebugSessionState>) {
+    let dir = sessions_dir();
+    if let Some(d) = dbg {
+        for rec in d.completed.values() {
+            if let Some(ref f) = rec.stdout_file {
+                let p = PathBuf::from(f);
+                if p.starts_with(&dir) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+        if let Some(ref pi) = d.pending_interactive {
+            if let Some(ref f) = pi.stdin_file {
+                let p = PathBuf::from(f);
+                if p.starts_with(&dir) {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+    let prefix = format!("dbg-{}-", sanitize_slug(session_id, "default"));
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for e in entries.flatten() {
+            let p = e.path();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+            if name.starts_with(&prefix) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
 pub fn delete_session(session_id: &str) {
     if let Ok(sess) = load_session(session_id) {
         if let Some(sc) = sess.scratch {
@@ -266,6 +349,9 @@ pub fn delete_session(session_id: &str) {
                 let _ = std::fs::remove_file(sp);
             }
         }
+        cleanup_debug_files(session_id, sess.debug.as_ref());
+    } else {
+        cleanup_debug_files(session_id, None);
     }
     let _ = std::fs::remove_file(session_path(session_id));
     let _ = std::fs::remove_file(session_lock_path(session_id));

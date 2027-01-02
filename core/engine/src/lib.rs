@@ -27,6 +27,7 @@ mod tests {
             mode: SessionMode::Block,
             title: "test".into(),
             cwd: "/tmp".into(),
+            orig_cwd: String::new(),
             origin_cmd: None,
             file: None,
             spool_path: None,
@@ -40,6 +41,7 @@ mod tests {
             scratch: None,
             last_run: None,
             subgrid_stack: Vec::new(),
+            debug: None,
         };
         (sess, reg)
     }
@@ -830,8 +832,8 @@ node "err-src" family="yours" effect="pure" {
         assert_eq!(r2.diff_added, 3);
         assert_eq!(r2.diff_removed, 1);
 
-        let hints = crate::preview::suggest_cli_flags("grep", "line-number");
-        assert!(hints.iter().any(|h| h.flag == "-n"), "hints={hints:?}");
+        let hints = crate::preview::suggest_cli_flags("grep", None, "line-number");
+        assert!(hints.iter().any(|h| h.flag == "--line-number" || h.flag == "-n"), "hints={hints:?}");
 
         let _ = std::fs::remove_dir_all(&tmp);
     }
@@ -1387,5 +1389,420 @@ node "var-warn-test" family="yours" effect="pure" summary="Warn test" {
 
         crate::session::delete_session(sid);
         let _ = std::fs::remove_file(spool);
+    }
+
+    #[test]
+    fn phase_a_exit_ranges_required_secret_labels_extra_flags_and_read_conflict_swap() {
+        let tmp = format!("/tmp/mx_phase_a_test_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        let nodes_root = std::path::PathBuf::from(&tmp).join(".matrix/nodes");
+
+        // 1. Custom multi-line node with unified `arg`/`exit` port kinds, `exit "2..255"` range,
+        //    `required=#true`, `secret=#true`, `dropdown` option labels, AND `EXTRA_FLAGS` array!
+        let probe_dir = nodes_root.join("my-probe");
+        std::fs::create_dir_all(&probe_dir).unwrap();
+        std::fs::write(
+            probe_dir.join("node.kdl"),
+            r#"node "my-probe" family="custom" effect="pure" summary="Probe" {
+  ports {
+    in  "in"     kind="stream"
+    out "out"    kind="stream"
+    out "status" kind="exit"
+  }
+  layout {
+    row { text "token" label="Token" default="" required=#true secret=#true port=#true flex=1 }
+    row {
+      dropdown "color" label="Color" default="--color=never" {
+        option "--color=never" label="No Color"
+        option "--color=always" label="Force Color"
+      }
+    }
+    preview lines=1
+  }
+  exit 0 means="ok" failed=#false
+  exit 1 means="no match" failed=#false
+  exit "2..255" means="probe failure" failed=#true
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            probe_dir.join("run.sh"),
+            "#!/usr/bin/env bash\nset -euo pipefail\nif [[ \"$token\" == \"NOMATCH\" ]]; then exit 1; fi\nprintf '%s|%s|%s\\n' \"$token\" \"$color\" \"${EXTRA_FLAGS[*]:-}\"\n",
+        )
+        .unwrap();
+
+        // 2. Competing `read command="cat"` node (alphabetically before `cat`: "acat"!)
+        //    Smart tie-break MUST still pick exact-ID `cat`, emit conflict warning, AND expose alt_matches for swap!
+        let acat_dir = nodes_root.join("acat");
+        std::fs::create_dir_all(&acat_dir).unwrap();
+        std::fs::write(
+            acat_dir.join("node.kdl"),
+            r#"node "acat" family="custom" effect="reads" summary="Alt cat" {
+  ports { out "out" kind="stream"; out "status" kind="exit" }
+  read command="cat" { positional "paths" }
+  layout { row { glob-input "paths" label="Files" default="" flex=1 } }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(acat_dir.join("run.sh"), "#!/usr/bin/env bash\n# matrix: inline\ncat ${paths}\n").unwrap();
+
+        let mut reg = NodeRegistry::load(Some(&tmp));
+        // Load-time read conflict warning detected!
+        assert!(
+            reg.load_problems.iter().any(|d| d.message.contains("Read rule conflict") && d.message.contains("acat") && d.message.contains("cat")),
+            "expected read conflict warning, got: {:?}",
+            reg.load_problems
+        );
+
+        let pspec = &reg.get("my-probe").expect("my-probe loaded").spec;
+        assert!(!pspec.is_exit_failed(1), "exit 1 marked failed=#false");
+        assert!(pspec.is_exit_failed(7), "exit 7 matched 2..255 failed=#true");
+        assert_eq!(pspec.exit_meaning(7), "probe failure");
+        assert_eq!(pspec.ui.controls[0].required, true);
+        assert_eq!(pspec.ui.controls[0].secret, true);
+        assert_eq!(pspec.ui.controls[1].option_labels, vec!["No Color", "Force Color"]);
+
+        // Test `required=#true` pre-flight guard + `EXTRA_FLAGS=(...)` Bash array execution
+        let sample = std::path::PathBuf::from(&tmp).join("sample.txt");
+        std::fs::write(&sample, "hello\n").unwrap();
+        let (mut sess, _) = make_sess("", false);
+        sess.cwd = tmp.clone();
+        let mut probs = Vec::new();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas { node_type: "cat".into(), gx: 4, gy: 4 },
+            &mut probs,
+        )
+        .unwrap();
+        let cid = sess.graph.nodes.iter().find(|n| n.node_type == "cat").unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField { node_id: cid, field: "paths".into(), value: serde_json::json!(sample.to_string_lossy().to_string()) },
+            &mut probs,
+        )
+        .unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnPort {
+                node_type: "my-probe".into(),
+                target_node: cid,
+                target_port: "out".into(),
+                target_side: PortSide::Out,
+                gx: None,
+                gy: None,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let pid = sess.graph.nodes.iter().find(|n| n.node_type == "my-probe").unwrap().id;
+        let v_wait = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v_wait.scopes.get(&pid).unwrap().lifecycle, "waiting");
+        assert!(
+            v_wait.problems.iter().any(|d| d.node_id == Some(pid) && d.message.contains("Waiting for required input: Token")),
+            "expected required input warning, got: {:?}",
+            v_wait.problems
+        );
+
+        // Set `token="NOMATCH"` -> exits 1 (`failed=#false`) -> MUST NOT trigger error diagnostic!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField { node_id: pid, field: "token".into(), value: serde_json::json!("NOMATCH") },
+            &mut probs,
+        )
+        .unwrap();
+        let v_nm = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v_nm.scopes.get(&pid).unwrap().exit_code, Some(1));
+        assert!(!v_nm.scopes.get(&pid).unwrap().exit_failed);
+        assert!(!v_nm.nodes.iter().find(|n| n.id == pid).unwrap().has_error);
+
+        // Set `token="secret123"` + `extra_flags="--foo 'bar baz'"` -> real Bash executes with EXTRA_FLAGS array!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField { node_id: pid, field: "token".into(), value: serde_json::json!("secret123") },
+            &mut probs,
+        )
+        .unwrap();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField { node_id: pid, field: "extra_flags".into(), value: serde_json::json!("--foo 'bar baz'") },
+            &mut probs,
+        )
+        .unwrap();
+        let v_ok = build_view(&sess, &reg, Vec::new());
+        let sc_ok = v_ok.scopes.get(&pid).unwrap();
+        assert_eq!(sc_ok.out_head, vec!["secret123|--color=never|--foo bar baz"]);
+
+        // Test Bash -> Graph tie-break: `cat sample.txt` picks `cat` over alphabetically-earlier `acat`,
+        // attaches `alt_matches`, AND `SwapMatchedNode` swaps cleanly to `acat` and `script` preserving args & wires!
+        let cmd_str = format!("cat {} | grep hello", sample.display());
+        let (mut sess2, _) = make_sess("", false);
+        sess2.cwd = tmp.clone();
+        sess2.graph = parse_bash_to_graph(&cmd_str, &reg, false).unwrap();
+        let v_tie = build_view(&sess2, &reg, Vec::new());
+        let cat_node = v_tie.nodes.iter().find(|n| n.node_type == "cat").expect("exact-name `cat` beat `acat`");
+        assert!(cat_node.alt_matches.contains(&"acat".to_string()), "alt_matches={:?}", cat_node.alt_matches);
+        let wire_count_before = v_tie.wires.len();
+
+        apply_in_memory(
+            &mut sess2,
+            &mut reg,
+            MatrixCommand::SwapMatchedNode { node_id: cat_node.id, target_type: "acat".into() },
+            &mut probs,
+        )
+        .unwrap();
+        let v_swapped = build_view(&sess2, &reg, Vec::new());
+        let acat_node = v_swapped.nodes.iter().find(|n| n.id == cat_node.id).unwrap();
+        assert_eq!(acat_node.node_type, "acat");
+        assert_eq!(v_swapped.wires.len(), wire_count_before, "wires preserved on swap");
+        assert_eq!(acat_node.controls[0].value.as_str(), Some(sample.to_string_lossy().as_ref()));
+
+        apply_in_memory(
+            &mut sess2,
+            &mut reg,
+            MatrixCommand::SwapMatchedNode { node_id: cat_node.id, target_type: "script".into() },
+            &mut probs,
+        )
+        .unwrap();
+        let v_scr = build_view(&sess2, &reg, Vec::new());
+        let scr_node = v_scr.nodes.iter().find(|n| n.id == cat_node.id).unwrap();
+        assert_eq!(scr_node.node_type, "script");
+        assert!(scr_node.bash.contains("sample.txt"));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase_b_editable_in_cwd_scopes_bash_and_live_preview() {
+        let tmp = format!("/tmp/mx_phase_b_cwd_{}", std::process::id());
+        let sub = format!("{tmp}/subdir");
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(format!("{sub}/hello.log"), "inside_subdir_ok\n").unwrap();
+
+        let (mut sess, mut reg) = make_sess("", false);
+        sess.cwd = tmp.clone();
+        sess.orig_cwd = tmp.clone();
+        let mut probs = Vec::new();
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas { node_type: "cat".into(), gx: 12, gy: 4 },
+            &mut probs,
+        )
+        .unwrap();
+        let cid = sess.graph.nodes.iter().find(|n| n.node_type == "cat").unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetField { node_id: cid, field: "paths".into(), value: serde_json::json!("hello.log") },
+            &mut probs,
+        )
+        .unwrap();
+        // Default cwd == orig_cwd -> zero extra cd wrapper
+        let v0 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v0.bash, "cat hello.log");
+
+        // Change IN cwd to relative `subdir` -> resolves to `<tmp>/subdir`, previews file live, and wraps `(cd ... && ...)`!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetSessionCwd { cwd: "subdir".into() },
+            &mut probs,
+        )
+        .unwrap();
+        let v1 = build_view(&sess, &reg, Vec::new());
+        assert!(v1.cwd.ends_with("/subdir"), "cwd={}", v1.cwd);
+        assert!(v1.bash.starts_with("(cd ") && v1.bash.ends_with(" && cat hello.log)"), "bash={}", v1.bash);
+        assert_eq!(v1.scopes.get(&cid).unwrap().out_head, vec!["inside_subdir_ok"]);
+
+        // Reset via empty string -> back to orig_cwd with zero cd wrapper!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::SetSessionCwd { cwd: "".into() },
+            &mut probs,
+        )
+        .unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        assert_eq!(v2.cwd, tmp);
+        assert_eq!(v2.bash, "cat hello.log");
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn phase_d_step_debugger_breakpoints_changes_and_interactive_pty_handoff() {
+        let tmp = format!("/tmp/mx_phase_d_dbg_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let data_file = format!("{tmp}/items.txt");
+        std::fs::write(&data_file, "alpha_err\nbeta_ok\ngamma_err\n").unwrap();
+
+        // 1. Pipeline: cat -> grep -> out, with breakpoint on grep
+        let (mut sess, mut reg) = make_sess(&format!("cat {data_file} | grep err"), false);
+        sess.session_id = format!("phase_d_test_{}", std::process::id());
+        sess.cwd = tmp.clone();
+        sess.orig_cwd = tmp.clone();
+        let mut probs = Vec::new();
+        let cid = sess.graph.nodes.iter().find(|n| n.node_type == "cat").unwrap().id;
+        let gid = sess.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::ToggleBreakpoint { node_id: gid }, &mut probs).unwrap();
+
+        let v0 = build_view(&sess, &reg, Vec::new());
+        assert!(v0.has_breakpoints);
+        assert!(v0.nodes.iter().find(|n| n.id == gid).unwrap().breakpoint);
+
+        // DebugContinue runs `cat` and pauses RIGHT BEFORE `grep`!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DebugContinue, &mut probs).unwrap();
+        let v1 = build_view(&sess, &reg, Vec::new());
+        let dbg1 = v1.debug.as_ref().expect("debug view active");
+        assert!(dbg1.active);
+        assert_eq!(dbg1.done_count, 1);
+        assert_eq!(dbg1.total_count, 2);
+        assert!(dbg1.paused_at_breakpoint);
+        assert_eq!(dbg1.next_node_id, Some(gid));
+        assert_eq!(v1.nodes.iter().find(|n| n.id == cid).unwrap().debug_state.as_deref(), Some("done"));
+        assert_eq!(v1.nodes.iter().find(|n| n.id == gid).unwrap().debug_state.as_deref(), Some("paused_bp"));
+
+        // DebugContinue again resumes past the paused breakpoint and finishes `grep`, synthesizing `last_run`!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DebugContinue, &mut probs).unwrap();
+        let v2 = build_view(&sess, &reg, Vec::new());
+        let dbg2 = v2.debug.as_ref().expect("debug view after finish");
+        assert_eq!(dbg2.done_count, 2);
+        assert!(!dbg2.paused_at_breakpoint);
+        assert_eq!(dbg2.next_node_id, None);
+        let lr = v2.last_run.as_ref().expect("synthesized last_run");
+        assert_eq!(lr.exit_code, 0);
+        assert_eq!(lr.stdout_lines, vec!["alpha_err", "gamma_err"]);
+
+        // DebugReset clears active debug state cleanly
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::DebugReset, &mut probs).unwrap();
+        let v3 = build_view(&sess, &reg, Vec::new());
+        assert!(v3.debug.is_none());
+
+        // 2. Step executes `changes` node regardless of effect AND feeds downstream!
+        let touch_target = format!("{tmp}/created_by_step.txt");
+        let (mut sess2, _) = make_sess("", false);
+        sess2.session_id = format!("phase_d_chg_{}", std::process::id());
+        sess2.cwd = tmp.clone();
+        sess2.orig_cwd = tmp.clone();
+        // Inject a project-local `changes` node and an `interactive` node in `<tmp>/.matrix/nodes/`
+        let chg_dir = format!("{tmp}/.matrix/nodes/step-writer");
+        let tui_dir = format!("{tmp}/.matrix/nodes/step-picker");
+        std::fs::create_dir_all(&chg_dir).unwrap();
+        std::fs::create_dir_all(&tui_dir).unwrap();
+        std::fs::write(
+            format!("{chg_dir}/node.kdl"),
+            r#"node "step-writer" family="custom" effect="changes" summary="Write marker" {
+  ports {
+    out "out" kind="stream" help="marker output"
+  }
+  layout {
+    text "target" label="File" default=""
+  }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{chg_dir}/run.sh"),
+            "printf 'written_ok\\n' > \"$target\" && cat \"$target\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            format!("{tui_dir}/node.kdl"),
+            r#"node "step-picker" family="custom" effect="interactive" summary="Interactive picker" {
+  ports {
+    in "in" kind="stream" help="choices"
+    out "out" kind="stream" help="picked"
+  }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(format!("{tui_dir}/run.sh"), "cat\n").unwrap();
+        let mut reg2 = NodeRegistry::load(Some(&tmp));
+
+        let mut probs2 = Vec::new();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DropNodeOnCanvas { node_type: "step-writer".into(), gx: 2, gy: 4 }, &mut probs2).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DropNodeOnCanvas { node_type: "step-picker".into(), gx: 20, gy: 4 }, &mut probs2).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DropNodeOnCanvas { node_type: "grep".into(), gx: 38, gy: 4 }, &mut probs2).unwrap();
+        let wid = sess2.graph.nodes.iter().find(|n| n.node_type == "step-writer").unwrap().id;
+        let pid = sess2.graph.nodes.iter().find(|n| n.node_type == "step-picker").unwrap().id;
+        let gid2 = sess2.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::SetField { node_id: wid, field: "target".into(), value: serde_json::json!(touch_target) }, &mut probs2).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::SetField { node_id: gid2, field: "text".into(), value: serde_json::json!("picked") }, &mut probs2).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::Connect { from_node: wid, from_port: "out".into(), to_node: pid, to_port: "in".into() }, &mut probs2).unwrap();
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::Connect { from_node: pid, from_port: "out".into(), to_node: gid2, to_port: "in".into() }, &mut probs2).unwrap();
+
+        let va = build_view(&sess2, &reg2, Vec::new());
+        assert!(va.has_interactive, "expected has_interactive=true");
+        assert!(!std::path::Path::new(&touch_target).exists(), "live preview must NOT execute changes node");
+
+        // Step 1 executes `step-writer` (effect="changes") directly!
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DebugStep, &mut probs2).unwrap();
+        assert!(std::path::Path::new(&touch_target).exists(), "DebugStep MUST execute changes node");
+
+        // Step 2 hits `step-picker` (effect="interactive") and returns `pending_interactive` with stdin spool!
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DebugStep, &mut probs2).unwrap();
+        let vb = build_view(&sess2, &reg2, Vec::new());
+        let pi = vb.debug.as_ref().unwrap().pending_interactive.as_ref().expect("pending_interactive");
+        assert_eq!(pi.node_id, pid);
+        assert!(pi.stdin_file.is_some(), "upstream written_ok should be passed via stdin_file");
+        assert_eq!(vb.nodes.iter().find(|n| n.id == pid).unwrap().debug_state.as_deref(), Some("waiting_pty"));
+
+        // Record interactive PTY output -> feeds Step 3 (`grep`)!
+        let pty_out = format!("{tmp}/pty_out.txt");
+        let pty_err = format!("{tmp}/pty_err.txt");
+        std::fs::write(&pty_out, "picked_by_user\nignored_line\n").unwrap();
+        std::fs::write(&pty_err, "").unwrap();
+        apply_in_memory(
+            &mut sess2,
+            &mut reg2,
+            MatrixCommand::RecordDebugStepResult {
+                node_id: pid,
+                stdout_file: pty_out.clone(),
+                stderr_file: pty_err.clone(),
+                exit_code: 0,
+                duration_ms: 42,
+            },
+            &mut probs2,
+        )
+        .unwrap();
+
+        // Step 3 runs `grep picked` against the recorded interactive PTY stdout!
+        apply_in_memory(&mut sess2, &mut reg2, MatrixCommand::DebugStep, &mut probs2).unwrap();
+        let vc = build_view(&sess2, &reg2, Vec::new());
+        assert_eq!(vc.scopes.get(&gid2).unwrap().out_head, vec!["picked_by_user"]);
+        assert_eq!(vc.last_run.as_ref().unwrap().stdout_lines, vec!["picked_by_user"]);
+
+        // RecordRunResult captures full interactive floating-PTY run into `last_run`
+        apply_in_memory(
+            &mut sess2,
+            &mut reg2,
+            MatrixCommand::RecordRunResult {
+                cmd: "read -p 'x: ' x; echo \"$x\"".into(),
+                stdout_file: pty_out,
+                stderr_file: pty_err,
+                exit_code: 0,
+                duration_ms: 99,
+            },
+            &mut probs2,
+        )
+        .unwrap();
+        let vd = build_view(&sess2, &reg2, Vec::new());
+        assert_eq!(vd.last_run.as_ref().unwrap().stdout_lines, vec!["picked_by_user", "ignored_line"]);
+
+        sess.clear_debug();
+        sess2.clear_debug();
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

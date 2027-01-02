@@ -4,7 +4,7 @@ node "IN" family="io" effect="pure" summary="Env · stdin · args" gw=16 gh=8 {
 
   ports {
     out "stdin" kind="stream" help="incoming piped stdin (FD 0)"
-    out "args" kind="value" help="script arguments ($@)"
+    out "args" kind="arg" help="script arguments ($@)"
   }
 
   layout badge="env" {

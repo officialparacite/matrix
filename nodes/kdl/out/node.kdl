@@ -5,7 +5,7 @@ node "OUT" family="io" effect="pure" summary="stdout · stderr · exit" gw=16 gh
   ports {
     in "stdout" kind="stream" mode="stdin" help="writes to terminal stdout (FD 1)"
     in "stderr" kind="stderr" mode="stdin" help="writes to terminal stderr (FD 2)"
-    in "exit" kind="status" mode="trigger" help="controls final container exit status"
+    in "exit" kind="exit" mode="trigger" help="controls final container exit status"
   }
 
   layout badge="FD 1" {

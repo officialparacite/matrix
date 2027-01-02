@@ -1,10 +1,12 @@
 // Minimal opinionated chrome (draggable titlebar + unsaved indicator + live micro-output bar
-// + bottom-right resize grip + unsaved-changes confirmation bar) for Matrix's embedded Neovim.
+// + rock-solid commit-on-mouseup corner resize grip + unsaved-changes confirmation bar)
+// for Matrix's multi-instance embedded Neovim AND interactive PTY Run floating windows.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import { props, shared, run, closeOverlay, spaces, settings as hostSettings } from "herdr";
 
 const NVIM_STATE_KEY = "matrix.nvim.state";
+const RUN_PTY_STATE_KEY = "matrix.runpty.state";
 const ICON_SPLIT = "mods/matrix-editor-chrome/icons/split.svg";
 const ICON_FULL = "mods/matrix-editor-chrome/icons/fullscreen.svg";
 const ICON_RESTORE = "mods/matrix-editor-chrome/icons/restore.svg";
@@ -91,6 +93,7 @@ function sendMatrixAction(payload, st = null) {
 export default class MatrixEditorChrome extends View {
   init() {
     this.resizing = null;
+    this.lastGripClickAt = 0;
   }
 
   close() {
@@ -98,17 +101,33 @@ export default class MatrixEditorChrome extends View {
   }
 
   startResize(st, ev, cx) {
+    const now = Date.now();
+    // Double-click corner grip resets back to clean default dimensions!
+    if (now - (this.lastGripClickAt || 0) < 340) {
+      this.lastGripClickAt = 0;
+      const defW = st.split ? 1040 : 740;
+      const defH = st.split ? 620 : 490;
+      sendMatrixAction(
+        { action: "nvim_editor", op: "resize", editorId: st.editorId || null, width: defW, height: defH, done: true },
+        st
+      );
+      return;
+    }
+    this.lastGripClickAt = now;
     const z = uiZoom();
     const x = Number(ev?.position?.x ?? 0) / z;
     const y = Number(ev?.position?.y ?? 0) / z;
+    const origW = Number(st.width) || (st.split ? 1040 : 740);
+    const origH = Number(st.height) || (st.split ? 620 : 490);
     this.resizing = {
+      editorId: st.editorId || null,
+      ownerTab: st.ownerTab || null,
       startX: x,
       startY: y,
-      origW: Number(st.width) || (st.split ? 1040 : 740),
-      origH: Number(st.height) || (st.split ? 620 : 490),
-      lastW: Number(st.width) || (st.split ? 1040 : 740),
-      lastH: Number(st.height) || (st.split ? 620 : 490),
-      lastSentAt: 0,
+      origW,
+      origH,
+      curW: origW,
+      curH: origH,
     };
     cx.notify();
   }
@@ -123,17 +142,13 @@ export default class MatrixEditorChrome extends View {
     const z = uiZoom();
     const x = Number(ev?.position?.x ?? 0) / z;
     const y = Number(ev?.position?.y ?? 0) / z;
-    const nextW = clamp(Math.round(r.origW + (x - r.startX)), 460, 1680);
-    const nextH = clamp(Math.round(r.origH + (y - r.startY)), 300, 980);
-    const now = Date.now();
-    if (
-      (Math.abs(nextW - r.lastW) >= 14 || Math.abs(nextH - r.lastH) >= 14) &&
-      now - r.lastSentAt >= 45
-    ) {
-      r.lastW = nextW;
-      r.lastH = nextH;
-      r.lastSentAt = now;
-      sendMatrixAction({ action: "nvim_editor", op: "resize", width: nextW, height: nextH, done: false });
+    const nextW = clamp(Math.round(r.origW + (x - r.startX)), 460, 1560);
+    const nextH = clamp(Math.round(r.origH + (y - r.startY)), 300, 940);
+    // Stay mounted during the entire drag — NEVER recreate the overlay until mouse-up!
+    if (nextW !== r.curW || nextH !== r.curH) {
+      r.curW = nextW;
+      r.curH = nextH;
+      cx.notify();
     }
   }
 
@@ -141,14 +156,24 @@ export default class MatrixEditorChrome extends View {
     const r = this.resizing;
     if (!r) return;
     this.resizing = null;
-    sendMatrixAction({ action: "nvim_editor", op: "resize", width: r.lastW, height: r.lastH, done: true });
+    if (r.curW !== r.origW || r.curH !== r.origH) {
+      sendMatrixAction(
+        { action: "nvim_editor", op: "resize", editorId: r.editorId, width: r.curW, height: r.curH, done: true },
+        { ownerTab: r.ownerTab }
+      );
+    }
     cx.notify();
   }
 
   render() {
     const p = props() || {};
+    if (p.role === "run_pty_titlebar") {
+      return this.renderRunPtyTitlebar();
+    }
     const role = p.role === "footer" ? "footer" : "titlebar";
-    const st = shared(NVIM_STATE_KEY) || {};
+    const raw = shared(NVIM_STATE_KEY) || {};
+    const editorId = p.editorId || null;
+    const st = (raw?.byId && editorId ? raw.byId[editorId] : raw) || {};
     const accent = st.accent || CYAN;
 
     if (role === "footer") {
@@ -157,7 +182,76 @@ export default class MatrixEditorChrome extends View {
     return this.renderTitlebar(st, accent);
   }
 
+  renderRunPtyTitlebar() {
+    const st = shared(RUN_PTY_STATE_KEY) || {};
+    const title = String(st.title || "Interactive Run");
+    const isStep = Boolean(st.isStep);
+    return h_flex()
+      .id("mx-runpty-titlebar")
+      .size_full()
+      .px(10)
+      .gap(8)
+      .items_center()
+      .justify_between()
+      .bg(BG_BAR)
+      .border_b(1)
+      .border_color(alpha(CYAN, 0.65))
+      .cursor_grab()
+      .child(
+        h_flex()
+          .flex_1()
+          .min_w(0)
+          .items_center()
+          .gap(7)
+          .child(div().w(8).h(8).flex_none().rounded_full().bg(isStep ? AMBER : GREEN))
+          .child(
+            div()
+              .text_size(12)
+              .font_weight(700)
+              .text_color(WHITE)
+              .truncate()
+              .child(title)
+          )
+          .child(
+            div()
+              .px(6)
+              .py(1.5)
+              .rounded(4)
+              .bg(alpha(CYAN, 0.14))
+              .border(1)
+              .border_color(alpha(CYAN, 0.45))
+              .text_size(10)
+              .font_weight(600)
+              .text_color(CYAN)
+              .child(isStep ? "INTERACTIVE STEP" : "INTERACTIVE PTY")
+          )
+      )
+      .child(
+        div()
+          .id("mx-runpty-stop")
+          .px(9)
+          .py(3)
+          .rounded(4)
+          .bg(alpha(RED, 0.22))
+          .border(1)
+          .border_color(alpha(RED, 0.72))
+          .text_size(11)
+          .font_weight(700)
+          .text_color(WHITE)
+          .cursor_pointer()
+          .on_mouse_down("left", (_e, cx) => {
+            cx.stop_propagation();
+            const sent = sendMatrixAction({ action: "run_pty", op: "stop" }, st);
+            if (!sent && st.overlayId) {
+              try { closeOverlay(st.overlayId); } catch (_) {}
+            }
+          })
+          .child("■ Stop")
+      );
+  }
+
   renderTitlebar(st, accent) {
+    const edId = st.editorId || null;
     const activeTab = st.tab || "bash";
     const isSplit = Boolean(st.split);
     const isFull = Boolean(st.fullscreen);
@@ -168,7 +262,7 @@ export default class MatrixEditorChrome extends View {
     const tabBtn = (tid, label) => {
       const active = isSplit ? (tid === "bash" || tid === "kdl") : (activeTab === tid);
       return div()
-        .id(`mx-nv-tab-${tid}`)
+        .id(`mx-nv-tab-${edId || "0"}-${tid}`)
         .flex_none()
         .h(22)
         .px(8)
@@ -184,7 +278,7 @@ export default class MatrixEditorChrome extends View {
         .cursor_pointer()
         .on_mouse_down("left", (_e, cx) => {
           cx.stop_propagation();
-          sendMatrixAction({ action: "nvim_editor", op: "tab", tab: tid });
+          sendMatrixAction({ action: "nvim_editor", op: "tab", editorId: edId, tab: tid }, st);
         })
         .child(label);
     };
@@ -209,9 +303,8 @@ export default class MatrixEditorChrome extends View {
         })
         .child(svg(iconPath).size(12).text_color(col));
 
-    // Pressing anywhere on the bar (outside buttons) natively drags the Herdr floating window!
     return h_flex()
-      .id("mx-nv-titlebar")
+      .id(`mx-nv-titlebar-${edId || "0"}`)
       .size_full()
       .px(10)
       .gap(8)
@@ -244,7 +337,7 @@ export default class MatrixEditorChrome extends View {
           .when(isDirty, el =>
             el.child(
               h_flex()
-                .id("mx-nv-unsaved-badge")
+                .id(`mx-nv-unsaved-badge-${edId || "0"}`)
                 .flex_none()
                 .items_center()
                 .gap(4)
@@ -283,32 +376,31 @@ export default class MatrixEditorChrome extends View {
           )
           .child(
             iconBtn(
-              "mx-nv-split",
+              `mx-nv-split-${edId || "0"}`,
               ICON_SPLIT,
               isSplit ? CYAN : MUTED,
               isSplit,
-              () => sendMatrixAction({ action: "nvim_editor", op: "toggle_split" })
+              () => sendMatrixAction({ action: "nvim_editor", op: "toggle_split", editorId: edId }, st)
             )
           )
           .child(
             iconBtn(
-              "mx-nv-full",
+              `mx-nv-full-${edId || "0"}`,
               isFull ? ICON_RESTORE : ICON_FULL,
               isFull ? CYAN : MUTED,
               isFull,
-              () => sendMatrixAction({ action: "nvim_editor", op: "toggle_fullscreen" })
+              () => sendMatrixAction({ action: "nvim_editor", op: "toggle_fullscreen", editorId: edId }, st)
             )
           )
           .child(
             iconBtn(
-              "mx-nv-close",
+              `mx-nv-close-${edId || "0"}`,
               ICON_CLOSE,
               WHITE,
               false,
               () => {
-                const sent = sendMatrixAction({ action: "nvim_editor", op: "close" }, st);
+                const sent = sendMatrixAction({ action: "nvim_editor", op: "close", editorId: edId }, st);
                 if (!sent) {
-                  // Direct safe fallback if Matrix view isn't active on the current tab (zero error toast!)
                   try { if (st.overlayId) closeOverlay(st.overlayId); } catch (_) {}
                 }
               }
@@ -318,6 +410,7 @@ export default class MatrixEditorChrome extends View {
   }
 
   renderFooter(st, accent) {
+    const edId = st.editorId || null;
     const isFull = Boolean(st.fullscreen);
     const isDirty = Boolean(st.dirty);
     const confirmClose = Boolean(st.confirmClose);
@@ -343,7 +436,7 @@ export default class MatrixEditorChrome extends View {
           .child(label);
 
       return v_flex()
-        .id("mx-nv-confirm-close")
+        .id(`mx-nv-confirm-close-${edId || "0"}`)
         .size_full()
         .px(12)
         .py(6)
@@ -376,43 +469,46 @@ export default class MatrixEditorChrome extends View {
           h_flex()
             .items_center()
             .gap(8)
-            .child(btn("mx-nv-cfm-save", "Save & Close", GREEN, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_save" })))
-            .child(btn("mx-nv-cfm-discard", "Discard & Close", RED, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_discard" })))
-            .child(btn("mx-nv-cfm-cancel", "Cancel", MUTED, 0.14, () => sendMatrixAction({ action: "nvim_editor", op: "cancel_close" })))
+            .child(btn(`mx-nv-cfm-save-${edId || "0"}`, "Save & Close", GREEN, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_save", editorId: edId }, st)))
+            .child(btn(`mx-nv-cfm-discard-${edId || "0"}`, "Discard & Close", RED, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_discard", editorId: edId }, st)))
+            .child(btn(`mx-nv-cfm-cancel-${edId || "0"}`, "Cancel", MUTED, 0.14, () => sendMatrixAction({ action: "nvim_editor", op: "cancel_close", editorId: edId }, st)))
         );
     }
 
+    const r = this.resizing;
     const hasErr = Boolean(st.error);
     const outLines = Array.isArray(st.outLines) ? st.outLines.slice(0, 2) : [];
     const errLines = Array.isArray(st.errLines) ? st.errLines.slice(0, 2) : [];
     const exitCode = st.exitCode;
     const durMs = st.durMs;
     const ok = !hasErr && (exitCode == null || exitCode === 0) && errLines.length === 0;
-    const ledCol = hasErr || !ok ? RED : isDirty ? AMBER : outLines.length > 0 ? GREEN : DIM;
-    const lines = hasErr
-      ? [String(st.error)]
-      : errLines.length > 0
-        ? errLines
-        : outLines.length > 0
-          ? outLines
-          : [
-              isDirty
-                ? "Unsaved changes — run :w to save & apply live in Matrix"
-                : String(st.statusText || "Explicit save: run :w to apply edits live"),
-            ];
+    const ledCol = r ? CYAN : (hasErr || !ok ? RED : isDirty ? AMBER : outLines.length > 0 ? GREEN : DIM);
+    const lines = r
+      ? [`Drag to size · release to apply ${r.curW} × ${r.curH} (double-click corner to reset)`]
+      : hasErr
+        ? [String(st.error)]
+        : errLines.length > 0
+          ? errLines
+          : outLines.length > 0
+            ? outLines
+            : [
+                isDirty
+                  ? "Unsaved changes — run :w to save & apply live in Matrix"
+                  : String(st.statusText || "Explicit save: run :w to apply edits live"),
+              ];
 
     let footer = v_flex()
-      .id("mx-nv-footer")
+      .id(`mx-nv-footer-${edId || "0"}`)
       .relative()
       .size_full()
       .px(10)
-      .pr(isFull ? 10 : 24)
+      .pr(isFull ? 10 : 26)
       .py(4)
       .gap(2)
       .justify_center()
-      .bg(BG_FOOT)
+      .bg(r ? "#081b1a" : BG_FOOT)
       .border_t(1)
-      .border_color(hasErr ? alpha(RED, 0.55) : isDirty ? alpha(AMBER, 0.45) : BORDER)
+      .border_color(r ? CYAN : hasErr ? alpha(RED, 0.55) : isDirty ? alpha(AMBER, 0.45) : BORDER)
       .overflow_hidden()
       .child(
         h_flex()
@@ -429,11 +525,11 @@ export default class MatrixEditorChrome extends View {
                 div()
                   .text_size(10)
                   .font_weight(700)
-                  .text_color(hasErr ? RED : isDirty ? AMBER : accent)
-                  .child(hasErr ? "DIAGNOSTIC" : isDirty ? "UNSAVED (:w to apply)" : "LIVE OUTPUT")
+                  .text_color(r ? CYAN : hasErr ? RED : isDirty ? AMBER : accent)
+                  .child(r ? `RESIZING · ${r.curW} × ${r.curH}` : hasErr ? "DIAGNOSTIC" : isDirty ? "UNSAVED (:w to apply)" : "LIVE OUTPUT")
               )
           )
-          .when(!hasErr && exitCode != null, el =>
+          .when(!r && !hasErr && exitCode != null, el =>
             el.child(
               div()
                 .text_size(10)
@@ -449,27 +545,27 @@ export default class MatrixEditorChrome extends View {
             .w_full()
             .truncate()
             .text_size(11)
-            .text_color(hasErr || errLines.length > 0 ? RED : idx === 0 && outLines.length > 0 ? FG : DIM)
+            .text_color(r ? CYAN : hasErr || errLines.length > 0 ? RED : idx === 0 && outLines.length > 0 ? FG : DIM)
             .child(String(ln || " "))
         )
       )
       .when(!isFull, el =>
         el.child(
           div()
-            .id("mx-nv-resize")
+            .id(`mx-nv-resize-${edId || "0"}`)
             .absolute()
             .right(2)
             .bottom(2)
-            .w(18)
-            .h(18)
+            .w(20)
+            .h(20)
             .rounded(3)
             .flex()
             .items_end()
             .justify_end()
-            .p(2)
+            .p(2.5)
             .cursor_nwse_resize()
-            .bg(this.resizing ? alpha(CYAN, 0.25) : "#00000000")
-            .hover(s => s.bg(alpha(CYAN, 0.16)))
+            .bg(r ? alpha(CYAN, 0.3) : "#00000000")
+            .hover(s => s.bg(alpha(CYAN, 0.18)))
             .on_mouse_down("left", (ev, cx) => {
               cx.stop_propagation();
               this.startResize(st, ev, cx);
@@ -478,13 +574,13 @@ export default class MatrixEditorChrome extends View {
               v_flex()
                 .items_end()
                 .gap(2)
-                .child(div().w(4).h(1.5).rounded_full().bg(this.resizing ? CYAN : MUTED))
-                .child(div().w(8).h(1.5).rounded_full().bg(this.resizing ? CYAN : MUTED))
-                .child(div().w(12).h(1.5).rounded_full().bg(this.resizing ? CYAN : MUTED))
+                .child(div().w(4).h(1.5).rounded_full().bg(r ? CYAN : MUTED))
+                .child(div().w(8).h(1.5).rounded_full().bg(r ? CYAN : MUTED))
+                .child(div().w(12).h(1.5).rounded_full().bg(r ? CYAN : MUTED))
             )
         )
       )
-      .when(Boolean(this.resizing), el =>
+      .when(Boolean(r), el =>
         el
           .cursor_nwse_resize()
           .on_window_mouse_move((ev, cx) => this.onResizeMove(ev, cx))

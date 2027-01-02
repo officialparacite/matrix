@@ -112,6 +112,7 @@ fn run_parse_line(args: &[String]) -> Result<String, String> {
         mode: SessionMode::Scratch,
         title: "preview".into(),
         cwd: ".".into(),
+        orig_cwd: ".".into(),
         origin_cmd: None,
         file: None,
         spool_path: None,
@@ -125,6 +126,7 @@ fn run_parse_line(args: &[String]) -> Result<String, String> {
         scratch: None,
         last_run: None,
         subgrid_stack: Vec::new(),
+        debug: None,
     };
     let view = build_view(&sess, &reg, Vec::new());
     serde_json::to_string(&view).map_err(|e| e.to_string())
@@ -138,15 +140,16 @@ fn run_nodes(args: &[String]) -> Result<String, String> {
 
 fn run_flags(args: &[String]) -> Result<String, String> {
     let query = flag_val(args, "--query").unwrap_or_default();
+    let subcmd = flag_val(args, "--subcmd");
     let bin = if let Some(b) = flag_val(args, "--cmd") {
         b
     } else if let Some(nt) = flag_val(args, "--node-type") {
         let reg = NodeRegistry::load(None);
         reg.primary_binary(&nt).unwrap_or_default()
     } else {
-        return Err("usage: matrix-core flags (--node-type TYPE | --cmd BIN) [--query Q]".into());
+        return Err("usage: matrix-core flags (--node-type TYPE | --cmd BIN) [--subcmd S] [--query Q]".into());
     };
-    let hints = suggest_cli_flags(&bin, &query);
+    let hints = suggest_cli_flags(&bin, subcmd.as_deref(), &query);
     serde_json::to_string(&hints).map_err(|e| e.to_string())
 }
 

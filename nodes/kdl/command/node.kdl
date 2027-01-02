@@ -5,7 +5,7 @@ node "command" family="shell" effect="unknown" summary="CLI command" visible=#fa
   ports {
     in "in" kind="stream" help="stdin"
     out "out" kind="stream" help="stdout"
-    out "status" kind="status" help="exit status"
+    out "status" kind="exit" help="exit status"
   }
 
   layout badge="cli cmd" {

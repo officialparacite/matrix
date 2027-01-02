@@ -123,16 +123,18 @@ export function renderUnifiedNodeCard({
   const isBypassed = isCanvas && Boolean(node.bypassed);
   const isUnrouted = isCanvas && !isBypassed && Boolean(node.unrouted);
   const isSoloed = isCanvas && Boolean(node.gated);
+  const hasBreakpoint = isCanvas && Boolean(node.breakpoint);
+  const debugState = isCanvas ? (node.debug_state || null) : null;
+  const canBreakpoint = isCanvas && !isStartNode && !isOutNode && !isContainerNode && !isTapNode;
   const needsTrigger = isCanvas && Boolean(node.needs_trigger);
   const missingBins = Array.isArray(node.missing_bins) ? node.missing_bins : [];
   const hasMissingBin = missingBins.length > 0;
   const lifecycle = scope?.lifecycle || (isBypassed ? "muted" : "idle");
   const isGated = isCanvas && !isBypassed && !isSoloed && lifecycle === "gated";
-  const isGrepNoMatch = node.node_type === "grep" && scope?.exit_code === 1;
   const hasError = isCanvas && !isBypassed && !isGated && (
     Boolean(node.has_error)
     || lifecycle === "done_err"
-    || (scope?.exit_code != null && scope.exit_code !== 0 && !isGrepNoMatch)
+    || Boolean(scope?.exit_failed)
   );
   const hasWarning = isCanvas && !hasError && !isBypassed && !isGated && (
     Boolean(node.has_warning) || isDetachedOut || hasMissingBin
@@ -174,6 +176,15 @@ export function renderUnifiedNodeCard({
     .gap(Math.max(1.5, 4.5 * z));
 
   if (isCanvas) {
+    if (debugState === "paused_bp") {
+      headerRight.child(pillBadge("● PAUSED", RED, RED, alpha(RED, 0.24), tagFs, z, true));
+    } else if (debugState === "waiting_pty") {
+      headerRight.child(pillBadge("⌨ PTY", VIOLET, VIOLET, alpha(VIOLET, 0.26), tagFs, z, true));
+    } else if (debugState === "next") {
+      headerRight.child(pillBadge("▶ NEXT", CYAN, CYAN, alpha(CYAN, 0.22), tagFs, z, true));
+    } else if (debugState === "done") {
+      headerRight.child(pillBadge("✓", GREEN, alpha(GREEN, 0.7), alpha(GREEN, 0.2), tagFs, z, true));
+    }
     if (hasError || hasWarning) {
       const hintCol = hasError ? RED : AMBER;
       headerRight.child(
@@ -274,7 +285,7 @@ export function renderUnifiedNodeCard({
       );
     }
     if (!isStartNode && !isOutNode && !isContainerNode && z >= 0.42) {
-      const edOpen = Boolean(h.nvimEd && !h.nvimEd.closed && h.nvimEd.nodeId === node.id);
+      const edOpen = Boolean(h.isNvimEditorOpenForNode?.(node.id));
       headerRight.child(
         div()
           .id(`mx-card-edit-${node.id}`)
@@ -296,7 +307,7 @@ export function renderUnifiedNodeCard({
       );
     }
     if (z >= 0.42) {
-      const helpOpen = Boolean(h.nvimEd && !h.nvimEd.closed && h.nvimEd.nodeId === node.id && h.nvimEd.tab === "help");
+      const helpOpen = Boolean(h.isNvimEditorOpenForNode?.(node.id, "help"));
       headerRight.child(
         div()
           .id(`mx-card-help-${node.id}`)
@@ -362,29 +373,9 @@ export function renderUnifiedNodeCard({
           .child("✎")
       );
     }
-    if (node.can_delete) {
-      headerRight.child(
-        div()
-          .id(`mx-pal-del-${node.node_type}`)
-          .px(Math.max(3.5, 5.5 * z))
-          .py(Math.max(0.5, 1.5 * z))
-          .rounded(Math.max(2, 4 * z))
-          .bg(alpha(RED, 0.16))
-          .border(1)
-          .border_color(alpha(RED, 0.7))
-          .text_size(tagFs)
-          .font_weight(700)
-          .text_color(RED)
-          .cursor_pointer()
-          .on_mouse_down("left", (_ev, cx) => {
-            cx.stop_propagation();
-            h.openDeleteModal(node.node_type, node.name, cx);
-          })
-          .child("×")
-      );
-    }
   }
 
+  const bpSz = Math.max(5, Math.round(9 * z));
   const header = h_flex()
     .w_full()
     .h(headerH)
@@ -402,6 +393,35 @@ export function renderUnifiedNodeCard({
         .flex_1()
         .min_w(0)
         .overflow_hidden()
+        .when(canBreakpoint && z >= 0.42, el =>
+          el.child(
+            div()
+              .id(`mx-bp-${node.id}`)
+              .w(bpSz + Math.max(2, Math.round(4 * z)))
+              .h(bpSz + Math.max(2, Math.round(4 * z)))
+              .flex_none()
+              .rounded_full()
+              .flex()
+              .items_center()
+              .justify_center()
+              .bg(hasBreakpoint ? alpha(RED, 0.24) : "#00000000")
+              .hover(s => s.bg(alpha(RED, 0.22)))
+              .cursor_pointer()
+              .on_mouse_down("left", (_ev, cx) => {
+                cx.stop_propagation();
+                h.toggleBreakpoint(node.id, cx);
+              })
+              .child(
+                div()
+                  .w(bpSz)
+                  .h(bpSz)
+                  .rounded_full()
+                  .bg(hasBreakpoint ? RED : "#00000000")
+                  .border(Math.max(1, Math.round(1.3 * z)))
+                  .border_color(hasBreakpoint ? WHITE : alpha(MUTED, 0.35))
+              )
+          )
+        )
         .child(
           div()
             .flex_none()
@@ -542,7 +562,7 @@ export function renderUnifiedNodeCard({
     : isContainerNode
       ? renderContainerFaceplate(node, cam, scope)
       : isStartNode
-        ? renderInFaceplate(h, cam, scope, isCanvas)
+        ? renderInFaceplate(h, node, cam, scope, isCanvas)
         : renderKdlFaceplate(h, node, cam, famCol, scope, isBypassed, isCanvas);
 
   const bodyRow = h_flex()
@@ -669,35 +689,41 @@ export function renderUnifiedNodeCard({
 
   const cardBorderCol = isLifted || isResizing
     ? WHITE
-    : isSoloed
-      ? CYAN
-      : isPushed
-        ? AMBER
-        : selected
-          ? WHITE
-          : hasMissingBin
-            ? alpha(RED, 0.9)
-            : isBypassed
-              ? MUTE_BORDER
-              : isGated
-                ? "#2f3d36"
-                : isUnrouted
-                  ? "#283a31"
-                  : isContainerNode
-                    ? alpha(CYAN, 0.92)
-                    : isStartNode
-                      ? alpha(GREEN, 0.9)
-                      : isDetachedOut
-                        ? alpha(AMBER, 0.78)
-                        : isOutNode
-                          ? alpha(CYAN, 0.94)
-                      : node.effect === "changes"
-                        ? alpha(ORANGE, 0.94)
-                        : isTapNode
-                          ? alpha(CYAN, 0.9)
-                          : node.is_frame
-                            ? alpha(VIOLET, 0.88)
-                            : alpha(famCol, 0.86);
+    : debugState === "paused_bp"
+      ? RED
+      : debugState === "waiting_pty"
+        ? VIOLET
+        : debugState === "next"
+          ? CYAN
+          : isSoloed
+            ? CYAN
+            : isPushed
+              ? AMBER
+              : selected
+                ? WHITE
+                : hasMissingBin
+                  ? alpha(RED, 0.9)
+                  : isBypassed
+                    ? MUTE_BORDER
+                    : isGated
+                      ? "#2f3d36"
+                      : isUnrouted
+                        ? "#283a31"
+                        : isContainerNode
+                          ? alpha(CYAN, 0.92)
+                          : isStartNode
+                            ? alpha(GREEN, 0.9)
+                            : isDetachedOut
+                              ? alpha(AMBER, 0.78)
+                              : isOutNode
+                                ? alpha(CYAN, 0.94)
+                                : node.effect === "changes"
+                                  ? alpha(ORANGE, 0.94)
+                                  : isTapNode
+                                    ? alpha(CYAN, 0.9)
+                                    : node.is_frame
+                                      ? alpha(VIOLET, 0.88)
+                                      : alpha(famCol, 0.86);
 
   const innerCol = v_flex()
     .size_full()
@@ -719,6 +745,10 @@ export function renderUnifiedNodeCard({
       .cursor_grab()
       .on_mouse_down("left", (ev, cx) => {
         h.startPaletteDrag(rawPaletteNode || node, ev, cx);
+      })
+      .on_mouse_down("right", (ev, cx) => {
+        cx.stop_propagation();
+        h.openPaletteNodeMenu(rawPaletteNode || node, ev, cx);
       })
       .child(innerCol);
   }
@@ -791,9 +821,69 @@ function pillBadge(label, textCol, borderCol, bgCol, fs, z, bold) {
     .child(label);
 }
 
-function renderInFaceplate(h, cam, scope, isCanvas) {
+function renderInFaceplate(h, node, cam, scope, isCanvas) {
   const z = cam.zoom;
   const cwdDisplay = scope?.out_head?.[0] || h?.graph?.cwd || "~/project";
+  const cwdChanged = Boolean(h?.graph?.orig_cwd && h?.graph?.cwd && h.graph.cwd !== h.graph.orig_cwd);
+  const isEd = Boolean(
+    isCanvas &&
+    h.textEdit &&
+    h.textEdit.kind === "session_cwd" &&
+    h.textEdit.inline &&
+    h.textEdit.state
+  );
+
+  const cwdSlot = isEd
+    ? h_flex()
+        .id(`mx-in-cwd-ed-${node.id}`)
+        .w_full()
+        .h(Math.max(18, Math.round(24 * z)))
+        .px(Math.max(2, 6 * z))
+        .gap(Math.max(2, 4 * z))
+        .items_center()
+        .rounded(Math.max(2, 5 * z))
+        .bg("#050d09")
+        .border(Math.max(1, 1.5 * z))
+        .border_color(CYAN)
+        .overflow_hidden()
+        .cursor_text()
+        .on_mouse_down("left", (_ev, cx) => cx.stop_propagation())
+        .child(
+          div()
+            .flex_1()
+            .min_w(0)
+            .h_full()
+            .flex()
+            .items_center()
+            .child(Input.new(h.textEdit.state).w_full().h_full().text_size(Math.max(8, 11.5 * z)).text_color(WHITE))
+        )
+    : (() => {
+        let box = div()
+          .w_full()
+          .px(Math.max(2, 7 * z))
+          .py(Math.max(1.5, 3.5 * z))
+          .rounded(Math.max(2, 5 * z))
+          .bg("#06100b")
+          .border(Math.max(0.5, 1 * z))
+          .border_color(cwdChanged ? CYAN : alpha(GREEN, 0.42))
+          .text_size(Math.max(6.5, 11.5 * z))
+          .font_weight(600)
+          .text_color(cwdChanged ? CYAN : GREEN)
+          .truncate()
+          .child(safeText(cwdDisplay));
+        if (isCanvas && z >= 0.45) {
+          box = box
+            .id(`mx-in-cwd-${node.id}`)
+            .cursor_text()
+            .on_mouse_down("left", (ev, cx) => {
+              if (ev?.modifiers?.alt) return;
+              cx.stop_propagation();
+              h.beginInCwdEdit(node, true, cx);
+            });
+        }
+        return box;
+      })();
+
   return v_flex()
     .flex_1()
     .min_w(0)
@@ -807,25 +897,11 @@ function renderInFaceplate(h, cam, scope, isCanvas) {
       div()
         .text_size(Math.max(6, 10.5 * z))
         .font_weight(600)
-        .text_color(MUTED)
+        .text_color(cwdChanged ? CYAN : MUTED)
         .truncate()
-        .child(isCanvas ? "Inherited by all nodes" : "Env · cwd · args")
+        .child(isCanvas ? (cwdChanged ? "Scoped cwd (click to edit)" : "Inherited cwd (click to edit)") : "Env · cwd · args")
     )
-    .child(
-      div()
-        .w_full()
-        .px(Math.max(2, 7 * z))
-        .py(Math.max(1.5, 3.5 * z))
-        .rounded(Math.max(2, 5 * z))
-        .bg("#06100b")
-        .border(Math.max(0.5, 1 * z))
-        .border_color(alpha(GREEN, 0.42))
-        .text_size(Math.max(6.5, 11.5 * z))
-        .font_weight(600)
-        .text_color(GREEN)
-        .truncate()
-        .child(safeText(cwdDisplay))
-    );
+    .child(cwdSlot);
 }
 
 function renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas) {
@@ -1528,7 +1604,10 @@ function renderLayoutItem(item, ctx, key) {
 
     if (w === "select") {
       const opts = Array.isArray(c.options) && c.options.length > 0 ? c.options : ["+"];
+      const labels = Array.isArray(c.option_labels) && c.option_labels.length === opts.length ? c.option_labels : null;
       const cur = String(c.value ?? opts[0]);
+      const curIdx = Math.max(0, opts.indexOf(cur));
+      const curLabel = labels ? labels[curIdx] : cur;
       let el = div()
         .px(Math.max(3, 8 * z))
         .py(padY)
@@ -1542,7 +1621,7 @@ function renderLayoutItem(item, ctx, key) {
         .text_size(ctrlFs)
         .font_weight(700)
         .text_color(isBypassed ? MUTE_GRAY : WHITE)
-        .child(safeText(`${cur} ▾`));
+        .child(safeText(`${curLabel} ▾`));
       if (isCanvas) {
         el = el
           .id(`mx-sel-${node.id}-${c.field}-${key}`)
@@ -1569,7 +1648,9 @@ function renderLayoutItem(item, ctx, key) {
       h.textEdit.state
     );
     const rawVal = String(c.value ?? "").replace(/\s+/g, " ").trim();
-    const valText = wired ? "← wired" : rawVal || item.placeholder || item.label || "(click to type)";
+    const isSecret = Boolean(c.secret || item.secret);
+    const shownVal = isSecret && rawVal ? "•".repeat(Math.min(12, Math.max(6, rawVal.length))) : rawVal;
+    const valText = wired ? "← wired" : shownVal || item.placeholder || item.label || "(click to type)";
 
     if (isEd) {
       let edBox = h_flex()
