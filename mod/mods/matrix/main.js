@@ -116,6 +116,22 @@ export default class MatrixView extends View {
     this.flagHints = null;
     this.flagHintCache = new Map();
 
+    // Capture MatrixView's own root Task cx (via 0ms timer in init):
+    // a Task cx's bare notify() redraws MatrixView even when invoked from child views
+    // (PaletteView, CanvasView, OverlayView, InspectorView) whose own cx only redraws themselves!
+    this.rootCx = null;
+    this.rootNotifyPending = false;
+    if (!checking()) {
+      cx?.timer?.after?.(0, c => {
+        if (!this.alive) return;
+        this.rootCx = c;
+        if (this.rootNotifyPending) {
+          this.rootNotifyPending = false;
+          try { c.notify(); } catch (_) {}
+        }
+      });
+    }
+
     // 4 retained nested child views (always wrapped in sized div()s!)
     this.palette = cx.new(PaletteView, { host: this });
     this.canvas = cx.new(CanvasView, { host: this });
@@ -154,6 +170,10 @@ export default class MatrixView extends View {
     this.pulsePhase = 0;
     this.quickAdd = null;
     this.catEdit = null;
+    this.catMenu = null;
+    this.dragHoverCat = null;
+    this.rootCx = null;
+    this.rootNotifyPending = false;
     this.deleteModal = null;
     this.closeModal = null;
     this.textEdit = null;
@@ -244,13 +264,23 @@ export default class MatrixView extends View {
     try { setShared(MATRIX_BAR_KEY, bar); } catch (_) {}
   }
 
+  notifyRoot(cx = null) {
+    if (!this.alive) return;
+    if (this.rootCx) {
+      try { this.rootCx.notify(); } catch (_) {}
+    } else {
+      this.rootNotifyPending = true;
+    }
+    try { if (cx) cx.notify(); } catch (_) {}
+  }
+
   notifyAll(cx) {
     if (!this.alive) return;
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     try { if (this.overlay) cx.notify(this.overlay); } catch (_) {}
     try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
-    try { cx.notify(); } catch (_) {}
+    this.notifyRoot(cx);
   }
 
   notifyOverlayOnly(cx) {
@@ -969,6 +999,25 @@ export default class MatrixView extends View {
       }
       if (msg.deleteModal) this.deleteModal = msg.deleteModal;
       else if (msg.deleteModal === null) this.deleteModal = null;
+      if (typeof msg.openCatMenu === "string") {
+        const cat = (this.graph?.palette || []).find(c => c.id === msg.openCatMenu);
+        if (cat) {
+          this.openCategoryMenu(
+            {
+              id: cat.id,
+              label: cat.label,
+              isCustom: Boolean(cat.is_custom),
+              locked: Boolean(cat.locked),
+              count: (cat.nodes || []).length,
+              virtual: false,
+            },
+            { position: { x: 110, y: 120 } },
+            cx
+          );
+        }
+      } else if (msg.openCatMenu === false) {
+        this.closeCategoryMenu(cx);
+      }
       if (typeof msg.createCategory === "string" && msg.createCategory.trim()) {
         await this.dispatchCmdAwait({ op: "create_category", name: msg.createCategory.trim() }, cx);
       }
@@ -1225,7 +1274,7 @@ export default class MatrixView extends View {
       try { st.focus(); } catch (_) {}
     }
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   beginRenameCategory(catId, currentLabel, cx) {
@@ -1258,7 +1307,7 @@ export default class MatrixView extends View {
       try { st.focus(); } catch (_) {}
     }
     try { if (this.palette) cx.notify(this.palette); } catch (_) {}
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   cancelCatEdit(cx, quiet = false) {
@@ -1272,7 +1321,7 @@ export default class MatrixView extends View {
     if (!quiet) {
       this.focusSelf(cx);
       try { if (this.palette) cx.notify(this.palette); } catch (_) {}
-      cx.notify();
+      this.notifyRoot(cx);
     }
   }
 
@@ -1330,13 +1379,13 @@ export default class MatrixView extends View {
       x: clamp(rx, 8, 320),
       y: clamp(ry, 48, 220),
     };
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   closeCategoryMenu(cx, quiet = false) {
     if (!this.catMenu) return;
     this.catMenu = null;
-    if (!quiet) cx.notify();
+    if (!quiet) this.notifyRoot(cx);
   }
 
   toggleCategoryLock(catId, locked, cx) {
@@ -2466,7 +2515,7 @@ export default class MatrixView extends View {
       grabOffsetWx: wpt.x - st.wx,
       grabOffsetWy: wpt.y - st.wy,
     };
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   startPinnedWireResize(wireId, edge, ev, cx) {
@@ -2505,7 +2554,7 @@ export default class MatrixView extends View {
       origW: st.w,
       origH: st.h,
     };
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   // ---- Path Suggestions for `cat` / `file-input` / `glob-input` ----
@@ -3003,7 +3052,7 @@ export default class MatrixView extends View {
     this.hoverKey = "";
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     this.notifyOverlayOnly(cx);
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   startTapScrollDrag(nodeId, curS, maxS, trackH, thumbH, ev, cx) {
@@ -3031,7 +3080,7 @@ export default class MatrixView extends View {
     };
     this.hoveredScrollbar = `tap:${nodeId}`;
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   startInspectorOutputScrollDrag(scrollKey, curS, maxS, trackH, thumbH, ev, cx) {
@@ -3059,7 +3108,7 @@ export default class MatrixView extends View {
     };
     this.hoveredScrollbar = `insp:${scrollKey}`;
     try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   startStepperScrubDrag(node, field, cur, min, max, ev, cx) {
@@ -3076,7 +3125,7 @@ export default class MatrixView extends View {
       min,
       max,
     };
-    cx.notify();
+    this.notifyRoot(cx);
   }
 
   startInspectorResize(ev, cx) {
@@ -3109,6 +3158,7 @@ export default class MatrixView extends View {
     this.panToMinimapPoint(mx, my, mmW, mmH);
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   panToMinimapPoint(mx, my, mmW, mmH) {
@@ -3137,6 +3187,7 @@ export default class MatrixView extends View {
       lastSnapKey: "",
     };
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   startTerminalBlockDrag(termBlock, ev, cx) {
@@ -3158,6 +3209,7 @@ export default class MatrixView extends View {
       lastSnapKey: "",
     };
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   dropTerminalBlockWithSnapshot(tb, gx, gy, cx) {
@@ -3288,6 +3340,7 @@ export default class MatrixView extends View {
     };
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   openQuickAdd(sx, sy, pendingWire, cx) {
@@ -3336,7 +3389,7 @@ export default class MatrixView extends View {
       this.focusSelf(cx);
     }
     this.notifyOverlayOnly(cx);
-    cx?.notify?.();
+    this.notifyRoot(cx);
   }
 
   closeQuickAdd(cx, quiet = false) {
@@ -3350,7 +3403,7 @@ export default class MatrixView extends View {
     if (!quiet) {
       this.focusSelf(cx);
       this.notifyOverlayOnly(cx);
-      cx?.notify?.();
+      this.notifyRoot(cx);
     }
   }
 
@@ -3473,6 +3526,7 @@ export default class MatrixView extends View {
       hitWireIds: [],
     };
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   onPortMouseDown(node, port, side, ev, cx) {
@@ -3510,6 +3564,7 @@ export default class MatrixView extends View {
           };
           try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
           this.notifyOverlayOnly(cx);
+          this.notifyRoot(cx);
           return;
         }
       }
@@ -3536,6 +3591,7 @@ export default class MatrixView extends View {
     };
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   onStageMouseDown(ev, cx) {
@@ -3557,6 +3613,7 @@ export default class MatrixView extends View {
       };
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
       this.notifyOverlayOnly(cx);
+      this.notifyRoot(cx);
       return;
     }
 
@@ -3575,6 +3632,7 @@ export default class MatrixView extends View {
       };
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
       try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+      this.notifyRoot(cx);
       return;
     }
 
@@ -3608,6 +3666,7 @@ export default class MatrixView extends View {
       moved: false,
     };
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
   }
 
   onStageWindowMove(ev, cx) {
@@ -4127,7 +4186,7 @@ export default class MatrixView extends View {
       this.hoveredScrollbar = null;
     }
     this.notifyOverlayOnly(cx);
-    cx.notify();
+    this.notifyRoot(cx);
     if (d.kind === "wire" || d.kind === "unplug" || d.kind === "knife" || d.kind === "node" || d.kind === "resize_node" || d.kind === "scroll_tap" || d.livePositions || d.wireTarget) {
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     }
@@ -4390,6 +4449,7 @@ export default class MatrixView extends View {
       Boolean(this.drag.wireTarget);
     this.drag = null;
     this.notifyOverlayOnly(cx);
+    this.notifyRoot(cx);
     if (needCanvas) {
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
     }
