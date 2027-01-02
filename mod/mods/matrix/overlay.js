@@ -1014,37 +1014,57 @@ export class OverlayView extends View {
       }
     }
 
-    // 4. Dragged Mods Browser or Terminal Block ghost card:
-    //    Uses the EXACT same `renderUnifiedNodeCard` as live canvas drags (100% WYSIWYG)!
-    if ((drag?.kind === "palette" || drag?.kind === "term_block") && drag.moved && drag.sy >= 0 && !h.dragHoverCat) {
+    // 4. Bitwig 4-Mode Drop Indicator (used identically for Palette drags AND single-Node canvas drags!):
+    //    - `empty_canvas` -> full module-sized ghost card snapped to grid
+    //    - `module_edge`  -> ghost collapses into a tall vertical glowing insertion bar along that side
+    //    - `single_port`  -> ghost collapses into a compact port-sized bounding box right on that jack
+    //    - `module_body`  -> ghost collapses into a glowing swap/replace frame around the stationary node
+    //    - `wire_splice`  -> ghost collapses into a compact glowing splice box on the wire midpoint
+    const isSingleNodeDrag = drag?.kind === "node" && drag.moved && (!drag.draggedNodes || drag.draggedNodes.length <= 1) && !h.dragHoverCat;
+    const isPalOrBlkDrag = (drag?.kind === "palette" || drag?.kind === "term_block") && drag.moved && drag.sy >= 0 && !h.dragHoverCat;
+    const intent = (isSingleNodeDrag || isPalOrBlkDrag) ? drag.dropIntent : null;
+
+    if ((isSingleNodeDrag || isPalOrBlkDrag) && (!intent || intent.kind === "empty_canvas")) {
       const z = h.camera.zoom;
       const isBlk = drag.kind === "term_block";
-      const node = isBlk
-        ? {
-            id: "ghost-blk",
-            node_type: "block",
-            name: `Block #${drag.termBlock.id}`,
-            summary: drag.termBlock.cmd || "",
-            family: "blocks",
-            effect: "unknown",
-            bash: drag.termBlock.cmd || "",
-            ports_in: [{ id: "in", side: "in", kind: "stream", label: "stdin", connected: false }],
-            ports_out: [
-              { id: "out", side: "out", kind: "stream", label: "stdout", connected: false },
-              { id: "status", side: "out", kind: "status", label: "exit", connected: false },
-            ],
-            controls: [],
-            layout: [{ kind: "preview", lines: 2 }],
-            missing_bins: [],
-            resizable: false,
-          }
-        : paletteNodeToCardModel(drag.paletteNode);
-      const gwU = isBlk ? 18 : drag.paletteNode.default_gw || (node.node_type === "tap" ? 22 : node.node_type === "script" ? 18 : 16);
-      const ghU = isBlk ? 10 : drag.paletteNode.default_gh || (node.node_type === "tap" ? 12 : node.node_type === "script" ? 10 : 8);
+      const node = isSingleNodeDrag
+        ? drag.node
+        : isBlk
+          ? {
+              id: "ghost-blk",
+              node_type: "block",
+              name: `Block #${drag.termBlock.id}`,
+              summary: drag.termBlock.cmd || "",
+              family: "blocks",
+              effect: "unknown",
+              bash: drag.termBlock.cmd || "",
+              ports_in: [{ id: "in", side: "in", kind: "stream", label: "stdin", connected: false }],
+              ports_out: [
+                { id: "out", side: "out", kind: "stream", label: "stdout", connected: false },
+                { id: "status", side: "out", kind: "status", label: "exit", connected: false },
+              ],
+              controls: [],
+              layout: [{ kind: "preview", lines: 2 }],
+              missing_bins: [],
+              resizable: false,
+            }
+          : paletteNodeToCardModel(drag.paletteNode);
+      const gwU = isSingleNodeDrag
+        ? Math.max(14, drag.node.gw || 16)
+        : isBlk
+          ? 18
+          : drag.paletteNode.default_gw || (node.node_type === "tap" ? 22 : node.node_type === "script" ? 18 : 16);
+      const ghU = isSingleNodeDrag
+        ? Math.max(8, drag.node.gh || 8)
+        : isBlk
+          ? 10
+          : drag.paletteNode.default_gh || (node.node_type === "tap" ? 12 : node.node_type === "script" ? 10 : 8);
       const gwPx = Math.max(24, Math.round(gwU * GRID_UNIT * z));
       const ghPx = Math.max(14, Math.round(ghU * GRID_UNIT * z));
-      const pos = drag.snapGx != null
-        ? worldToScreen(drag.snapGx * GRID_UNIT, drag.snapGy * GRID_UNIT, h.camera)
+      const gx = intent?.snapGx ?? drag.snapGx;
+      const gy = intent?.snapGy ?? drag.snapGy;
+      const pos = gx != null && gy != null
+        ? worldToScreen(gx * GRID_UNIT, gy * GRID_UNIT, h.camera)
         : { x: drag.sx - gwPx / 2, y: drag.sy - ghPx / 2 };
 
       layers.push(
@@ -1059,39 +1079,41 @@ export class OverlayView extends View {
       );
     }
 
-    // 5b. Bitwig Module-on-Module Flush Docking Preview Bridge Pill & Tooltip!
-    if (drag?.dockTarget && drag.moved) {
-      const dt = drag.dockTarget;
+    // 4b. Mode 2 (`module_edge`): Tall vertical glowing insertion bar along left/right side of target node
+    if (intent?.kind === "module_edge" && intent.rect) {
+      const dt = intent.dockTarget;
+      const r = intent.rect;
       const z = h.camera.zoom;
-      const seam = worldToScreen(dt.seamGx * GRID_UNIT, dt.seamGy * GRID_UNIT, h.camera);
-      const wp = dt.wirePreview;
-      const pillCol = dt.autoWire && wp ? sigColor(wp.kind) : DIM;
-      const bridgeW = Math.max(12, Math.round(28 * z));
-      const bridgeH = Math.max(6, Math.round(12 * z));
+      const wp = dt?.wirePreview;
+      const col = dt?.autoWire && wp ? sigColor(wp.kind) : CYAN;
+      const barW = Math.max(4, Math.round(6 * z));
+      const haloW = Math.max(12, Math.round(18 * z));
+      const ex = Math.round(intent.edgeX);
+      const topY = Math.round(r.y);
+      const barH = Math.max(24, Math.round(r.h));
 
-      if (dt.autoWire && wp) {
-        layers.push(
-          div()
-            .absolute()
-            .left(Math.round(seam.x - bridgeW * 0.72))
-            .top(Math.round(seam.y - bridgeH * 0.78))
-            .w(Math.round(bridgeW * 1.44))
-            .h(Math.round(bridgeH * 1.56))
-            .rounded_full()
-            .bg(alpha(pillCol, 0.34))
-        );
-      }
+      // Soft outer vertical halo + crisp bright tall vertical bar spanning the full module height
       layers.push(
         div()
           .absolute()
-          .left(Math.round(seam.x - bridgeW / 2))
-          .top(Math.round(seam.y - bridgeH / 2))
-          .w(bridgeW)
-          .h(bridgeH)
-          .rounded_full()
-          .bg(dt.autoWire && wp ? pillCol : "#132019")
-          .border(Math.max(1.2, 2 * z))
-          .border_color(dt.autoWire && wp ? WHITE : alpha(MUTED, 0.75))
+          .left(Math.round(ex - haloW / 2))
+          .top(topY - 3)
+          .w(haloW)
+          .h(barH + 6)
+          .rounded(Math.max(4, Math.round(6 * z)))
+          .bg(alpha(col, 0.24))
+      );
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(ex - barW / 2))
+          .top(topY)
+          .w(barW)
+          .h(barH)
+          .rounded(Math.max(2, Math.round(3 * z)))
+          .bg(col)
+          .border(1)
+          .border_color(WHITE)
       );
 
       let dockMsg = `Dock ${dt.side} of ${safeText(dt.targetNode.name)} · flush`;
@@ -1099,49 +1121,125 @@ export class OverlayView extends View {
         dockMsg = `Dock ${dt.side} of ${safeText(dt.targetNode.name)} · flush (Shift: no wire)`;
       } else if (wp?.mode === "splice_left") {
         const srcName = wp.srcNode ? `${safeText(wp.srcNode.name)} → ` : "";
-        dockMsg = `⚡ Splice left of ${safeText(dt.targetNode.name)} · ${srcName}${safeText(dt.dragName)} → ${safeText(dt.targetNode.name)} (Shift = no wire)`;
+        dockMsg = `⚡ Insert left of ${safeText(dt.targetNode.name)} · ${srcName}${safeText(dt.dragName)} → ${safeText(dt.targetNode.name)}`;
       } else if (wp?.mode === "splice_right") {
         const dstName = wp.dstNode ? ` → ${safeText(wp.dstNode.name)}` : "";
-        dockMsg = `⚡ Splice right of ${safeText(dt.targetNode.name)} · ${safeText(dt.targetNode.name)} → ${safeText(dt.dragName)}${dstName} (Shift = no wire)`;
+        dockMsg = `⚡ Insert right of ${safeText(dt.targetNode.name)} · ${safeText(dt.targetNode.name)} → ${safeText(dt.dragName)}${dstName}`;
       } else if (wp) {
-        dockMsg = `⚡ Dock ${dt.side} of ${safeText(dt.targetNode.name)} · ${safeText(wp.outLabel)} → ${safeText(wp.inLabel)} (Shift = no wire)`;
+        dockMsg = `⚡ Insert ${dt.side} of ${safeText(dt.targetNode.name)} · ${safeText(wp.outLabel)} → ${safeText(wp.inLabel)}`;
       }
       layers.push(
         div()
           .absolute()
-          .left(clamp(Math.round(seam.x - 160), 8, Math.max(8, w - 340)))
-          .top(Math.max(8, Math.round(seam.y - 54)))
+          .left(clamp(Math.round(ex - 150), 8, Math.max(8, w - 320)))
+          .top(Math.max(8, topY - 34))
           .px(10)
-          .py(5)
+          .py(4.5)
           .rounded(6)
-          .bg("#0a1610")
+          .bg("#0a1610f2")
           .border(1.5)
-          .border_color(dt.autoWire && wp ? pillCol : BORDER)
-          .text_size(12)
-          .font_weight(600)
-          .text_color(dt.autoWire && wp ? WHITE : MUTED)
+          .border_color(col)
+          .text_size(11.5)
+          .font_weight(700)
+          .text_color(WHITE)
           .child(dockMsg)
       );
     }
 
-    // 6. Drag-to-Insert wire target ring + tooltip
-    if (drag?.wireTarget && !drag.highlight && !drag.dockTarget) {
-      const wt = drag.wireTarget;
+    // 4c. Mode 3 (`module_body`): Highlighted swap/replace bounding frame around stationary target node
+    if (intent?.kind === "module_body" && intent.rect) {
+      const r = intent.rect;
+      const z = h.camera.zoom;
+      const pad = Math.max(3, Math.round(4 * z));
       layers.push(
         div()
           .absolute()
-          .left(Math.round(wt.x - 15))
-          .top(Math.round(wt.y - 15))
-          .w(30)
-          .h(30)
-          .rounded_full()
-          .bg(alpha(CYAN, 0.28))
+          .left(Math.round(r.x - pad))
+          .top(Math.round(r.y - pad))
+          .w(Math.round(r.w + pad * 2))
+          .h(Math.round(r.h + pad * 2))
+          .rounded(Math.max(6, Math.round(13 * z)))
+          .bg(alpha(AMBER, 0.16))
+          .border(Math.max(2, Math.round(2.5 * z)))
+          .border_color(AMBER)
+      );
+      layers.push(
+        div()
+          .absolute()
+          .left(clamp(Math.round(r.x + r.w / 2 - 115), 8, Math.max(8, w - 240)))
+          .top(Math.max(8, Math.round(r.y - 34)))
+          .px(10)
+          .py(4.5)
+          .rounded(6)
+          .bg("#1a1408f5")
+          .border(1.5)
+          .border_color(AMBER)
+          .text_size(11.5)
+          .font_weight(700)
+          .text_color(WHITE)
+          .child(`⇄ Swap ${safeText(intent.targetNode.name)} → ${safeText(intent.dragName)}`)
+      );
+    }
+
+    // 4d. Mode 1 (`single_port`): Compact port-sized glowing bounding box on that exact jack!
+    if (intent?.kind === "single_port") {
+      const z = h.camera.zoom;
+      const col = sigColor(intent.port.kind);
+      const boxSz = clamp(Math.round(24 * z), 18, 30);
+      const dotSz = clamp(Math.round(10 * z), 7, 13);
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(intent.x - boxSz / 2))
+          .top(Math.round(intent.y - boxSz / 2))
+          .w(boxSz)
+          .h(boxSz)
+          .rounded(Math.max(4, Math.round(6 * z)))
+          .bg(alpha(col, 0.3))
           .border(2)
           .border_color(WHITE)
           .flex()
           .items_center()
           .justify_center()
-          .text_size(16)
+          .child(div().w(dotSz).h(dotSz).rounded_full().bg(col).border(1.5).border_color(WHITE))
+      );
+      layers.push(
+        div()
+          .absolute()
+          .left(clamp(Math.round(intent.x - 110), 8, Math.max(8, w - 240)))
+          .top(Math.max(8, Math.round(intent.y - 44)))
+          .px(9)
+          .py(4)
+          .rounded(5)
+          .bg("#0a1510f2")
+          .border(1.5)
+          .border_color(col)
+          .text_size(11.5)
+          .font_weight(700)
+          .text_color(WHITE)
+          .child(safeText(`→ ${intent.targetNode.name} [${intent.port.label || intent.port.id}]`))
+      );
+    }
+
+    // 4e. Mode 4 (`wire_splice`): Compact glowing splice bounding box right on the wire midpoint
+    if (intent?.kind === "wire_splice" && intent.wireTarget) {
+      const wt = intent.wireTarget;
+      const boxSz = 26;
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(wt.x - boxSz / 2))
+          .top(Math.round(wt.y - boxSz / 2))
+          .w(boxSz)
+          .h(boxSz)
+          .rounded(6)
+          .bg(alpha(CYAN, 0.3))
+          .border(2)
+          .border_color(WHITE)
+          .flex()
+          .items_center()
+          .justify_center()
+          .text_size(15)
           .font_weight(700)
           .text_color(WHITE)
           .child("+")
@@ -1149,26 +1247,26 @@ export class OverlayView extends View {
       layers.push(
         div()
           .absolute()
-          .left(clamp(Math.round(wt.x - 120), 8, w - 270))
-          .top(Math.max(8, Math.round(wt.y - 48)))
-          .px(10)
-          .py(5)
+          .left(clamp(Math.round(wt.x - 120), 8, Math.max(8, w - 260)))
+          .top(Math.max(8, Math.round(wt.y - 44)))
+          .px(9)
+          .py(4)
           .rounded(5)
-          .bg("#0a1510")
-          .border(1)
+          .bg("#0a1510f2")
+          .border(1.5)
           .border_color(CYAN)
-          .text_size(12.5)
-          .font_weight(600)
+          .text_size(11.5)
+          .font_weight(700)
           .text_color(WHITE)
-          .child(`Release to insert into ${safeText(wt.fromNode.name)} → ${safeText(wt.toNode.name)}`)
+          .child(`⊕ Splice into ${safeText(wt.fromNode.name)} → ${safeText(wt.toNode.name)}`)
       );
     }
 
-    // 7. Port highlight / magnetic wire-snap ring + tooltip
-    if (drag?.highlight) {
+    // 7. Wire-drag / Ctrl-unplug magnetic port snap ring + tooltip
+    if (drag?.highlight && (drag.kind === "wire" || drag.kind === "unplug")) {
       const s = drag.highlight;
-      const isWireSnap = drag.kind === "wire" || drag.kind === "unplug";
-      const rSize = isWireSnap ? 30 : 26;
+      const isWireSnap = true;
+      const rSize = 30;
       const col = sigColor(s.port.kind);
       layers.push(
         div()
@@ -1179,7 +1277,7 @@ export class OverlayView extends View {
           .h(rSize)
           .rounded_full()
           .bg(alpha(col, isWireSnap ? 0.34 : 0.25))
-          .border(isWireSnap ? 2.5 : 2)
+          .border(2.5)
           .border_color(WHITE)
           .flex()
           .items_center()
@@ -1190,9 +1288,7 @@ export class OverlayView extends View {
       const actionLabel =
         drag.kind === "unplug"
           ? `Re-route → ${safeText(s.node.name)} [${safeText(s.port.label)}]`
-          : drag.kind === "wire"
-            ? `Snapped → ${safeText(s.node.name)} [${safeText(s.port.label)}]`
-            : `Release to connect → ${safeText(s.node.name)} [${safeText(s.port.label)}]`;
+          : `Snapped → ${safeText(s.node.name)} [${safeText(s.port.label)}]`;
 
       layers.push(
         div()

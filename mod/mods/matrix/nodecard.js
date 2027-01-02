@@ -106,6 +106,7 @@ export function renderUnifiedNodeCard({
 
   const selected = isCanvas && h.sel.nodeIds.includes(node.id);
   const isLifted = isCanvas && dragRole === "drag";
+  const isDragOrigin = isCanvas && dragRole === "origin";
   const isResizing = isCanvas && dragRole === "resize";
   const isPushed = isCanvas && dragRole === "push";
   const isNodeHovered = isCanvas && h.hoverTarget?.kind === "node" && h.hoverTarget.node?.id === node.id;
@@ -665,7 +666,9 @@ export function renderUnifiedNodeCard({
 
   const cardBg = isLifted || isResizing
     ? (isBypassed ? "#141a17" : "#1f392c")
-    : selected
+    : isDragOrigin
+      ? "#0a100d"
+      : selected
       ? (isBypassed ? "#151b18" : CARD_SEL)
       : isBypassed
         ? MUTE_BG
@@ -689,7 +692,9 @@ export function renderUnifiedNodeCard({
 
   const cardBorderCol = isLifted || isResizing
     ? WHITE
-    : debugState === "paused_bp"
+    : isDragOrigin
+      ? alpha(CYAN, 0.35)
+      : debugState === "paused_bp"
       ? RED
       : debugState === "waiting_pty"
         ? VIOLET

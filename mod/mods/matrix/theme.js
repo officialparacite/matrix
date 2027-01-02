@@ -939,19 +939,14 @@ function normalizePortList(ports, isOut) {
 }
 
 /**
- * Clean card-edge flush docking detector:
- *  - Driven by the dragged card's ACTUAL grid edges `(dragGx, dragGy, dragGw, dragGh)` (never raw cursor!)
- *  - Triggers ONLY when card edges touch or sit within `<= 2` grid cells horizontally AND align vertically
- *  - Works even if the dragged node already has wires on its OTHER side (e.g. `cat -> grep` docked left of `OUT`)!
- *  - Mirrors Rust `DockModule` left-anchor vs left-push logic 1:1 so release NEVER jumps!
+ * Compute flush-docking metadata + auto-wire preview for a specific `(target, side)` edge.
+ * Mirrors Rust `DockModule` left-anchor vs left-push logic 1:1.
  */
-export function findModuleDropTarget(graph, _cam, _sx, _sy, opts) {
+export function computeDockTargetForEdge(graph, target, side, opts) {
   const nodes = graph?.nodes || [];
-  if (!nodes.length) return null;
+  const wires = graph?.wires || [];
   const {
     dragName,
-    dragGx,
-    dragGy,
     dragGw = 16,
     dragGh = 8,
     dragPortsIn = [],
@@ -960,54 +955,10 @@ export function findModuleDropTarget(graph, _cam, _sx, _sy, opts) {
     autoWire = true,
   } = opts || {};
 
-  if (dragGx == null || dragGy == null) return null;
-  const wires = graph?.wires || [];
-  const edgeTol = 2; // snap flush when card edges are touching or <= 2 grid units apart
-
-  // Evaluate candidate flush docking against every stationary node (prefer closest edge!)
-  let best = null;
-  for (let i = 0; i < nodes.length; i++) {
-    const n = nodes[i];
-    if (excludeNodeId != null && n.id === excludeNodeId) continue;
-    const nw = Math.max(14, n.gw || 16);
-    const nh = Math.max(8, n.gh || 8);
-
-    // Require clear vertical row alignment (top edges close OR >= 45% vertical overlap)
-    const ovY = Math.min(dragGy + dragGh, n.gy + nh) - Math.max(dragGy, n.gy);
-    const minH = Math.min(dragGh, nh);
-    const alignedY = Math.abs(dragGy - n.gy) <= 2 || ovY >= minH * 0.45;
-    if (!alignedY) continue;
-
-    // Candidate 1: dragged card's LEFT edge near target's RIGHT edge (dock RIGHT of target)
-    const distRight = Math.abs(dragGx - (n.gx + nw));
-    if (distRight <= edgeTol) {
-      const score = distRight * 10 + Math.abs(dragGy - n.gy);
-      if (!best || score < best.score) {
-        best = { target: n, side: "right", score };
-      }
-    }
-
-    // Candidate 2: dragged card's RIGHT edge near target's LEFT edge (dock LEFT of target)
-    // Never dock left of locked `container` (which has no input ports and is immovable)
-    if (n.node_type !== "container") {
-      const distLeft = Math.abs((dragGx + dragGw) - n.gx);
-      if (distLeft <= edgeTol) {
-        const score = distLeft * 10 + Math.abs(dragGy - n.gy);
-        if (!best || score < best.score) {
-          best = { target: n, side: "left", score };
-        }
-      }
-    }
-  }
-  if (!best) return null;
-
-  const target = best.target;
-  const side = best.side;
+  if (!target || (side === "left" && target.node_type === "container")) return null;
   const tw = Math.max(14, target.gw || 16);
   const th = Math.max(8, target.gh || 8);
 
-  // Match Rust `DockModule`: on left dock, keep `target` anchored if `target.gx - dragGw` is clear;
-  // only slide `target` rightward if another stationary node blocks `target.gx - dragGw`.
   let targetGx;
   let pushedTarget = false;
   const targetGy = target.gy;
@@ -1037,7 +988,6 @@ export function findModuleDropTarget(graph, _cam, _sx, _sy, opts) {
   const nodeById = new Map();
   for (let i = 0; i < nodes.length; i++) nodeById.set(nodes[i].id, nodes[i]);
 
-  // Check if the dragged node's FACING side is already wired (other side being wired is 100% allowed!)
   const bHasAnyWire = excludeNodeId != null && wires.some(w => w.from_node === excludeNodeId || w.to_node === excludeNodeId);
   const facingAlreadyWired = excludeNodeId != null && (
     side === "left"
@@ -1179,10 +1129,7 @@ export function findModuleDropTarget(graph, _cam, _sx, _sy, opts) {
     }
   }
 
-  // Only treat as a flush dock when there's a compatible port pair OR user is Shift-placing flush!
-  if (!wirePreview && autoWire) {
-    return null;
-  }
+  if (!wirePreview && autoWire) return null;
 
   const seamGx = side === "left" ? targetGx + dragGw : target.gx + tw;
   const seamGy = targetGy + Math.min(th, dragGh) * 0.5;
@@ -1199,6 +1146,170 @@ export function findModuleDropTarget(graph, _cam, _sx, _sy, opts) {
     seamGy,
     wirePreview,
     autoWire: Boolean(autoWire),
+  };
+}
+
+export function findModuleDropTarget(graph, _cam, _sx, _sy, opts) {
+  const nodes = graph?.nodes || [];
+  if (!nodes.length) return null;
+  const { dragGx, dragGy, dragGw = 16, dragGh = 8, excludeNodeId = null } = opts || {};
+  if (dragGx == null || dragGy == null) return null;
+  const edgeTol = 2;
+
+  let best = null;
+  for (let i = 0; i < nodes.length; i++) {
+    const n = nodes[i];
+    if (excludeNodeId != null && n.id === excludeNodeId) continue;
+    const nw = Math.max(14, n.gw || 16);
+    const nh = Math.max(8, n.gh || 8);
+    const ovY = Math.min(dragGy + dragGh, n.gy + nh) - Math.max(dragGy, n.gy);
+    const minH = Math.min(dragGh, nh);
+    const alignedY = Math.abs(dragGy - n.gy) <= 2 || ovY >= minH * 0.45;
+    if (!alignedY) continue;
+
+    const distRight = Math.abs(dragGx - (n.gx + nw));
+    if (distRight <= edgeTol) {
+      const score = distRight * 10 + Math.abs(dragGy - n.gy);
+      if (!best || score < best.score) best = { target: n, side: "right", score };
+    }
+    if (n.node_type !== "container") {
+      const distLeft = Math.abs((dragGx + dragGw) - n.gx);
+      if (distLeft <= edgeTol) {
+        const score = distLeft * 10 + Math.abs(dragGy - n.gy);
+        if (!best || score < best.score) best = { target: n, side: "left", score };
+      }
+    }
+  }
+  if (!best) return null;
+  return computeDockTargetForEdge(graph, best.target, best.side, opts);
+}
+
+/**
+ * Exact Bitwig Grid 4-Mode DropIntent Classifier (commit-on-drop, ZERO live hover pushing!):
+ *   1. `single_port`  — pointer near a specific compatible jack -> compact port bounding box
+ *   2. `module_edge`  — pointer over left/right edge band of a node -> tall vertical insertion bar
+ *   3. `module_body`  — pointer over center body of a replaceable node -> swap bounding frame
+ *   4. `wire_splice`  — pointer over a wire segment -> compact wire splice box
+ *   5. `empty_canvas` — free space -> full module-sized ghost card snapped to grid
+ */
+export function classifyDropIntent(graph, cam, sx, sy, opts) {
+  const nodes = graph?.nodes || [];
+  const z = cam?.zoom || 1;
+  const {
+    dragName = "module",
+    dragNodeType = "",
+    dragGx,
+    dragGy,
+    dragGw = 16,
+    dragGh = 8,
+    dragPortsIn = [],
+    dragPortsOut = [],
+    excludeNodeId = null,
+    autoWire = true,
+    allowSplice = true,
+  } = opts || {};
+
+  const bIns = normalizePortList(dragPortsIn, false);
+  const bOuts = normalizePortList(dragPortsOut, true);
+  const hasPointer = Number.isFinite(sx) && Number.isFinite(sy);
+
+  // 1. Single Port hit zone (compact port-sized bounding box — solves multi-port ambiguity!)
+  if (hasPointer && autoWire) {
+    const portRadius = clamp(Math.round(18 * z), 13, 22);
+    let bestPort = null;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (excludeNodeId != null && n.id === excludeNodeId) continue;
+      // Check input ports (requires dragged node to have compatible output port)
+      if (bOuts.length > 0 && (excludeNodeId == null || !isForbiddenPair(graph, excludeNodeId, n.id))) {
+        const pins = n.ports_in || [];
+        for (let pi = 0; pi < pins.length; pi++) {
+          const p = pins[pi];
+          if (!bOuts.some(bo => autoWireCompatible(bo.kind, p.kind))) continue;
+          const pos = portScreenPos(n, p.id, "in", cam);
+          const dist = Math.hypot(pos.x - sx, pos.y - sy);
+          if (dist <= portRadius && (!bestPort || dist < bestPort.dist)) {
+            bestPort = { kind: "single_port", targetNode: n, port: p, side: "in", x: pos.x, y: pos.y, dist, dragName };
+          }
+        }
+      }
+      // Check output ports (requires dragged node to have compatible input port)
+      if (bIns.length > 0 && (excludeNodeId == null || !isForbiddenPair(graph, n.id, excludeNodeId))) {
+        const pouts = n.ports_out || [];
+        for (let po = 0; po < pouts.length; po++) {
+          const p = pouts[po];
+          if (!bIns.some(bi => autoWireCompatible(p.kind, bi.kind))) continue;
+          const pos = portScreenPos(n, p.id, "out", cam);
+          const dist = Math.hypot(pos.x - sx, pos.y - sy);
+          if (dist <= portRadius && (!bestPort || dist < bestPort.dist)) {
+            bestPort = { kind: "single_port", targetNode: n, port: p, side: "out", x: pos.x, y: pos.y, dist, dragName };
+          }
+        }
+      }
+    }
+    if (bestPort) return bestPort;
+  }
+
+  // 2. Module Left/Right Edge Insertion Zone (tall vertical glowing bar spanning target height!)
+  const edgeBand = clamp(Math.round(24 * z), 14, 30);
+  if (hasPointer) {
+    let bestEdge = null;
+    for (let i = 0; i < nodes.length; i++) {
+      const n = nodes[i];
+      if (excludeNodeId != null && n.id === excludeNodeId) continue;
+      const r = nodeScreenRect(n, cam);
+      if (sy < r.y - 6 || sy > r.y + r.h + 6) continue;
+      const dLeft = Math.abs(sx - r.x);
+      const dRight = Math.abs(sx - (r.x + r.w));
+      if (dLeft <= edgeBand && n.node_type !== "container" && (!bestEdge || dLeft < bestEdge.dist)) {
+        const dt = computeDockTargetForEdge(graph, n, "left", opts);
+        if (dt) {
+          bestEdge = { kind: "module_edge", targetNode: n, side: "left", rect: r, edgeX: r.x, dist: dLeft, dockTarget: dt, dragName };
+        }
+      }
+      if (dRight <= edgeBand && (!bestEdge || dRight < bestEdge.dist)) {
+        const dt = computeDockTargetForEdge(graph, n, "right", opts);
+        if (dt) {
+          bestEdge = { kind: "module_edge", targetNode: n, side: "right", rect: r, edgeX: r.x + r.w, dist: dRight, dockTarget: dt, dragName };
+        }
+      }
+    }
+    if (bestEdge) return bestEdge;
+  }
+
+  // 3. Module Center Body Swap/Replace Zone (bounding frame around stationary target node!)
+  const dragIsBoundary = dragNodeType === "in" || dragNodeType === "out" || dragNodeType === "container";
+  if (hasPointer && !dragIsBoundary) {
+    for (let i = nodes.length - 1; i >= 0; i--) {
+      const n = nodes[i];
+      if (excludeNodeId != null && n.id === excludeNodeId) continue;
+      if (n.node_type === "in" || n.node_type === "out" || n.node_type === "container") continue;
+      const r = nodeScreenRect(n, cam);
+      if (sx >= r.x && sx <= r.x + r.w && sy >= r.y && sy <= r.y + r.h) {
+        return { kind: "module_body", targetNode: n, rect: r, dragName };
+      }
+    }
+  }
+
+  // 4. Wire Splice Zone (compact port-sized highlight box on a wire midpoint!)
+  if (hasPointer && allowSplice && bIns.length > 0 && bOuts.length > 0) {
+    const wt = findWireInsertTarget(graph, cam, sx, sy, excludeNodeId);
+    if (wt) {
+      return { kind: "wire_splice", wireTarget: wt, dragName };
+    }
+  }
+
+  // 5. Empty Canvas Free Placement (full module-sized ghost card snapped to grid, 4-side vertical flush)
+  const excl = excludeNodeId != null ? new Set([excludeNodeId]) : null;
+  const vSnap = dragGx != null && dragGy != null
+    ? snapVerticalFlush(graph, dragGx, dragGy, dragGw, dragGh, excl, 2)
+    : { gx: dragGx, gy: dragGy, snapped: false };
+  return {
+    kind: "empty_canvas",
+    snapGx: vSnap.gx,
+    snapGy: vSnap.gy,
+    vSnapped: Boolean(vSnap.snapped),
+    dragName,
   };
 }
 

@@ -1805,4 +1805,139 @@ node "var-warn-test" family="yours" effect="pure" summary="Warn test" {
         sess2.clear_debug();
         let _ = std::fs::remove_dir_all(&tmp);
     }
+
+    #[test]
+    fn bitwig_replace_node_source_sink_port_drop_and_broken_bundle_cleanup() {
+        let tmp = format!("/tmp/mx_bitwig_drop_{}", std::process::id());
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // Add a custom `bat` node with matching `paths` field AND a broken empty node bundle
+        let bat_dir = format!("{tmp}/.matrix/nodes/bat");
+        let bad_dir = format!("{tmp}/.matrix/nodes/broken-empty");
+        std::fs::create_dir_all(&bat_dir).unwrap();
+        std::fs::create_dir_all(&bad_dir).unwrap();
+        std::fs::write(
+            format!("{bat_dir}/node.kdl"),
+            r#"node "bat" family="custom" effect="reads" summary="Read with bat" {
+  ports {
+    out "out" kind="stream" help="file lines"
+    out "status" kind="exit" help="exit code"
+  }
+  layout {
+    row {
+      glob-input "paths" label="Files" default="*.log"
+    }
+  }
+}
+"#,
+        )
+        .unwrap();
+        std::fs::write(format!("{bat_dir}/run.sh"), "# matrix: inline\nbat ${paths}\n").unwrap();
+        std::fs::write(format!("{bad_dir}/node.kdl"), "").unwrap();
+
+        let (mut sess, _) = make_sess("cat demo.log | grep err", false);
+        sess.cwd = tmp.clone();
+        sess.orig_cwd = tmp.clone();
+        let mut reg = NodeRegistry::load(Some(&tmp));
+        assert!(
+            reg.broken_bundles.iter().any(|b| b.folder == "broken-empty"),
+            "expected broken-empty in broken_bundles: {:?}",
+            reg.broken_bundles
+        );
+        // Project-local broken bundle must NOT be user-deletable (`deletable == false`)
+        assert!(!reg.broken_bundles.iter().find(|b| b.folder == "broken-empty").unwrap().deletable);
+
+        let cat_id = sess.graph.nodes.iter().find(|n| n.node_type == "cat").unwrap().id;
+        let grep_id = sess.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
+        let mut probs = Vec::new();
+
+        // 1. ReplaceNode (`ModuleBody` swap): swap `cat` -> `bat`, preserving `paths="demo.log"` AND outgoing wire to `grep`!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::ReplaceNode {
+                node_id: None,
+                node_type: Some("bat".into()),
+                target_node: cat_id,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        let v1 = build_view(&sess, &reg, Vec::new());
+        assert!(v1.nodes.iter().all(|n| n.id != cat_id), "old cat node should be replaced");
+        let bat_node = v1.nodes.iter().find(|n| n.node_type == "bat").expect("bat node created");
+        assert_eq!(
+            bat_node.controls.iter().find(|c| c.field == "paths").unwrap().value,
+            serde_json::json!("demo.log"),
+            "matching `paths` field should transfer across swap"
+        );
+        assert!(
+            v1.wires.iter().any(|w| w.from_node == bat_node.id && w.to_node == grep_id && w.to_port == "in"),
+            "wire bat -> grep must be preserved"
+        );
+        assert!(v1.bash.starts_with("bat demo.log | grep"), "bash={}", v1.bash);
+
+        // Atomic Undo restores original `cat demo.log | grep err`!
+        apply_in_memory(&mut sess, &mut reg, MatrixCommand::Undo, &mut probs).unwrap();
+        let v_undo = build_view(&sess, &reg, Vec::new());
+        assert!(v_undo.nodes.iter().any(|n| n.id == cat_id && n.node_type == "cat"));
+
+        // 2. MoveNodeOntoPort works cleanly for BOTH sink-only (`tap` -> `grep.out`) AND source-only (`cat2` -> `grep.arg:text`)!
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas { node_type: "tap".into(), gx: 50, gy: 24 },
+            &mut probs,
+        )
+        .unwrap();
+        let tap_id = sess.graph.nodes.iter().find(|n| n.node_type == "tap").unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::MoveNodeOntoPort {
+                node_id: tap_id,
+                target_node: grep_id,
+                target_port: "out".into(),
+                target_side: PortSide::Out,
+                gx: None,
+                gy: None,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(
+            sess.graph.wires.iter().any(|w| w.from_node == grep_id && w.to_node == tap_id),
+            "sink-only tap must connect on MoveNodeOntoPort Out"
+        );
+
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::DropNodeOnCanvas { node_type: "cat".into(), gx: 10, gy: 28 },
+            &mut probs,
+        )
+        .unwrap();
+        let cat2_id = sess.graph.nodes.iter().rev().find(|n| n.node_type == "cat").unwrap().id;
+        apply_in_memory(
+            &mut sess,
+            &mut reg,
+            MatrixCommand::MoveNodeOntoPort {
+                node_id: cat2_id,
+                target_node: grep_id,
+                target_port: "arg:text".into(),
+                target_side: PortSide::In,
+                gx: None,
+                gy: None,
+            },
+            &mut probs,
+        )
+        .unwrap();
+        assert!(
+            sess.graph.wires.iter().any(|w| w.from_node == cat2_id && w.to_node == grep_id && w.to_port == "arg:text"),
+            "source-only cat must connect specifically to grep's arg:text port on MoveNodeOntoPort In"
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
 }

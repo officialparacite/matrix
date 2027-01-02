@@ -177,6 +177,14 @@ pub enum MatrixCommand {
         #[serde(default = "default_true_flag")]
         auto_wire: bool,
     },
+    /// Bitwig Module-Body Swap/Replace: replaces `target_node` in-place while transferring compatible wires.
+    ReplaceNode {
+        #[serde(default)]
+        node_id: Option<u32>,
+        #[serde(default)]
+        node_type: Option<String>,
+        target_node: u32,
+    },
     DuplicateSelection {
         node_ids: Vec<u32>,
     },
@@ -302,6 +310,10 @@ pub enum MatrixCommand {
     },
     DeleteUserNode {
         node_type: String,
+    },
+    /// Permanently delete a broken/unloaded user bundle directory from `~/.config/matrix/nodes/<folder>`.
+    DeleteBrokenBundle {
+        folder: String,
     },
     CreateCategory {
         name: String,
@@ -657,6 +669,18 @@ fn default_true_flag() -> bool {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BrokenBundleView {
+    pub folder: String,
+    pub dir: String,
+    pub kdl_path: String,
+    pub run_sh_path: String,
+    pub readme_path: String,
+    pub error: String,
+    #[serde(default)]
+    pub deletable: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Diagnostic {
     pub severity: String, // "error" | "warn"
     pub message: String,
@@ -798,6 +822,8 @@ pub struct GraphView {
     pub snap_rules: SnapRules,
     pub scopes: HashMap<u32, NodeScope>,
     pub problems: Vec<Diagnostic>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub broken_bundles: Vec<BrokenBundleView>,
     #[serde(default)]
     pub effects: Vec<EffectReceipt>,
     #[serde(skip_serializing_if = "Option::is_none")]

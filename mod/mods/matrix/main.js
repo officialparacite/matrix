@@ -21,7 +21,7 @@ import {
   KEY_CONTEXT, KEY_CONTEXT_EDIT, KEYS_BOUND_KEY, BINDINGS,
   uiZoom, matrixBin, familyColor, alpha, clamp, gridSpecForZoom, snapGridUnits,
   screenToWorld, nodeScreenRect, findPortHighlightTarget, findInvalidPortTarget,
-  findWireInsertTarget, findModuleDropTarget, snapVerticalFlush, hitTestWire, hitTestStage,
+  findWireInsertTarget, findModuleDropTarget, classifyDropIntent, snapVerticalFlush, hitTestWire, hitTestStage,
   marqueeHitTest, knifeTrailHitWires, previewCollisionShifts, previewRightwardShifts,
   kindsCompatible, minimapGeometry, portScreenPos, decodeB64UrlUtf8,
   sanitizeDroppedPaths, formatPathForCwd, safeText, truncate,
@@ -868,10 +868,33 @@ export default class MatrixView extends View {
           if (pNode) {
             const gwU = pNode.default_gw || 16;
             const ghU = pNode.default_gh || 8;
-            const rawGx = Number(pg.gx ?? 22);
-            const rawGy = Number(pg.gy ?? 14);
-            const dockTarget = findModuleDropTarget(this.graph, this.camera, 0, 0, {
+            let rawGx = Number(pg.gx ?? 22);
+            let rawGy = Number(pg.gy ?? 14);
+            let sx = Math.round((rawGx + gwU / 2) * GRID_UNIT * (this.camera.zoom || 1) + this.camera.panX);
+            let sy = Math.round((rawGy + ghU / 2) * GRID_UNIT * (this.camera.zoom || 1) + this.camera.panY);
+            if (pg.targetNodeId != null) {
+              const tn = (this.graph?.nodes || []).find(n => n.id === Number(pg.targetNodeId));
+              if (tn) {
+                const r = nodeScreenRect(tn, this.camera);
+                if (pg.mode === "port" && pg.portId) {
+                  const pt = portScreenPos(tn, String(pg.portId), pg.portSide === "out" ? "out" : "in", this.camera);
+                  sx = pt.x;
+                  sy = pt.y;
+                } else if (pg.mode === "edge") {
+                  sx = pg.side === "left" ? r.x + 2 : r.x + r.w - 2;
+                  sy = r.y + r.h / 2;
+                } else if (pg.mode === "body") {
+                  sx = r.x + r.w / 2;
+                  sy = r.y + r.h / 2;
+                }
+                const wpt = screenToWorld(sx, sy, this.camera);
+                rawGx = snapGridUnits((wpt.x - (gwU * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
+                rawGy = snapGridUnits((wpt.y - (ghU * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
+              }
+            }
+            const intent = classifyDropIntent(this.graph, this.camera, sx, sy, {
               dragName: pNode.name,
+              dragNodeType: pNode.node_type,
               dragGx: rawGx,
               dragGy: rawGy,
               dragGw: gwU,
@@ -879,32 +902,38 @@ export default class MatrixView extends View {
               dragPortsIn: pNode.ports_in_view || pNode.ports_in || [],
               dragPortsOut: pNode.ports_out_view || pNode.ports_out || [],
               excludeNodeId: null,
-              autoWire: true,
+              autoWire: pg.shift ? false : true,
+              allowSplice: true,
             });
-            const vSnap = dockTarget ? null : snapVerticalFlush(this.graph, rawGx, rawGy, gwU, ghU, null, 2);
-            const snapGx = dockTarget ? dockTarget.targetGx : (vSnap ? vSnap.gx : rawGx);
-            const snapGy = dockTarget ? dockTarget.targetGy : (vSnap ? vSnap.gy : rawGy);
+            const dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
+            const snapGx = intent.kind === "empty_canvas" ? intent.snapGx : (dockTarget ? dockTarget.targetGx : rawGx);
+            const snapGy = intent.kind === "empty_canvas" ? intent.snapGy : (dockTarget ? dockTarget.targetGy : rawGy);
             this.drag = {
               kind: "palette",
               paletteNode: pNode,
               moved: true,
-              sx: 200,
-              sy: 200,
+              sx,
+              sy,
               snapGx,
               snapGy,
+              dropIntent: intent,
               dockTarget,
               highlight: null,
-              wireTarget: null,
+              wireTarget: intent.kind === "wire_splice" ? intent.wireTarget : null,
               livePositions: null,
             };
             if (typeof pg.dumpTo === "string" && pg.dumpTo.startsWith("/tmp/")) {
               const info = JSON.stringify({
                 stageOff: this.stageOffsetsFromRoot(),
+                intentKind: intent.kind,
                 snapGx,
                 snapGy,
-                docked: Boolean(dockTarget),
+                docked: intent.kind === "module_edge",
                 dockSide: dockTarget?.side || null,
-                vSnapped: Boolean(vSnap?.snapped),
+                targetNodeId: intent.targetNode?.id ?? null,
+                targetPort: intent.port?.id ?? null,
+                vSnapped: Boolean(intent.vSnapped),
+                livePushCount: 0,
               });
               try {
                 await exec("sh", ["-c", 'printf "%s" "$1" > "$2"', "--", info, pg.dumpTo], { timeout: 1000 });
@@ -2213,6 +2242,25 @@ export default class MatrixView extends View {
     }
   }
 
+  openBrokenBundleEditor(bb, cx) {
+    if (!bb || !bb.folder) return;
+    this.openFloatingEditor({
+      id: null,
+      node_type: bb.folder,
+      name: bb.folder,
+      family: "custom",
+      effect: "pure",
+      run_sh: "",
+      kdl_source: "",
+      readme_md: "",
+    }, { tab: "kdl", isNew: false }, cx);
+  }
+
+  deleteBrokenBundle(folder, cx) {
+    if (!folder) return;
+    this.dispatchCmd({ op: "delete_broken_bundle", folder: String(folder) }, cx);
+  }
+
   closeSingleEditorSync(ed) {
     if (!ed || ed.closed) return;
     ed.closed = true;
@@ -2221,6 +2269,12 @@ export default class MatrixView extends View {
     try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
     try { hc(["kill", ed.tid]); } catch (_) {}
     try { exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 400 }); } catch (_) {}
+    if (ed.isNew && !ed.everSaved && ed.paths?.dir) {
+      const userRoot = `${home()}/.config/matrix/nodes/`;
+      if (ed.paths.dir.startsWith(userRoot) && ed.paths.dir.length > userRoot.length) {
+        try { exec("rm", ["-rf", ed.paths.dir], { timeout: 600 }); } catch (_) {}
+      }
+    }
   }
 
   async closeAllFloatingEditorsAwait(cx, quiet = false) {
@@ -2230,6 +2284,7 @@ export default class MatrixView extends View {
       await this.closeNvimEditorAwait(cx, {
         editorId: all[i].editorId,
         save: false,
+        discardNew: Boolean(all[i].isNew && !all[i].everSaved),
         quiet: quiet || i < all.length - 1,
       });
     }
@@ -2333,6 +2388,12 @@ export default class MatrixView extends View {
                   try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
                   this.syncNvimState();
                   try { await exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 500 }); } catch (_) {}
+                  if (ed.isNew && !ed.everSaved && ed.paths?.dir) {
+                    const userRoot = `${home()}/.config/matrix/nodes/`;
+                    if (ed.paths.dir.startsWith(userRoot) && ed.paths.dir.length > userRoot.length) {
+                      try { await exec("rm", ["-rf", ed.paths.dir], { timeout: 800 }); } catch (_) {}
+                    }
+                  }
                   await this.reloadOpenBundlesAwait(c);
                   const nowTab = this.activeHerdrTabId();
                   if (!this.hasVisibleFloatingEditor() && (!ed.ownerTab || !nowTab || nowTab === ed.ownerTab)) {
@@ -4478,12 +4539,9 @@ export default class MatrixView extends View {
         d.previewGw = nextGw;
         d.previewGh = nextGh;
         d.moved = true;
+        // Commit-on-drop: resize ONLY the active node live; push neighbors once on MouseUp!
         const live = new Map();
         live.set(d.node.id, { gx: d.node.gx, gy: d.node.gy, gw: nextGw, gh: nextGh, role: "resize" });
-        const pushMap = previewCollisionShifts(this.graph, [{ id: d.node.id, gx: d.node.gx, gy: d.node.gy, gw: nextGw, gh: nextGh }]);
-        for (const [nid, sh] of pushMap.entries()) {
-          live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-        }
         d.livePositions = live;
         try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         this.notifyOverlayOnly(cx);
@@ -4545,25 +4603,11 @@ export default class MatrixView extends View {
         const wpt = screenToWorld(sp.x, sp.y, this.camera);
         d.snapGx = snapGridUnits((wpt.x - (18 * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
         d.snapGy = snapGridUnits((wpt.y - (10 * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
-        const pushMap = previewCollisionShifts(this.graph, [{ id: -1, gx: d.snapGx, gy: d.snapGy, gw: 18, gh: 10 }]);
-        const live = new Map();
-        for (const [nid, sh] of pushMap.entries()) {
-          live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-        }
-        d.livePositions = live.size > 0 ? live : null;
-        const snapKey = `tb:${d.snapGx}:${d.snapGy}:${live.size}`;
-        if (snapKey !== d.lastSnapKey) {
-          d.lastSnapKey = snapKey;
-          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-        }
+        d.livePositions = null;
       } else {
         d.snapGx = null;
         d.snapGy = null;
-        if (d.livePositions) {
-          d.livePositions = null;
-          d.lastSnapKey = "";
-          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-        }
+        d.livePositions = null;
       }
       this.notifyOverlayOnly(cx);
       return;
@@ -4587,12 +4631,13 @@ export default class MatrixView extends View {
         const pOut = d.paletteNode.ports_out_view?.length ? d.paletteNode.ports_out_view : (d.paletteNode.ports_out || []);
 
         const wpt = screenToWorld(sp.x, sp.y, this.camera);
-        let rawGx = snapGridUnits((wpt.x - (gwU * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
-        let rawGy = snapGridUnits((wpt.y - (ghU * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
+        const rawGx = snapGridUnits((wpt.x - (gwU * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
+        const rawGy = snapGridUnits((wpt.y - (ghU * GRID_UNIT) / 2) / GRID_UNIT, this.camera.zoom);
 
-        // 1. Clean edge-to-edge flush abutment docking (driven by card edges, zero mid-air tether!)
-        d.dockTarget = findModuleDropTarget(this.graph, this.camera, sp.x, sp.y, {
+        // Bitwig commit-on-drop 4-mode DropIntent (ZERO stationary node pushing during drag!)
+        const intent = classifyDropIntent(this.graph, this.camera, sp.x, sp.y, {
           dragName: d.paletteNode.name,
+          dragNodeType: d.paletteNode.node_type,
           dragGx: rawGx,
           dragGy: rawGy,
           dragGw: gwU,
@@ -4601,70 +4646,31 @@ export default class MatrixView extends View {
           dragPortsOut: pOut,
           excludeNodeId: null,
           autoWire: !suppressWire,
+          allowSplice: true,
         });
+        d.dropIntent = intent;
+        d.dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
+        d.wireTarget = intent.kind === "wire_splice" ? intent.wireTarget : null;
         d.highlight = null;
+        d.snapGx = intent.kind === "empty_canvas" ? intent.snapGx : rawGx;
+        d.snapGy = intent.kind === "empty_canvas" ? intent.snapGy : rawGy;
+        d.livePositions = null;
 
-        const live = new Map();
-        if (d.dockTarget) {
-          const dt = d.dockTarget;
-          d.snapGx = dt.targetGx;
-          d.snapGy = dt.targetGy;
-          d.wireTarget = null;
-          const tn = dt.targetNode;
-          const tw = Math.max(14, tn.gw || 16);
-          const th = Math.max(8, tn.gh || 8);
-          if (dt.side === "left" && dt.pushedTarget) {
-            const anchors = [
-              { id: -1, gx: dt.targetGx, gy: dt.targetGy, gw: gwU, gh: ghU },
-              { id: tn.id, gx: clamp(dt.targetGx + gwU, -10000, 10000), gy: dt.targetGy, gw: tw, gh: th, node: tn },
-            ];
-            live.set(tn.id, { gx: clamp(dt.targetGx + gwU, -10000, 10000), gy: dt.targetGy, role: "push" });
-            const pushMap = previewRightwardShifts(this.graph, anchors);
-            for (const [nid, sh] of pushMap.entries()) live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-          } else if (dt.side === "left") {
-            const pushMap = previewCollisionShifts(this.graph, [
-              { id: -1, gx: dt.targetGx, gy: dt.targetGy, gw: gwU, gh: ghU },
-              { id: tn.id, gx: tn.gx, gy: tn.gy, gw: tw, gh: th, node: tn },
-            ]);
-            for (const [nid, sh] of pushMap.entries()) live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-          } else {
-            const pushMap = previewRightwardShifts(this.graph, [
-              { id: tn.id, gx: tn.gx, gy: tn.gy, gw: tw, gh: th, node: tn },
-              { id: -1, gx: dt.targetGx, gy: dt.targetGy, gw: gwU, gh: ghU },
-            ]);
-            for (const [nid, sh] of pushMap.entries()) live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-          }
-        } else {
-          // 2. Vertical top/bottom 4-side flush snapping!
-          const vSnap = snapVerticalFlush(this.graph, rawGx, rawGy, gwU, ghU, null, 2);
-          d.snapGx = vSnap.gx;
-          d.snapGy = vSnap.gy;
-          const canSplice = (d.paletteNode.ports_in || []).length > 0 && (d.paletteNode.ports_out || []).length > 0;
-          d.wireTarget = canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, null) : null;
-          const pushMap = !d.wireTarget
-            ? previewCollisionShifts(this.graph, [{ id: -1, gx: d.snapGx, gy: d.snapGy, gw: gwU, gh: ghU }])
-            : new Map();
-          for (const [nid, sh] of pushMap.entries()) {
-            live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-          }
-        }
-
-        d.livePositions = live.size > 0 ? live : null;
-        const dockKey = d.dockTarget ? `D:${d.dockTarget.targetNode.id}:${d.dockTarget.side}:${d.dockTarget.autoWire ? 1 : 0}` : "";
-        const snapKey = `${d.snapGx}:${d.snapGy}:${dockKey}:${d.wireTarget?.wire?.id ?? ""}:${live.size}`;
-        if (snapKey !== d.lastSnapKey) {
-          d.lastSnapKey = snapKey;
+        const wireId = d.wireTarget?.wire?.id ?? "";
+        if (wireId !== d.lastWireKey) {
+          d.lastWireKey = wireId;
           try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         }
       } else {
         d.snapGx = null;
         d.snapGy = null;
+        d.dropIntent = null;
         d.dockTarget = null;
         d.highlight = null;
         d.wireTarget = null;
-        if (d.livePositions) {
-          d.livePositions = null;
-          d.lastSnapKey = "";
+        d.livePositions = null;
+        if (d.lastWireKey) {
+          d.lastWireKey = "";
           try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         }
       }
@@ -4686,20 +4692,16 @@ export default class MatrixView extends View {
         try { if (this.palette) cx.notify(this.palette); } catch (_) {}
       }
       if (d.moved && this.dragHoverCat) {
+        d.dropIntent = null;
         d.dockTarget = null;
         d.highlight = null;
         d.wireTarget = null;
-        if (d.livePositions) {
-          d.livePositions = null;
-          d.lastSnapKey = "";
-          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-        }
+        d.livePositions = null;
         this.notifyOverlayOnly(cx);
         return;
       }
       if (d.moved) {
         this.autoPanNearEdge(sp, cx);
-        // Zoom-matched snapping: snap strictly onto the VISIBLE blueprint grid lines at the current zoom!
         const snapUnits = gridSpecForZoom(this.camera.zoom).snapUnits;
         const panDx = (d.startPanX ?? this.camera.panX) - this.camera.panX;
         const panDy = (d.startPanY ?? this.camera.panY) - this.camera.panY;
@@ -4713,108 +4715,77 @@ export default class MatrixView extends View {
           : snapGridUnits(d.node.gy + deltaUnitsY, this.camera.zoom);
         d.dgx = targetGx - d.node.gx;
         d.dgy = targetGy - d.node.gy;
-        d.snapGx = clamp(d.node.gx + d.dgx, -10000, 10000);
-        d.snapGy = clamp(d.node.gy + d.dgy, -10000, 10000);
+        const rawGx = clamp(d.node.gx + d.dgx, -10000, 10000);
+        const rawGy = clamp(d.node.gy + d.dgy, -10000, 10000);
         for (let i = 0; i < d.draggedNodes.length; i++) {
           const dn = d.draggedNodes[i];
           dn.gx = clamp(dn.origGx + d.dgx, -10000, 10000);
           dn.gy = clamp(dn.origGy + d.dgy, -10000, 10000);
         }
 
-        // Clean edge-to-edge flush docking (works even if the node already has wires on its OTHER side!)
         const single = d.draggedNodes.length === 1;
-        const isUnwired = single && !(this.graph?.wires || []).some(
-          w => w.from_node === d.node.id || w.to_node === d.node.id
-        );
-        const suppressWire = Boolean(ev?.modifiers?.shift);
-        const nodeGw = Math.max(14, d.node.gw || 16);
-        const nodeGh = Math.max(8, d.node.gh || 8);
+        if (single && d.node.node_type !== "container") {
+          const isUnwired = !(this.graph?.wires || []).some(
+            w => w.from_node === d.node.id || w.to_node === d.node.id
+          );
+          const suppressWire = Boolean(ev?.modifiers?.shift);
+          const nodeGw = Math.max(14, d.node.gw || 16);
+          const nodeGh = Math.max(8, d.node.gh || 8);
 
-        d.dockTarget = single && d.node.node_type !== "container"
-          ? findModuleDropTarget(this.graph, this.camera, sp.x, sp.y, {
-              dragName: d.node.name,
-              dragGx: d.snapGx,
-              dragGy: d.snapGy,
-              dragGw: nodeGw,
-              dragGh: nodeGh,
-              dragPortsIn: d.node.ports_in || [],
-              dragPortsOut: d.node.ports_out || [],
-              excludeNodeId: d.node.id,
-              autoWire: !suppressWire,
-            })
-          : null;
-        d.highlight = null;
-
-        const live = new Map();
-        if (d.dockTarget) {
-          const dt = d.dockTarget;
-          d.snapGx = dt.targetGx;
-          d.snapGy = dt.targetGy;
+          // Bitwig commit-on-drop 4-mode DropIntent: stationary nodes stay 100% frozen!
+          const intent = classifyDropIntent(this.graph, this.camera, sp.x, sp.y, {
+            dragName: d.node.name,
+            dragNodeType: d.node.node_type,
+            dragGx: rawGx,
+            dragGy: rawGy,
+            dragGw: nodeGw,
+            dragGh: nodeGh,
+            dragPortsIn: d.node.ports_in || [],
+            dragPortsOut: d.node.ports_out || [],
+            excludeNodeId: d.node.id,
+            autoWire: !suppressWire,
+            allowSplice: isUnwired,
+          });
+          d.dropIntent = intent;
+          d.dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
+          d.wireTarget = intent.kind === "wire_splice" ? intent.wireTarget : null;
+          d.highlight = null;
+          d.snapGx = intent.kind === "empty_canvas" ? intent.snapGx : rawGx;
+          d.snapGy = intent.kind === "empty_canvas" ? intent.snapGy : rawGy;
           d.dgx = d.snapGx - d.node.gx;
           d.dgy = d.snapGy - d.node.gy;
           d.draggedNodes[0].gx = d.snapGx;
           d.draggedNodes[0].gy = d.snapGy;
-          d.wireTarget = null;
-          live.set(d.node.id, { gx: d.snapGx, gy: d.snapGy, role: "drag" });
-          const tn = dt.targetNode;
-          const tw = Math.max(14, tn.gw || 16);
-          const th = Math.max(8, tn.gh || 8);
-          if (dt.side === "left" && dt.pushedTarget) {
-            const anchors = [
-              { id: d.node.id, gx: dt.targetGx, gy: dt.targetGy, gw: nodeGw, gh: nodeGh },
-              { id: tn.id, gx: clamp(dt.targetGx + nodeGw, -10000, 10000), gy: dt.targetGy, gw: tw, gh: th, node: tn },
-            ];
-            live.set(tn.id, { gx: clamp(dt.targetGx + nodeGw, -10000, 10000), gy: dt.targetGy, role: "push" });
-            const pushMap = previewRightwardShifts(this.graph, anchors);
-            for (const [nid, sh] of pushMap.entries()) live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-          } else if (dt.side === "left") {
-            const pushMap = previewCollisionShifts(this.graph, [
-              { id: d.node.id, gx: dt.targetGx, gy: dt.targetGy, gw: nodeGw, gh: nodeGh },
-              { id: tn.id, gx: tn.gx, gy: tn.gy, gw: tw, gh: th, node: tn },
-            ]);
-            for (const [nid, sh] of pushMap.entries()) live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
-          } else {
-            const pushMap = previewRightwardShifts(this.graph, [
-              { id: tn.id, gx: tn.gx, gy: tn.gy, gw: tw, gh: th, node: tn },
-              { id: d.node.id, gx: dt.targetGx, gy: dt.targetGy, gw: nodeGw, gh: nodeGh },
-            ]);
-            for (const [nid, sh] of pushMap.entries()) live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
+
+          // Keep origin node softly dimmed in place; ZERO stationary push entries!
+          const live = new Map();
+          live.set(d.node.id, { gx: d.node.gx, gy: d.node.gy, role: "origin" });
+          d.livePositions = live;
+
+          const canvasKey = `orig:${d.node.id}:${d.wireTarget?.wire?.id ?? ""}`;
+          if (canvasKey !== d.lastSnapKey) {
+            d.lastSnapKey = canvasKey;
+            try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
           }
         } else {
-          // 4-side vertical top/bottom flush snapping for single-node drags!
-          if (single) {
-            const excl = new Set([d.node.id]);
-            const vSnap = snapVerticalFlush(this.graph, d.snapGx, d.snapGy, nodeGw, nodeGh, excl, 2);
-            if (vSnap.snapped) {
-              d.snapGx = vSnap.gx;
-              d.snapGy = vSnap.gy;
-              d.dgx = d.snapGx - d.node.gx;
-              d.dgy = d.snapGy - d.node.gy;
-              d.draggedNodes[0].gx = d.snapGx;
-              d.draggedNodes[0].gy = d.snapGy;
-            }
-          }
-          const canSplice = isUnwired && (d.node.ports_in || []).length > 0 && (d.node.ports_out || []).length > 0;
-          d.wireTarget = canSplice ? findWireInsertTarget(this.graph, this.camera, sp.x, sp.y, d.node.id) : null;
-
-          const pushMap = !d.wireTarget
-            ? previewCollisionShifts(this.graph, d.draggedNodes)
-            : new Map();
+          // Multi-select drag: move ONLY the dragged selection, ZERO stationary node pushing!
+          d.dropIntent = null;
+          d.dockTarget = null;
+          d.wireTarget = null;
+          d.highlight = null;
+          d.snapGx = rawGx;
+          d.snapGy = rawGy;
+          const live = new Map();
           for (let i = 0; i < d.draggedNodes.length; i++) {
             const dn = d.draggedNodes[i];
             live.set(dn.id, { gx: dn.gx, gy: dn.gy, role: "drag" });
           }
-          for (const [nid, sh] of pushMap.entries()) {
-            live.set(nid, { gx: sh.gx, gy: sh.gy, role: "push" });
+          d.livePositions = live;
+          const snapKey = `multi:${d.dgx}:${d.dgy}`;
+          if (snapKey !== d.lastSnapKey) {
+            d.lastSnapKey = snapKey;
+            try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
           }
-        }
-        d.livePositions = live;
-
-        const dockKey = d.dockTarget ? `D:${d.dockTarget.targetNode.id}:${d.dockTarget.side}:${d.dockTarget.autoWire ? 1 : 0}` : "";
-        const snapKey = `${d.dgx}:${d.dgy}:${dockKey}:${d.wireTarget?.wire?.id ?? ""}`;
-        if (snapKey !== d.lastSnapKey) {
-          d.lastSnapKey = snapKey;
-          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
         }
       }
       this.notifyOverlayOnly(cx);
@@ -4860,13 +4831,13 @@ export default class MatrixView extends View {
     if (dropCat) {
       try { if (this.palette) cx.notify(this.palette); } catch (_) {}
     }
-    // Optimistically apply final dragged/pushed positions BEFORE clearing `this.drag`
-    // (skip when dropping onto a Category tile so the grid node stays untouched!)
-    if (!dropCat && (d.kind === "node" || d.kind === "resize_node" || (d.kind === "palette" && d.dockTarget)) && d.moved && d.livePositions && this.graph?.nodes) {
+    // Optimistically apply ONLY multi-select drag / resize positions before clearing `this.drag`
+    // (single-node / palette commit-on-drop lets matrix-core resolve final positions atomically!)
+    if (!dropCat && (d.kind === "resize_node" || (d.kind === "node" && d.draggedNodes && d.draggedNodes.length > 1)) && d.moved && d.livePositions && this.graph?.nodes) {
       for (let i = 0; i < this.graph.nodes.length; i++) {
         const gn = this.graph.nodes[i];
         const lp = d.livePositions.get(gn.id);
-        if (lp) {
+        if (lp && lp.role !== "origin") {
           gn.gx = lp.gx;
           gn.gy = lp.gy;
           if (lp.gw != null) gn.gw = lp.gw;
@@ -4962,30 +4933,38 @@ export default class MatrixView extends View {
         });
         return;
       }
-      if (d.moved && d.dockTarget) {
+      const intent = d.moved ? d.dropIntent : null;
+      if (intent?.kind === "single_port") {
+        this.dispatchCmd({
+          op: "drop_node_on_port",
+          node_type: d.paletteNode.node_type,
+          target_node: intent.targetNode.id,
+          target_port: intent.port.id,
+          target_side: intent.side,
+          gx: null,
+          gy: null,
+        }, cx);
+      } else if (intent?.kind === "module_edge" && intent.dockTarget) {
         this.dispatchCmd({
           op: "dock_module",
           node_id: null,
           node_type: d.paletteNode.node_type,
-          target_node: d.dockTarget.targetNode.id,
-          side: d.dockTarget.side,
-          auto_wire: Boolean(d.dockTarget.autoWire),
+          target_node: intent.dockTarget.targetNode.id,
+          side: intent.dockTarget.side,
+          auto_wire: Boolean(intent.dockTarget.autoWire),
         }, cx);
-      } else if (d.moved && d.highlight) {
+      } else if (intent?.kind === "module_body") {
         this.dispatchCmd({
-          op: "drop_node_on_port",
+          op: "replace_node",
+          node_id: null,
           node_type: d.paletteNode.node_type,
-          target_node: d.highlight.node.id,
-          target_port: d.highlight.port.id,
-          target_side: d.highlight.side,
-          gx: d.snapGx ?? null,
-          gy: d.snapGy ?? null,
+          target_node: intent.targetNode.id,
         }, cx);
-      } else if (d.moved && d.wireTarget) {
+      } else if (intent?.kind === "wire_splice" && intent.wireTarget) {
         this.dispatchCmd({
           op: "insert_node_on_wire",
           node_type: d.paletteNode.node_type,
-          wire_id: d.wireTarget.wire.id,
+          wire_id: intent.wireTarget.wire.id,
           gx: d.snapGx ?? null,
           gy: d.snapGy ?? null,
         }, cx);
@@ -5047,30 +5026,38 @@ export default class MatrixView extends View {
         }
         return;
       }
-      if (d.dockTarget) {
+      const intent = d.dropIntent;
+      if (intent?.kind === "single_port") {
+        this.dispatchCmd({
+          op: "move_node_onto_port",
+          node_id: d.node.id,
+          target_node: intent.targetNode.id,
+          target_port: intent.port.id,
+          target_side: intent.side,
+          gx: null,
+          gy: null,
+        }, cx);
+      } else if (intent?.kind === "module_edge" && intent.dockTarget) {
         this.dispatchCmd({
           op: "dock_module",
           node_id: d.node.id,
           node_type: null,
-          target_node: d.dockTarget.targetNode.id,
-          side: d.dockTarget.side,
-          auto_wire: Boolean(d.dockTarget.autoWire),
+          target_node: intent.dockTarget.targetNode.id,
+          side: intent.dockTarget.side,
+          auto_wire: Boolean(intent.dockTarget.autoWire),
         }, cx);
-      } else if (d.highlight) {
+      } else if (intent?.kind === "module_body") {
         this.dispatchCmd({
-          op: "move_node_onto_port",
+          op: "replace_node",
           node_id: d.node.id,
-          target_node: d.highlight.node.id,
-          target_port: d.highlight.port.id,
-          target_side: d.highlight.side,
-          gx: d.snapGx ?? null,
-          gy: d.snapGy ?? null,
+          node_type: null,
+          target_node: intent.targetNode.id,
         }, cx);
-      } else if (d.wireTarget) {
+      } else if (intent?.kind === "wire_splice" && intent.wireTarget) {
         this.dispatchCmd({
           op: "move_node_onto_wire",
           node_id: d.node.id,
-          wire_id: d.wireTarget.wire.id,
+          wire_id: intent.wireTarget.wire.id,
           gx: d.snapGx ?? null,
           gy: d.snapGy ?? null,
         }, cx);

@@ -2470,9 +2470,16 @@ export class InspectorView extends View {
       );
     }
 
-    if (probs.length > 0) {
-      const anyErr = probs.some(p => p.severity === "error");
+    const brokenBundles = Array.isArray(g?.broken_bundles) ? g.broken_bundles : [];
+    if (probs.length > 0 || brokenBundles.length > 0) {
+      const anyErr = probs.some(p => p.severity === "error") || brokenBundles.length > 0;
       const boxCol = anyErr ? RED : AMBER;
+      const brokenByPath = new Map();
+      for (let i = 0; i < brokenBundles.length; i++) {
+        const bb = brokenBundles[i];
+        brokenByPath.set(bb.kdl_path, bb);
+        brokenByPath.set(bb.run_sh_path, bb);
+      }
       const pbox = v_flex()
         .w_full()
         .flex_none()
@@ -2483,17 +2490,18 @@ export class InspectorView extends View {
         .border_color(alpha(boxCol, 0.72))
         .gap(6)
         .child(div().text_size(12.5).font_weight(700).text_color(boxCol).child(`Diagnostics (${probs.length})`));
-      for (let i = 0; i < Math.min(6, probs.length); i++) {
+      for (let i = 0; i < Math.min(8, probs.length); i++) {
         const pr = probs[i];
         const col = pr.severity === "error" ? RED : AMBER;
         const canJump = pr.node_id != null;
+        const bb = pr.help ? brokenByPath.get(pr.help) : null;
         pbox.child(
           v_flex()
             .id(`mx-diag-${i}`)
             .w_full()
             .p(7)
             .rounded(5)
-            .gap(2.5)
+            .gap(4)
             .bg(alpha(INPUT_BG, 0.85))
             .border(1)
             .border_color(alpha(col, 0.35))
@@ -2514,7 +2522,55 @@ export class InspectorView extends View {
                 )
             )
             .when(Boolean(pr.help), el =>
-              el.child(div().text_size(11).text_color(MUTED).child(safeText(pr.help)))
+              el.child(div().w_full().truncate().text_size(11).text_color(MUTED).child(safeText(pr.help)))
+            )
+            .when(Boolean(bb), el =>
+              el.child(
+                h_flex()
+                  .w_full()
+                  .gap(6)
+                  .pt(2)
+                  .child(
+                    div()
+                      .id(`mx-diag-fix-${i}`)
+                      .px(8)
+                      .py(3)
+                      .rounded(4)
+                      .bg(alpha(CYAN, 0.18))
+                      .border(1)
+                      .border_color(alpha(CYAN, 0.65))
+                      .text_size(11)
+                      .font_weight(700)
+                      .text_color(WHITE)
+                      .cursor_pointer()
+                      .on_mouse_down("left", (_e, cx) => {
+                        cx.stop_propagation();
+                        h.openBrokenBundleEditor(bb, cx);
+                      })
+                      .child("✎ Fix")
+                  )
+                  .when(Boolean(bb.deletable), el2 =>
+                    el2.child(
+                      div()
+                        .id(`mx-diag-del-${i}`)
+                        .px(8)
+                        .py(3)
+                        .rounded(4)
+                        .bg(alpha(RED, 0.2))
+                        .border(1)
+                        .border_color(alpha(RED, 0.68))
+                        .text_size(11)
+                        .font_weight(700)
+                        .text_color(WHITE)
+                        .cursor_pointer()
+                        .on_mouse_down("left", (_e, cx) => {
+                          cx.stop_propagation();
+                          h.deleteBrokenBundle(bb.folder, cx);
+                        })
+                        .child("Delete")
+                    )
+                  )
+              )
             )
         );
       }

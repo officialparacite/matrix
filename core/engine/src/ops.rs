@@ -8,10 +8,10 @@ use crate::kdl_nodes::{
     render_saved_bundle, STARTER_KDL_TEMPLATE, STARTER_README_MD, STARTER_RUN_SH,
 };
 use crate::nodes::{
-    canonical_node_type, copy_node_to_category, create_custom_category, delete_custom_category,
-    delete_user_node, import_node_folder, materialize_node_bundle, move_node_to_category,
-    port_display_label, rename_custom_category, reset_factory_node, toggle_category_lock,
-    write_user_node_bundle, NodeRegistry,
+    canonical_node_type, copy_node_to_category, create_custom_category, delete_broken_bundle,
+    delete_custom_category, delete_user_node, import_node_folder, materialize_node_bundle,
+    move_node_to_category, port_display_label, rename_custom_category, reset_factory_node,
+    toggle_category_lock, write_user_node_bundle, NodeRegistry,
 };
 use crate::preview::{
     build_run_result_from_files, compute_step_order, evaluate_live_preview, overlay_debug_scopes,
@@ -536,20 +536,15 @@ pub fn apply_in_memory(
                 .ok_or_else(|| format!("target node {target_node} not found"))?;
             sess.push_undo();
 
+            let (tw, _th) = node_grid_size(&target, reg);
+            let (bw, _bh) = node_type_default_size(&canon, reg);
             let (gx, gy) = match (drop_gx, drop_gy) {
                 (Some(x), Some(y)) => (x.clamp(-10000, 10000), y.clamp(-10000, 10000)),
                 _ => {
                     let (ax, ay) = match target_side {
-                        PortSide::Out => (target.gx + 20, target.gy),
-                        PortSide::In => (target.gx - 20, target.gy),
+                        PortSide::Out => (target.gx + tw + 2, target.gy),
+                        PortSide::In => (target.gx - bw - 2, target.gy),
                     };
-                    if target_side == PortSide::Out {
-                        for n in &mut sess.graph.nodes {
-                            if n.node_type != "container" && (n.gy - ay).abs() <= 4 && n.gx >= ax {
-                                n.gx += 20;
-                            }
-                        }
-                    }
                     (ax.clamp(-10000, 10000), ay.clamp(-10000, 10000))
                 }
             };
@@ -568,8 +563,22 @@ pub fn apply_in_memory(
                 ..Default::default()
             });
 
-            let new_in = default_in_port(&canon, reg);
-            let new_out = default_out_port(&canon, reg);
+            let target_kind = match target_side {
+                PortSide::Out => node_out_ports(&target.node_type, reg)
+                    .into_iter()
+                    .find(|(id, _)| id == &target_port)
+                    .map(|(_, k)| k)
+                    .unwrap_or(PortKind::Stream),
+                PortSide::In => node_in_ports(&target.node_type, reg)
+                    .into_iter()
+                    .find(|(id, _)| id == &target_port)
+                    .map(|(_, k)| k)
+                    .unwrap_or(PortKind::Stream),
+            };
+            let new_in = best_compatible_in_port(&canon, target_kind, &target_port, reg)
+                .or_else(|| default_in_port(&canon, reg));
+            let new_out = best_compatible_out_port(&canon, target_kind, &target_port, reg)
+                .or_else(|| default_out_port(&canon, reg));
 
             match target_side {
                 PortSide::Out => {
@@ -631,6 +640,7 @@ pub fn apply_in_memory(
                             problems,
                         );
                     } else if let Some(no) = new_out {
+                        sess.graph.wires.retain(|w| !(w.to_node == target_node && w.to_port == target_port));
                         add_wire_checked(
                             &mut sess.graph,
                             new_id,
@@ -1072,6 +1082,176 @@ pub fn apply_in_memory(
             sess.graph.dirty_topology = true;
         }
 
+        MatrixCommand::ReplaceNode {
+            node_id,
+            node_type,
+            target_node,
+        } => {
+            let target = sess
+                .graph
+                .node(target_node)
+                .cloned()
+                .ok_or_else(|| format!("target node {target_node} not found"))?;
+            if matches!(target.node_type.as_str(), "in" | "out" | "container") {
+                return Ok(());
+            }
+
+            let (rep_id, rep_type) = if let Some(nid) = node_id {
+                if nid == target_node {
+                    return Ok(());
+                }
+                let src = sess
+                    .graph
+                    .node(nid)
+                    .cloned()
+                    .ok_or_else(|| format!("node {nid} not found"))?;
+                if matches!(src.node_type.as_str(), "in" | "out" | "container") {
+                    return Ok(());
+                }
+                sess.push_undo();
+                bridge_and_detach_node(&mut sess.graph, nid);
+                if let Some(n) = sess.graph.node_mut(nid) {
+                    n.gx = target.gx;
+                    n.gy = target.gy;
+                }
+                (nid, src.node_type)
+            } else if let Some(nt) = node_type {
+                let Some(item) = reg.get(&nt) else {
+                    return Err(format!("unknown node type '{nt}'"));
+                };
+                let canon = item.spec.id.clone();
+                if matches!(canon.as_str(), "in" | "out" | "container") {
+                    return Ok(());
+                }
+                sess.push_undo();
+                let mut fields = reg.default_fields(&canon);
+                // Preserve matching user-configured fields with compatible JSON types (e.g. `paths` cat -> bat)
+                for c in &item.spec.ui.controls {
+                    if let Some(old_val) = target.fields.get(&c.field) {
+                        if let Some(def_val) = fields.get(&c.field) {
+                            let same_kind = (old_val.is_string() && def_val.is_string())
+                                || (old_val.is_boolean() && def_val.is_boolean())
+                                || (old_val.is_number() && def_val.is_number());
+                            if same_kind {
+                                fields.insert(c.field.clone(), old_val.clone());
+                            }
+                        }
+                    }
+                }
+                let nid = sess.graph.alloc_node_id();
+                sess.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: canon.clone(),
+                    gx: target.gx,
+                    gy: target.gy,
+                    gw: None,
+                    gh: None,
+                    fields,
+                    span: None,
+                    bypassed: target.bypassed,
+                    ..Default::default()
+                });
+                (nid, canon)
+            } else {
+                return Err("replace_node requires node_id or node_type".into());
+            };
+
+            let incoming: Vec<GraphWire> = sess
+                .graph
+                .wires
+                .iter()
+                .filter(|w| w.to_node == target_node && w.from_node != rep_id)
+                .cloned()
+                .collect();
+            let outgoing: Vec<GraphWire> = sess
+                .graph
+                .wires
+                .iter()
+                .filter(|w| w.from_node == target_node && w.to_node != rep_id)
+                .cloned()
+                .collect();
+
+            sess.graph.nodes.retain(|n| n.id != target_node);
+            sess.graph
+                .wires
+                .retain(|w| w.from_node != target_node && w.to_node != target_node);
+
+            if sess.graph.gate_node_id == Some(target_node) {
+                sess.graph.gate_node_id = Some(rep_id);
+            }
+            if sess.pinned_node_id == Some(target_node) {
+                sess.pinned_node_id = Some(rep_id);
+            }
+            if let Some(pos) = sess.graph.breakpoints.iter().position(|&id| id == target_node) {
+                sess.graph.breakpoints[pos] = rep_id;
+                sess.graph.breakpoints.sort_unstable();
+                sess.graph.breakpoints.dedup();
+            }
+
+            let rep_ins = node_in_ports(&rep_type, reg);
+            let rep_outs = node_out_ports(&rep_type, reg);
+            let mut used_in: HashSet<String> = HashSet::new();
+            for iw in incoming {
+                let chosen = rep_ins
+                    .iter()
+                    .find(|(id, k)| id == &iw.to_port && !used_in.contains(id) && auto_wire_compatible(iw.kind, *k))
+                    .or_else(|| {
+                        rep_ins
+                            .iter()
+                            .filter(|(id, k)| !used_in.contains(id) && auto_wire_compatible(iw.kind, *k))
+                            .max_by_key(|(id, k)| port_pair_priority(iw.kind, *k, &iw.from_port, id))
+                    })
+                    .map(|(id, _)| id.clone());
+                if let Some(in_port) = chosen {
+                    used_in.insert(in_port.clone());
+                    add_wire_checked(
+                        &mut sess.graph,
+                        iw.from_node,
+                        &iw.from_port,
+                        rep_id,
+                        &in_port,
+                        reg,
+                        problems,
+                    );
+                }
+            }
+            for ow in outgoing {
+                let dst_kind = sess
+                    .graph
+                    .node(ow.to_node)
+                    .and_then(|dn| {
+                        node_in_ports(&dn.node_type, reg)
+                            .into_iter()
+                            .find(|(id, _)| id == &ow.to_port)
+                            .map(|(_, k)| k)
+                    })
+                    .unwrap_or(ow.kind);
+                let chosen = rep_outs
+                    .iter()
+                    .find(|(id, k)| id == &ow.from_port && auto_wire_compatible(*k, dst_kind))
+                    .or_else(|| {
+                        rep_outs
+                            .iter()
+                            .filter(|(_, k)| auto_wire_compatible(*k, dst_kind))
+                            .max_by_key(|(id, k)| port_pair_priority(*k, dst_kind, id, &ow.to_port))
+                    })
+                    .map(|(id, _)| id.clone());
+                if let Some(out_port) = chosen {
+                    add_wire_checked(
+                        &mut sess.graph,
+                        rep_id,
+                        &out_port,
+                        ow.to_node,
+                        &ow.to_port,
+                        reg,
+                        problems,
+                    );
+                }
+            }
+            resolve_collisions(&mut sess.graph, &[rep_id], reg);
+            sess.graph.dirty_topology = true;
+        }
+
         MatrixCommand::DuplicateSelection { node_ids } => {
             if node_ids.is_empty() {
                 return Ok(());
@@ -1156,6 +1336,12 @@ pub fn apply_in_memory(
                 .node(target_node)
                 .cloned()
                 .ok_or("target not found")?;
+            let (tw, _th) = node_grid_size(&target, reg);
+            let (bw, _bh) = sess
+                .graph
+                .node(node_id)
+                .map(|n| node_grid_size(n, reg))
+                .unwrap_or_else(|| node_type_default_size(&ntype, reg));
             sess.push_undo();
             bridge_and_detach_node(&mut sess.graph, node_id);
             if let Some(n) = sess.graph.node_mut(node_id) {
@@ -1166,18 +1352,32 @@ pub fn apply_in_memory(
                     }
                     _ => {
                         n.gx = match target_side {
-                            PortSide::Out => (target.gx + 20).clamp(-10000, 10000),
-                            PortSide::In => (target.gx - 20).clamp(-10000, 10000),
+                            PortSide::Out => (target.gx + tw + 2).clamp(-10000, 10000),
+                            PortSide::In => (target.gx - bw - 2).clamp(-10000, 10000),
                         };
                         n.gy = target.gy;
                     }
                 }
             }
-            let ni = default_in_port(&ntype, reg);
-            let no = default_out_port(&ntype, reg);
+            let target_kind = match target_side {
+                PortSide::Out => node_out_ports(&target.node_type, reg)
+                    .into_iter()
+                    .find(|(id, _)| id == &target_port)
+                    .map(|(_, k)| k)
+                    .unwrap_or(PortKind::Stream),
+                PortSide::In => node_in_ports(&target.node_type, reg)
+                    .into_iter()
+                    .find(|(id, _)| id == &target_port)
+                    .map(|(_, k)| k)
+                    .unwrap_or(PortKind::Stream),
+            };
+            let ni = best_compatible_in_port(&ntype, target_kind, &target_port, reg)
+                .or_else(|| default_in_port(&ntype, reg));
+            let no = best_compatible_out_port(&ntype, target_kind, &target_port, reg)
+                .or_else(|| default_out_port(&ntype, reg));
             match target_side {
                 PortSide::Out => {
-                    if let (Some(ni), Some(no)) = (ni, no) {
+                    if let (Some(ni), Some(no)) = (ni.clone(), no) {
                         for w in &mut sess.graph.wires {
                             if w.from_node == target_node && w.from_port == target_port {
                                 w.from_node = node_id;
@@ -1193,16 +1393,37 @@ pub fn apply_in_memory(
                             reg,
                             problems,
                         );
+                    } else if let Some(ni) = ni {
+                        add_wire_checked(
+                            &mut sess.graph,
+                            target_node,
+                            &target_port,
+                            node_id,
+                            &ni,
+                            reg,
+                            problems,
+                        );
                     }
                 }
                 PortSide::In => {
-                    if let (Some(ni), Some(no)) = (ni, no) {
+                    if let (Some(ni), Some(no)) = (ni, no.clone()) {
                         for w in &mut sess.graph.wires {
                             if w.to_node == target_node && w.to_port == target_port {
                                 w.to_node = node_id;
                                 w.to_port = ni.clone();
                             }
                         }
+                        add_wire_checked(
+                            &mut sess.graph,
+                            node_id,
+                            &no,
+                            target_node,
+                            &target_port,
+                            reg,
+                            problems,
+                        );
+                    } else if let Some(no) = no {
+                        sess.graph.wires.retain(|w| !(w.to_node == target_node && w.to_port == target_port));
                         add_wire_checked(
                             &mut sess.graph,
                             node_id,
@@ -2051,6 +2272,22 @@ pub fn apply_in_memory(
                         message: msg,
                         node_id: None,
                         help: Some("Only custom nodes in unlocked categories can be deleted".into()),
+                    });
+                }
+            }
+        }
+
+        MatrixCommand::DeleteBrokenBundle { folder } => {
+            match delete_broken_bundle(&folder, reg) {
+                Ok(()) => {
+                    *reg = NodeRegistry::load(Some(&sess.cwd));
+                }
+                Err(msg) => {
+                    problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some("Only broken folders inside ~/.config/matrix/nodes/ can be deleted".into()),
                     });
                 }
             }
@@ -2921,6 +3158,32 @@ fn node_in_ports(node_type: &str, reg: &NodeRegistry) -> Vec<(String, PortKind)>
         }
     }
     out
+}
+
+fn best_compatible_in_port(
+    node_type: &str,
+    src_kind: PortKind,
+    src_port: &str,
+    reg: &NodeRegistry,
+) -> Option<String> {
+    node_in_ports(node_type, reg)
+        .into_iter()
+        .filter(|(_, k)| auto_wire_compatible(src_kind, *k))
+        .max_by_key(|(id, k)| port_pair_priority(src_kind, *k, src_port, id))
+        .map(|(id, _)| id)
+}
+
+fn best_compatible_out_port(
+    node_type: &str,
+    dst_kind: PortKind,
+    dst_port: &str,
+    reg: &NodeRegistry,
+) -> Option<String> {
+    node_out_ports(node_type, reg)
+        .into_iter()
+        .filter(|(_, k)| auto_wire_compatible(*k, dst_kind))
+        .max_by_key(|(id, k)| port_pair_priority(*k, dst_kind, id, dst_port))
+        .map(|(id, _)| id)
 }
 
 /// Parallel row-aligned multi-port auto-wire for flush docking:
@@ -4044,6 +4307,7 @@ pub fn build_view(
         },
         scopes,
         problems,
+        broken_bundles: reg.broken_bundles.clone(),
         effects,
         guard_rail,
         scratch: sess.scratch.clone(),

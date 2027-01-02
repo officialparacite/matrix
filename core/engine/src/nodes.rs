@@ -5,8 +5,8 @@
 //! Zero Bash lives inside `node.kdl` — all Bash lives in `run.sh`. Hard-bounded to 256 nodes.
 use crate::kdl_nodes::{generate_fallback_readme, parse_kdl_node_spec, render_matrix_env_stub};
 use crate::protocol::{
-    BundlePathsView, ControlView, Diagnostic, LayoutItemView, NodeEffect, PaletteCategory,
-    PaletteNodeView, PortKind, PortMode, PortSide, PortView,
+    BrokenBundleView, BundlePathsView, ControlView, Diagnostic, LayoutItemView, NodeEffect,
+    PaletteCategory, PaletteNodeView, PortKind, PortMode, PortSide, PortView,
 };
 use crate::quoting::{
     has_control_chars, is_valid_ident, needs_end_of_options, quote_arg, quote_glob, sanitize_slug,
@@ -677,6 +677,7 @@ pub struct NodeRegistry {
     nodes: BTreeMap<String, RegisteredNode>,
     order: Vec<String>,
     pub load_problems: Vec<Diagnostic>,
+    pub broken_bundles: Vec<BrokenBundleView>,
 }
 
 impl NodeRegistry {
@@ -685,6 +686,7 @@ impl NodeRegistry {
             nodes: BTreeMap::new(),
             order: Vec::new(),
             load_problems: Vec::new(),
+            broken_bundles: Vec::new(),
         };
         for &(_id, raw_kdl, raw_sh, raw_md) in FACTORY_BUNDLES {
             if let Ok(mut spec) = parse_kdl_node_spec(raw_kdl) {
@@ -794,6 +796,7 @@ impl NodeRegistry {
         }
         bundle_dirs.sort();
 
+        let user_root = user_nodes_dir();
         for bdir in bundle_dirs.into_iter().take(MAX_REGISTRY_NODES) {
             let folder_name = bdir
                 .file_name()
@@ -802,24 +805,42 @@ impl NodeRegistry {
                 .to_string();
             let kdl_path = bdir.join("node.kdl");
             let sh_path = bdir.join("run.sh");
+            let readme_path = bdir.join("README.md");
+            let is_user_deletable = user_root
+                .as_ref()
+                .map(|r| bdir.parent() == Some(r.as_path()))
+                .unwrap_or(false);
+            let make_broken = |err_msg: String| BrokenBundleView {
+                folder: folder_name.clone(),
+                dir: bdir.to_string_lossy().to_string(),
+                kdl_path: kdl_path.to_string_lossy().to_string(),
+                run_sh_path: sh_path.to_string_lossy().to_string(),
+                readme_path: readme_path.to_string_lossy().to_string(),
+                error: err_msg,
+                deletable: is_user_deletable,
+            };
             let Ok(raw_kdl) = std::fs::read_to_string(&kdl_path) else {
                 continue;
             };
             if raw_kdl.len() > 64 * 1024 {
+                let msg = format!("{folder_name}/node.kdl exceeds 64 KiB limit");
+                self.broken_bundles.push(make_broken(msg.clone()));
                 self.load_problems.push(Diagnostic {
                     severity: "error".into(),
-                    message: format!("{folder_name}/node.kdl exceeds 64 KiB limit"),
+                    message: msg,
                     node_id: None,
-                    help: None,
+                    help: Some(kdl_path.to_string_lossy().to_string()),
                 });
                 continue;
             }
             let mut spec = match parse_and_validate_spec(&raw_kdl) {
                 Ok(sp) => sp,
                 Err(err) => {
+                    let msg = format!("{folder_name}/node.kdl: {err}");
+                    self.broken_bundles.push(make_broken(msg.clone()));
                     self.load_problems.push(Diagnostic {
                         severity: "error".into(),
-                        message: format!("{folder_name}/node.kdl: {err}"),
+                        message: msg,
                         node_id: None,
                         help: Some(kdl_path.to_string_lossy().to_string()),
                     });
@@ -831,11 +852,13 @@ impl NodeRegistry {
             let run_sh = match std::fs::read_to_string(&sh_path) {
                 Ok(s) if s.len() <= 64 * 1024 => s,
                 Ok(_) => {
+                    let msg = format!("{folder_name}/run.sh exceeds 64 KiB limit");
+                    self.broken_bundles.push(make_broken(msg.clone()));
                     self.load_problems.push(Diagnostic {
                         severity: "error".into(),
-                        message: format!("{folder_name}/run.sh exceeds 64 KiB limit"),
+                        message: msg,
                         node_id: None,
-                        help: None,
+                        help: Some(sh_path.to_string_lossy().to_string()),
                     });
                     continue;
                 }
@@ -884,12 +907,14 @@ impl NodeRegistry {
                         .and_then(|s| s.to_str())
                         .map(|f| format!("folder '{f}'"))
                         .unwrap_or_else(|| format!("category '{}'", existing.spec.family));
+                    let msg = format!(
+                        "Duplicate node '{}' in {folder_name}/node.kdl (already defined in {owner_hint}) — rename `node \"...\"` to a unique name",
+                        spec.id
+                    );
+                    self.broken_bundles.push(make_broken(msg.clone()));
                     self.load_problems.push(Diagnostic {
                         severity: "warn".into(),
-                        message: format!(
-                            "Duplicate node '{}' in {folder_name}/node.kdl (already defined in {owner_hint}) — rename `node \"...\"` to a unique name",
-                            spec.id
-                        ),
+                        message: msg,
                         node_id: None,
                         help: Some(kdl_path.to_string_lossy().to_string()),
                     });
@@ -898,12 +923,14 @@ impl NodeRegistry {
             }
 
             if is_internal_node_id(&spec.id) {
+                let msg = format!(
+                    "Reserved internal node ID '{}' in {folder_name}/node.kdl — choose another name",
+                    spec.id
+                );
+                self.broken_bundles.push(make_broken(msg.clone()));
                 self.load_problems.push(Diagnostic {
                     severity: "warn".into(),
-                    message: format!(
-                        "Reserved internal node ID '{}' in {folder_name}/node.kdl — choose another name",
-                        spec.id
-                    ),
+                    message: msg,
                     node_id: None,
                     help: Some(kdl_path.to_string_lossy().to_string()),
                 });
@@ -2095,6 +2122,21 @@ pub fn materialize_node_bundle(
             d
         };
         (it.spec.id.clone(), dir)
+    } else if let Some(bb) = reg.broken_bundles.iter().find(|b| b.folder == node_type && Path::new(&b.dir).is_dir()) {
+        // Opening a broken bundle for `[ ✎ Fix ]` edits that exact folder in-place!
+        let dir = PathBuf::from(&bb.dir);
+        return Ok(BundlePathsView {
+            node_type: bb.folder.clone(),
+            dir: bb.dir.clone(),
+            run_sh: bb.run_sh_path.clone(),
+            node_kdl: bb.kdl_path.clone(),
+            readme_md: if dir.join("README.md").is_file() {
+                bb.readme_path.clone()
+            } else {
+                let _ = std::fs::write(&bb.readme_path, format!("# {}\n", bb.folder));
+                bb.readme_path.clone()
+            },
+        });
     } else {
         let parsed_id = draft_kdl
             .and_then(|raw| parse_kdl_node_spec(raw).ok())
@@ -2411,6 +2453,37 @@ pub fn delete_user_node(
     if !removed {
         return Err(format!("no custom node '{canon}' found on disk"));
     }
+    Ok(())
+}
+
+/// Safely delete an unloaded/broken user bundle folder inside `~/.config/matrix/nodes/<folder>`.
+/// Strictly refuses path traversal, symlinks, or folders not listed as deletable in `reg.broken_bundles`.
+pub fn delete_broken_bundle(folder: &str, reg: &NodeRegistry) -> Result<(), String> {
+    if folder.is_empty()
+        || folder.len() > 96
+        || folder == "."
+        || folder == ".."
+        || folder.contains('/')
+        || folder.contains('\\')
+        || has_control_chars(folder)
+    {
+        return Err("invalid broken bundle folder name".to_string());
+    }
+    let Some(bb) = reg
+        .broken_bundles
+        .iter()
+        .find(|b| b.folder == folder && b.deletable)
+    else {
+        return Err(format!("no deletable broken bundle '{folder}' found"));
+    };
+    let root = user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?;
+    let expected = root.join(folder);
+    let actual = PathBuf::from(&bb.dir);
+    if actual != expected || !expected.is_dir() || expected.is_symlink() {
+        return Err(format!("refusing to delete unexpected path {}", actual.display()));
+    }
+    std::fs::remove_dir_all(&expected)
+        .map_err(|e| format!("failed to delete broken bundle '{folder}': {e}"))?;
     Ok(())
 }
 
