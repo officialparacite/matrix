@@ -1067,6 +1067,19 @@ export class OverlayView extends View {
         ? worldToScreen(gx * GRID_UNIT, gy * GRID_UNIT, h.camera)
         : { x: drag.sx - gwPx / 2, y: drag.sy - ghPx / 2 };
 
+      // Subtle translucent footprint + matte translucent ghost card (never screams like a placed card!)
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(pos.x - 2))
+          .top(Math.round(pos.y - 2))
+          .w(gwPx + 4)
+          .h(ghPx + 4)
+          .rounded(Math.max(5, Math.round(12 * z)))
+          .bg(alpha(CYAN, 0.06))
+          .border(1)
+          .border_color(alpha(CYAN, 0.22))
+      );
       layers.push(
         renderUnifiedNodeCard({
           host: h,
@@ -1079,152 +1092,148 @@ export class OverlayView extends View {
       );
     }
 
-    // 4b. Mode 2 (`module_edge`): Tall vertical glowing insertion bar along left/right side of target node
+    // 4b. Mode 2 (`module_edge`): Sleek Bitwig vertical rounded insertion slot (inset corners, quiet geometry!)
     if (intent?.kind === "module_edge" && intent.rect) {
       const dt = intent.dockTarget;
       const r = intent.rect;
       const z = h.camera.zoom;
       const wp = dt?.wirePreview;
       const col = dt?.autoWire && wp ? sigColor(wp.kind) : CYAN;
-      const barW = Math.max(4, Math.round(6 * z));
-      const haloW = Math.max(12, Math.round(18 * z));
+      const insetY = Math.max(4, Math.round(7 * z));
+      const slotW = Math.max(8, Math.round(12 * z));
+      const coreW = Math.max(2, Math.round(2.6 * z));
       const ex = Math.round(intent.edgeX);
-      const topY = Math.round(r.y);
-      const barH = Math.max(24, Math.round(r.h));
+      const topY = Math.round(r.y + insetY);
+      const slotH = Math.max(20, Math.round(r.h - insetY * 2));
 
-      // Soft outer vertical halo + crisp bright tall vertical bar spanning the full module height
+      // Soft recessed vertical capsule + crisp thin glowing inner hairline core
       layers.push(
         div()
           .absolute()
-          .left(Math.round(ex - haloW / 2))
-          .top(topY - 3)
-          .w(haloW)
-          .h(barH + 6)
-          .rounded(Math.max(4, Math.round(6 * z)))
-          .bg(alpha(col, 0.24))
-      );
-      layers.push(
-        div()
-          .absolute()
-          .left(Math.round(ex - barW / 2))
+          .left(Math.round(ex - slotW / 2))
           .top(topY)
-          .w(barW)
-          .h(barH)
-          .rounded(Math.max(2, Math.round(3 * z)))
-          .bg(col)
-          .border(1)
-          .border_color(WHITE)
-      );
-
-      let dockMsg = `Dock ${dt.side} of ${safeText(dt.targetNode.name)} · flush`;
-      if (!dt.autoWire) {
-        dockMsg = `Dock ${dt.side} of ${safeText(dt.targetNode.name)} · flush (Shift: no wire)`;
-      } else if (wp?.mode === "splice_left") {
-        const srcName = wp.srcNode ? `${safeText(wp.srcNode.name)} → ` : "";
-        dockMsg = `⚡ Insert left of ${safeText(dt.targetNode.name)} · ${srcName}${safeText(dt.dragName)} → ${safeText(dt.targetNode.name)}`;
-      } else if (wp?.mode === "splice_right") {
-        const dstName = wp.dstNode ? ` → ${safeText(wp.dstNode.name)}` : "";
-        dockMsg = `⚡ Insert right of ${safeText(dt.targetNode.name)} · ${safeText(dt.targetNode.name)} → ${safeText(dt.dragName)}${dstName}`;
-      } else if (wp) {
-        dockMsg = `⚡ Insert ${dt.side} of ${safeText(dt.targetNode.name)} · ${safeText(wp.outLabel)} → ${safeText(wp.inLabel)}`;
-      }
-      layers.push(
-        div()
-          .absolute()
-          .left(clamp(Math.round(ex - 150), 8, Math.max(8, w - 320)))
-          .top(Math.max(8, topY - 34))
-          .px(10)
-          .py(4.5)
-          .rounded(6)
-          .bg("#0a1610f2")
-          .border(1.5)
-          .border_color(col)
-          .text_size(11.5)
-          .font_weight(700)
-          .text_color(WHITE)
-          .child(dockMsg)
-      );
-    }
-
-    // 4c. Mode 3 (`module_body`): Highlighted swap/replace bounding frame around stationary target node
-    if (intent?.kind === "module_body" && intent.rect) {
-      const r = intent.rect;
-      const z = h.camera.zoom;
-      const pad = Math.max(3, Math.round(4 * z));
-      layers.push(
-        div()
-          .absolute()
-          .left(Math.round(r.x - pad))
-          .top(Math.round(r.y - pad))
-          .w(Math.round(r.w + pad * 2))
-          .h(Math.round(r.h + pad * 2))
-          .rounded(Math.max(6, Math.round(13 * z)))
-          .bg(alpha(AMBER, 0.16))
-          .border(Math.max(2, Math.round(2.5 * z)))
-          .border_color(AMBER)
-      );
-      layers.push(
-        div()
-          .absolute()
-          .left(clamp(Math.round(r.x + r.w / 2 - 115), 8, Math.max(8, w - 240)))
-          .top(Math.max(8, Math.round(r.y - 34)))
-          .px(10)
-          .py(4.5)
-          .rounded(6)
-          .bg("#1a1408f5")
-          .border(1.5)
-          .border_color(AMBER)
-          .text_size(11.5)
-          .font_weight(700)
-          .text_color(WHITE)
-          .child(`⇄ Swap ${safeText(intent.targetNode.name)} → ${safeText(intent.dragName)}`)
-      );
-    }
-
-    // 4d. Mode 1 (`single_port`): Compact port-sized glowing bounding box on that exact jack!
-    if (intent?.kind === "single_port") {
-      const z = h.camera.zoom;
-      const col = sigColor(intent.port.kind);
-      const boxSz = clamp(Math.round(24 * z), 18, 30);
-      const dotSz = clamp(Math.round(10 * z), 7, 13);
-      layers.push(
-        div()
-          .absolute()
-          .left(Math.round(intent.x - boxSz / 2))
-          .top(Math.round(intent.y - boxSz / 2))
-          .w(boxSz)
-          .h(boxSz)
+          .w(slotW)
+          .h(slotH)
           .rounded(Math.max(4, Math.round(6 * z)))
-          .bg(alpha(col, 0.3))
-          .border(2)
-          .border_color(WHITE)
+          .bg(alpha(col, 0.2))
+          .border(1)
+          .border_color(alpha(col, 0.65))
           .flex()
           .items_center()
           .justify_center()
-          .child(div().w(dotSz).h(dotSz).rounded_full().bg(col).border(1.5).border_color(WHITE))
-      );
-      layers.push(
-        div()
-          .absolute()
-          .left(clamp(Math.round(intent.x - 110), 8, Math.max(8, w - 240)))
-          .top(Math.max(8, Math.round(intent.y - 44)))
-          .px(9)
-          .py(4)
-          .rounded(5)
-          .bg("#0a1510f2")
-          .border(1.5)
-          .border_color(col)
-          .text_size(11.5)
-          .font_weight(700)
-          .text_color(WHITE)
-          .child(safeText(`→ ${intent.targetNode.name} [${intent.port.label || intent.port.id}]`))
+          .child(
+            div()
+              .w(coreW)
+              .h(Math.max(12, slotH - Math.max(6, Math.round(10 * z))))
+              .rounded_full()
+              .bg(alpha(WHITE, 0.92))
+          )
       );
     }
 
-    // 4e. Mode 4 (`wire_splice`): Compact glowing splice bounding box right on the wire midpoint
+    // 4c. Mode 3 (`module_body`): Clean Bitwig recessed swap frame flush to the target module's bounds
+    if (intent?.kind === "module_body" && intent.rect) {
+      const r = intent.rect;
+      const z = h.camera.zoom;
+      const rad = Math.max(4, Math.round(11 * z));
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(r.x))
+          .top(Math.round(r.y))
+          .w(Math.round(r.w))
+          .h(Math.round(r.h))
+          .rounded(rad)
+          .bg(alpha(AMBER, 0.13))
+          .border(Math.max(1.5, Math.round(2 * z)))
+          .border_color(alpha(AMBER, 0.9))
+          .flex()
+          .items_start()
+          .justify_end()
+          .p(Math.max(3, Math.round(6 * z)))
+          .child(
+            div()
+              .px(Math.max(5, Math.round(7 * z)))
+              .py(Math.max(1.5, Math.round(2.5 * z)))
+              .rounded(Math.max(3, Math.round(4.5 * z)))
+              .bg("#1a1408eb")
+              .border(1)
+              .border_color(alpha(AMBER, 0.78))
+              .text_size(Math.max(8, Math.round(10.5 * z)))
+              .font_weight(700)
+              .text_color(AMBER)
+              .child(safeText(`⇄ ${intent.dragName}`))
+          )
+      );
+    }
+
+    // 4d. Mode 1 (`single_port`): Snug illuminated Bitwig port capsule hugging the jack + label!
+    if (intent?.kind === "single_port") {
+      const z = h.camera.zoom;
+      const col = sigColor(intent.port.kind);
+      const pillH = clamp(Math.round(22 * z), 16, 26);
+      const dotSz = clamp(Math.round(9 * z), 6, 11);
+      const lbl = safeText(intent.port.label || intent.port.id);
+      const lblW = Math.round(Math.min(110, Math.max(32, lbl.length * 8.4 * z)));
+      const pillW = dotSz + lblW + Math.round(22 * z);
+      const isIn = intent.side === "in";
+      const leftX = isIn
+        ? Math.round(intent.x - Math.round(10 * z))
+        : Math.round(intent.x - pillW + Math.round(10 * z));
+
+      // Subtle outer glow halo + snug rounded socket capsule
+      layers.push(
+        div()
+          .absolute()
+          .left(leftX - 2)
+          .top(Math.round(intent.y - pillH / 2) - 2)
+          .w(pillW + 4)
+          .h(pillH + 4)
+          .rounded(Math.max(5, Math.round(7 * z)))
+          .bg(alpha(col, 0.14))
+      );
+      layers.push(
+        h_flex()
+          .absolute()
+          .left(leftX)
+          .top(Math.round(intent.y - pillH / 2))
+          .w(pillW)
+          .h(pillH)
+          .px(Math.max(4, Math.round(6 * z)))
+          .gap(Math.max(3, Math.round(5 * z)))
+          .items_center()
+          .justify_center()
+          .rounded(Math.max(4, Math.round(6 * z)))
+          .bg(alpha("#091410", 0.92))
+          .border(1.5)
+          .border_color(col)
+          .when(isIn, el =>
+            el
+              .child(div().w(dotSz).h(dotSz).flex_none().rounded_full().bg(col).border(1).border_color(WHITE))
+              .child(div().flex_1().min_w(0).truncate().text_size(Math.max(8, Math.round(10.5 * z))).font_weight(700).text_color(WHITE).child(lbl))
+          )
+          .when(!isIn, el =>
+            el
+              .child(div().flex_1().min_w(0).truncate().text_size(Math.max(8, Math.round(10.5 * z))).font_weight(700).text_color(WHITE).child(lbl))
+              .child(div().w(dotSz).h(dotSz).flex_none().rounded_full().bg(col).border(1).border_color(WHITE))
+          )
+      );
+    }
+
+    // 4e. Mode 4 (`wire_splice`): Compact glowing rounded splice socket on the wire midpoint
     if (intent?.kind === "wire_splice" && intent.wireTarget) {
       const wt = intent.wireTarget;
-      const boxSz = 26;
+      const boxSz = 22;
+      layers.push(
+        div()
+          .absolute()
+          .left(Math.round(wt.x - boxSz / 2) - 3)
+          .top(Math.round(wt.y - boxSz / 2) - 3)
+          .w(boxSz + 6)
+          .h(boxSz + 6)
+          .rounded(8)
+          .bg(alpha(CYAN, 0.16))
+      );
       layers.push(
         div()
           .absolute()
@@ -1233,32 +1242,16 @@ export class OverlayView extends View {
           .w(boxSz)
           .h(boxSz)
           .rounded(6)
-          .bg(alpha(CYAN, 0.3))
-          .border(2)
-          .border_color(WHITE)
+          .bg("#091612f0")
+          .border(1.5)
+          .border_color(CYAN)
           .flex()
           .items_center()
           .justify_center()
-          .text_size(15)
+          .text_size(14)
           .font_weight(700)
           .text_color(WHITE)
           .child("+")
-      );
-      layers.push(
-        div()
-          .absolute()
-          .left(clamp(Math.round(wt.x - 120), 8, Math.max(8, w - 260)))
-          .top(Math.max(8, Math.round(wt.y - 44)))
-          .px(9)
-          .py(4)
-          .rounded(5)
-          .bg("#0a1510f2")
-          .border(1.5)
-          .border_color(CYAN)
-          .text_size(11.5)
-          .font_weight(700)
-          .text_color(WHITE)
-          .child(`⊕ Splice into ${safeText(wt.fromNode.name)} → ${safeText(wt.toNode.name)}`)
       );
     }
 

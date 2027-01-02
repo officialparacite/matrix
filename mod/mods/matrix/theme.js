@@ -3,20 +3,20 @@
 import { home, settings as hostSettings } from "herdr";
 
 export const BG = "#080d0a";
-export const CANVAS_BG = "#070b09";
+export const CANVAS_BG = "#060a08";
 export const HEADER_BG = "#0c1410";
 export const PANEL_BG = "#0e1712";
-export const CARD_BG = "#111b15";
-export const CARD_HEAD = "#16241c";
-export const CARD_SEL = "#1a3126";
+export const CARD_BG = "#0f1713";
+export const CARD_HEAD = "#131e18";
+export const CARD_SEL = "#15271e";
 export const RAISED = "#1b2c22";
 export const INPUT_BG = "#08100c";
 export const BORDER = "#22362b";
-export const BORDER_SUBTLE = "#17251d";
+export const BORDER_SUBTLE = "#16231c";
 export const BORDER_HI = "#448565";
-export const GRID_FINE = "#0d1611";
-export const GRID_MINOR = "#111d17";
-export const GRID_MAJOR = "#1b2e24";
+export const GRID_FINE = "#0a110d";
+export const GRID_MINOR = "#0d1611";
+export const GRID_MAJOR = "#14221b";
 
 export const FG = "#ddf7e5";
 export const MUTED = "#92b89d";
@@ -570,9 +570,10 @@ export function wireControlPoints(p0, p1, z = 1) {
   const adx = Math.abs(dx);
   const ady = Math.abs(p1.y - p0.y);
   if (dx >= 0) {
-    const bend = Math.max(adx * 0.5, Math.min(48 * z, adx * 0.85 + 10 * z));
+    const bend = Math.max(adx * 0.48, Math.min(54 * z, adx * 0.82 + 12 * z));
     const offsetMix = Math.min(1, ady / Math.max(8, 22 * z));
-    const sag = Math.min(adx * 0.08, 18 * z) * offsetMix;
+    const longSpanSag = adx > 90 * z ? Math.min((adx - 90 * z) * 0.045, 11 * z) : 0;
+    const sag = Math.max(Math.min(adx * 0.075, 16 * z) * offsetMix, longSpanSag);
     return {
       c1x: p0.x + bend,
       c1y: p0.y + sag,

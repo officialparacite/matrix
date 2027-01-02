@@ -4649,6 +4649,7 @@ export default class MatrixView extends View {
           allowSplice: true,
         });
         d.dropIntent = intent;
+        this.updateDragIntentHint(intent);
         d.dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
         d.wireTarget = intent.kind === "wire_splice" ? intent.wireTarget : null;
         d.highlight = null;
@@ -4665,6 +4666,7 @@ export default class MatrixView extends View {
         d.snapGx = null;
         d.snapGy = null;
         d.dropIntent = null;
+        this.updateDragIntentHint(null);
         d.dockTarget = null;
         d.highlight = null;
         d.wireTarget = null;
@@ -4693,6 +4695,7 @@ export default class MatrixView extends View {
       }
       if (d.moved && this.dragHoverCat) {
         d.dropIntent = null;
+        this.updateDragIntentHint(null);
         d.dockTarget = null;
         d.highlight = null;
         d.wireTarget = null;
@@ -4747,6 +4750,7 @@ export default class MatrixView extends View {
             allowSplice: isUnwired,
           });
           d.dropIntent = intent;
+          this.updateDragIntentHint(intent);
           d.dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
           d.wireTarget = intent.kind === "wire_splice" ? intent.wireTarget : null;
           d.highlight = null;
@@ -4823,6 +4827,45 @@ export default class MatrixView extends View {
     }
   }
 
+  updateDragIntentHint(intent) {
+    if (!intent || intent.kind === "empty_canvas") {
+      this.setGlobalHint("mx-drag-intent", "", "", false);
+      return;
+    }
+    if (intent.kind === "single_port") {
+      this.setGlobalHint(
+        "mx-drag-intent",
+        `Connect ${intent.dragName} → ${intent.targetNode?.name || ""} [${intent.port?.label || intent.port?.id || ""}]`,
+        "Release",
+        true
+      );
+    } else if (intent.kind === "module_edge" && intent.dockTarget) {
+      const dt = intent.dockTarget;
+      const wp = dt.wirePreview;
+      const txt = !dt.autoWire
+        ? `Dock ${dt.side} of ${dt.targetNode?.name || ""} (flush, no wire)`
+        : wp
+          ? `Insert ${dt.side} of ${dt.targetNode?.name || ""} · ${wp.outLabel} → ${wp.inLabel}`
+          : `Dock ${dt.side} of ${dt.targetNode?.name || ""}`;
+      this.setGlobalHint("mx-drag-intent", txt, "Shift = no wire", true);
+    } else if (intent.kind === "module_body") {
+      this.setGlobalHint(
+        "mx-drag-intent",
+        `Swap ${intent.targetNode?.name || ""} → ${intent.dragName} (preserves compatible wires)`,
+        "Release",
+        true
+      );
+    } else if (intent.kind === "wire_splice" && intent.wireTarget) {
+      const wt = intent.wireTarget;
+      this.setGlobalHint(
+        "mx-drag-intent",
+        `Splice ${intent.dragName} into ${wt.fromNode?.name || ""} → ${wt.toNode?.name || ""}`,
+        "Release",
+        true
+      );
+    }
+  }
+
   onStageWindowUp(_ev, cx) {
     const d = this.drag;
     if (!d) return;
@@ -4846,6 +4889,7 @@ export default class MatrixView extends View {
       }
     }
     this.drag = null;
+    this.updateDragIntentHint(null);
     if (d.kind === "scroll_tap" || d.kind === "scroll_insp_out" || d.kind === "scroll_pinned_wire") {
       this.hoveredScrollbar = null;
     }
@@ -5128,6 +5172,7 @@ export default class MatrixView extends View {
       Boolean(this.drag.livePositions) ||
       Boolean(this.drag.wireTarget);
     this.drag = null;
+    this.updateDragIntentHint(null);
     this.notifyOverlayOnly(cx);
     this.notifyRoot(cx);
     if (needCanvas) {

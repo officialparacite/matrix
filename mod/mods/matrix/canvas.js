@@ -214,15 +214,17 @@ export class CanvasView extends View {
     const selWires = h.sel.wireIds;
     const pulseT = h.pulsePhase || 0;
 
+    const baseStrokeW = Math.max(1.1, 2.8 * z);
+    const arrowSz = Math.max(2.6, 7.8 * z);
+
     const bgStrokes = new Map();
     const bgFills = new Map();
+    const bgCasingPb = PathBuilder.stroke(baseStrokeW + Math.max(2.0, 3.0 * z));
+    let hasBgCasing = false;
     const fgLayers = [];
     const adapterPills = [];
     const flushBridges = [];
     const pulseBeads = [];
-
-    const baseStrokeW = Math.max(1.1, 2.8 * z);
-    const arrowSz = Math.max(2.6, 7.8 * z);
 
     for (let i = 0; i < wires.length; i++) {
       const wire = wires[i];
@@ -291,11 +293,17 @@ export class CanvasView extends View {
         const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected ? WHITE : baseColor;
         const fgStrokeW = baseStrokeW + Math.max(0.6, 1.0 * z);
 
-        const halo = PathBuilder.stroke(Math.max(3.0, fgStrokeW * 2.6))
+        const casing = PathBuilder.stroke(fgStrokeW + Math.max(2.4, 3.4 * z))
           .move_to(p0.x, p0.y)
           .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
           .build();
-        if (halo) fgLayers.push(window.paint_path(halo, alpha(hiCol, isHovered || selected ? 0.36 : 0.22)).absolute().left(0).top(0).w(w).h(hPx));
+        if (casing) fgLayers.push(window.paint_path(casing, alpha("#030604", 0.82)).absolute().left(0).top(0).w(w).h(hPx));
+
+        const halo = PathBuilder.stroke(Math.max(3.0, fgStrokeW * 2.5))
+          .move_to(p0.x, p0.y)
+          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
+          .build();
+        if (halo) fgLayers.push(window.paint_path(halo, alpha(hiCol, isHovered || selected ? 0.28 : 0.18)).absolute().left(0).top(0).w(w).h(hPx));
 
         const corePb = PathBuilder.stroke(fgStrokeW);
         if (needsRun || ranEmpty) {
@@ -327,6 +335,10 @@ export class CanvasView extends View {
                     : 0.58;
         const color = alpha(baseColor, wireAlpha);
 
+        if (!isDimmed && !gatedWire && !needsRun && !ranEmpty) {
+          bgCasingPb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+          hasBgCasing = true;
+        }
         let sb = bgStrokes.get(color);
         if (!sb) {
           sb = PathBuilder.stroke(baseStrokeW);
@@ -396,6 +408,10 @@ export class CanvasView extends View {
       }
     }
 
+    if (hasBgCasing) {
+      const cPath = bgCasingPb.build();
+      if (cPath) out.push(window.paint_path(cPath, alpha("#030604", 0.78)).absolute().left(0).top(0).w(w).h(hPx));
+    }
     for (const [color, sb] of bgStrokes.entries()) {
       const path = sb.build();
       if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));

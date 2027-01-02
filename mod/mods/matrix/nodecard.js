@@ -285,49 +285,54 @@ export function renderUnifiedNodeCard({
           .child("Split")
       );
     }
+    const showHoverTools = isNodeHovered || selected;
     if (!isStartNode && !isOutNode && !isContainerNode && z >= 0.42) {
       const edOpen = Boolean(h.isNvimEditorOpenForNode?.(node.id));
-      headerRight.child(
-        div()
-          .id(`mx-card-edit-${node.id}`)
-          .px(Math.max(2, 5.5 * z))
-          .py(Math.max(0.5, 1.5 * z))
-          .rounded(Math.max(1.5, 4 * z))
-          .bg(edOpen ? alpha(CYAN, 0.28) : alpha(INPUT_BG, 0.9))
-          .border(Math.max(0.5, 1 * z))
-          .border_color(edOpen ? CYAN : BORDER_SUBTLE)
-          .text_size(tagFs)
-          .font_weight(700)
-          .text_color(edOpen ? WHITE : MUTED)
-          .cursor_pointer()
-          .on_mouse_down("left", (_ev, cx) => {
-            cx.stop_propagation();
-            h.openFloatingEditor(node, { tab: "bash" }, cx);
-          })
-          .child("✎")
-      );
+      if (showHoverTools || edOpen) {
+        headerRight.child(
+          div()
+            .id(`mx-card-edit-${node.id}`)
+            .px(Math.max(2, 5.5 * z))
+            .py(Math.max(0.5, 1.5 * z))
+            .rounded(Math.max(1.5, 4 * z))
+            .bg(edOpen ? alpha(CYAN, 0.28) : alpha(INPUT_BG, 0.78))
+            .border(Math.max(0.5, 1 * z))
+            .border_color(edOpen ? CYAN : alpha(BORDER, 0.8))
+            .text_size(tagFs)
+            .font_weight(700)
+            .text_color(edOpen ? WHITE : MUTED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_ev, cx) => {
+              cx.stop_propagation();
+              h.openFloatingEditor(node, { tab: "bash" }, cx);
+            })
+            .child("✎")
+        );
+      }
     }
     if (z >= 0.42) {
       const helpOpen = Boolean(h.isNvimEditorOpenForNode?.(node.id, "help"));
-      headerRight.child(
-        div()
-          .id(`mx-card-help-${node.id}`)
-          .px(Math.max(2, 5 * z))
-          .py(Math.max(0.5, 1.5 * z))
-          .rounded(Math.max(1.5, 4 * z))
-          .bg(helpOpen ? alpha(AMBER, 0.24) : alpha(INPUT_BG, 0.9))
-          .border(Math.max(0.5, 1 * z))
-          .border_color(helpOpen ? AMBER : BORDER_SUBTLE)
-          .text_size(tagFs)
-          .font_weight(700)
-          .text_color(helpOpen ? AMBER : MUTED)
-          .cursor_pointer()
-          .on_mouse_down("left", (_ev, cx) => {
-            cx.stop_propagation();
-            h.openFloatingEditor(node, { tab: "help" }, cx);
-          })
-          .child("?")
-      );
+      if (showHoverTools || helpOpen) {
+        headerRight.child(
+          div()
+            .id(`mx-card-help-${node.id}`)
+            .px(Math.max(2, 5 * z))
+            .py(Math.max(0.5, 1.5 * z))
+            .rounded(Math.max(1.5, 4 * z))
+            .bg(helpOpen ? alpha(AMBER, 0.24) : alpha(INPUT_BG, 0.78))
+            .border(Math.max(0.5, 1 * z))
+            .border_color(helpOpen ? AMBER : alpha(BORDER, 0.8))
+            .text_size(tagFs)
+            .font_weight(700)
+            .text_color(helpOpen ? AMBER : MUTED)
+            .cursor_pointer()
+            .on_mouse_down("left", (_ev, cx) => {
+              cx.stop_propagation();
+              h.openFloatingEditor(node, { tab: "help" }, cx);
+            })
+            .child("?")
+        );
+      }
     }
   } else {
     // Palette preview header actions: missing-bin `!`, edited/effect badge + quick-edit `✎` + delete `×`
@@ -377,6 +382,12 @@ export function renderUnifiedNodeCard({
   }
 
   const bpSz = Math.max(5, Math.round(9 * z));
+  const showBpDot = canBreakpoint && z >= 0.42 && (hasBreakpoint || isNodeHovered || selected);
+  const headerTintBg = isLifted
+    ? alpha(famCol, 0.14)
+    : isBypassed || isGated || isDragOrigin
+      ? alpha("#121a16", 0.65)
+      : alpha(famCol, selected ? 0.18 : 0.11);
   const header = h_flex()
     .w_full()
     .h(headerH)
@@ -385,8 +396,9 @@ export function renderUnifiedNodeCard({
     .gap(Math.max(2, 6 * z))
     .items_center()
     .justify_between()
+    .bg(headerTintBg)
     .border_b(Math.max(0.5, 1 * z))
-    .border_color(isBypassed || isGated ? BORDER_SUBTLE : selected ? alpha(famCol, 0.65) : alpha(famCol, 0.25))
+    .border_color(isBypassed || isGated ? BORDER_SUBTLE : selected ? alpha(famCol, 0.5) : alpha(famCol, 0.22))
     .child(
       h_flex()
         .items_center()
@@ -394,7 +406,7 @@ export function renderUnifiedNodeCard({
         .flex_1()
         .min_w(0)
         .overflow_hidden()
-        .when(canBreakpoint && z >= 0.42, el =>
+        .when(showBpDot, el =>
           el.child(
             div()
               .id(`mx-bp-${node.id}`)
@@ -419,8 +431,18 @@ export function renderUnifiedNodeCard({
                   .rounded_full()
                   .bg(hasBreakpoint ? RED : "#00000000")
                   .border(Math.max(1, Math.round(1.3 * z)))
-                  .border_color(hasBreakpoint ? WHITE : alpha(MUTED, 0.35))
+                  .border_color(hasBreakpoint ? WHITE : alpha(MUTED, 0.42))
               )
+          )
+        )
+        .when(!showBpDot && !isLifted && z >= 0.42, el =>
+          el.child(
+            div()
+              .w(Math.max(4, Math.round(6 * z)))
+              .h(Math.max(4, Math.round(6 * z)))
+              .flex_none()
+              .rounded_full()
+              .bg(isBypassed || isGated ? DIM : alpha(famCol, 0.9))
           )
         )
         .child(
@@ -664,71 +686,73 @@ export function renderUnifiedNodeCard({
       )
     );
 
-  const cardBg = isLifted || isResizing
-    ? (isBypassed ? "#141a17" : "#1f392c")
-    : isDragOrigin
-      ? "#0a100d"
-      : selected
-      ? (isBypassed ? "#151b18" : CARD_SEL)
-      : isBypassed
-        ? MUTE_BG
-        : isGated
-          ? "#0b100e"
-          : isUnrouted
-            ? "#0d1410"
-            : isContainerNode
-              ? "#091310"
-              : isStartNode
-                ? "#0b1913"
-                : isDetachedOut
-                  ? "#151209"
-                  : isOutNode
-                    ? "#09171a"
-                : isTapNode
-                  ? "#09130e"
-                  : node.is_frame
-                    ? alpha("#151123", 0.96)
-                    : CARD_BG;
+  const cardBg = isLifted
+    ? alpha(CARD_BG, 0.72)
+    : isResizing
+      ? "#15261e"
+      : isDragOrigin
+        ? alpha("#080e0b", 0.78)
+        : selected
+          ? (isBypassed ? "#141b17" : CARD_SEL)
+          : isBypassed
+            ? MUTE_BG
+            : isGated
+              ? "#0a0f0d"
+              : isUnrouted
+                ? "#0c130f"
+                : isContainerNode
+                  ? "#091310"
+                  : isStartNode
+                    ? "#0a1611"
+                    : isDetachedOut
+                      ? "#141109"
+                      : isOutNode
+                        ? "#091518"
+                        : isTapNode
+                          ? "#09120e"
+                          : node.is_frame
+                            ? alpha("#151123", 0.96)
+                            : CARD_BG;
 
-  const cardBorderCol = isLifted || isResizing
-    ? WHITE
-    : isDragOrigin
-      ? alpha(CYAN, 0.35)
-      : debugState === "paused_bp"
-      ? RED
-      : debugState === "waiting_pty"
-        ? VIOLET
-        : debugState === "next"
-          ? CYAN
-          : isSoloed
-            ? CYAN
-            : isPushed
-              ? AMBER
-              : selected
-                ? WHITE
-                : hasMissingBin
-                  ? alpha(RED, 0.9)
-                  : isBypassed
-                    ? MUTE_BORDER
-                    : isGated
-                      ? "#2f3d36"
-                      : isUnrouted
-                        ? "#283a31"
-                        : isContainerNode
-                          ? alpha(CYAN, 0.92)
-                          : isStartNode
-                            ? alpha(GREEN, 0.9)
-                            : isDetachedOut
-                              ? alpha(AMBER, 0.78)
-                              : isOutNode
-                                ? alpha(CYAN, 0.94)
-                                : node.effect === "changes"
-                                  ? alpha(ORANGE, 0.94)
-                                  : isTapNode
-                                    ? alpha(CYAN, 0.9)
-                                    : node.is_frame
-                                      ? alpha(VIOLET, 0.88)
-                                      : alpha(famCol, 0.86);
+  // Bitwig hardware restraint: calm dark matte border at rest, lighting up crisply on
+  // hover / selection / error / breakpoint / active step / drag ghost!
+  const cardBorderCol = isLifted
+    ? alpha(CYAN, 0.78)
+    : isResizing
+      ? alpha(CYAN, 0.9)
+      : isDragOrigin
+        ? alpha(BORDER_HI, 0.32)
+        : debugState === "paused_bp"
+          ? RED
+          : debugState === "waiting_pty"
+            ? VIOLET
+            : debugState === "next"
+              ? CYAN
+              : isSoloed
+                ? CYAN
+                : isPushed
+                  ? AMBER
+                  : selected
+                    ? alpha(WHITE, 0.9)
+                    : hasError || hasMissingBin
+                      ? alpha(RED, 0.85)
+                      : hasWarning
+                        ? alpha(AMBER, 0.72)
+                        : isNodeHovered
+                          ? alpha(famCol, 0.75)
+                          : isBypassed
+                            ? MUTE_BORDER
+                            : isGated
+                              ? "#222e28"
+                              : isUnrouted
+                                ? "#1d2b24"
+                                : isContainerNode || isStartNode || isOutNode
+                                  ? alpha(famCol, 0.48)
+                                  : node.effect === "changes"
+                                    ? alpha(ORANGE, 0.52)
+                                    : isTapNode
+                                      ? alpha(CYAN, 0.42)
+                                      : alpha(famCol, 0.3);
 
   const innerCol = v_flex()
     .size_full()
