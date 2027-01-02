@@ -8,8 +8,8 @@ import { h_flex, v_flex, Input, ScrollHandle, Scrollbar } from "gpui-base";
 import { inspectorControlMethods } from "./inspector-controls.js";
 import { inspectorOverviewMethods } from "./inspector-overview.js";
 import {
-  PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
-  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, VIOLET, PINK,
+  PANEL_BG, CARD_BG, INPUT_BG, BORDER, BORDER_SUBTLE,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, VIOLET,
   EFFECT_META, sigColor, familyColor, alpha, clamp, evalVisibleWhen, formatBytes, safeText, truncate,
 } from "./theme.js";
 
@@ -18,6 +18,10 @@ export class InspectorView extends View {
     this.host = p.host;
     this.scroller = ScrollHandle.new();
     this.seenScrollSeq = -1;
+    this.host?.registerChildCleanup?.(() => {
+      try { this.scroller?.release(); } catch (_) {}
+      this.scroller = null;
+    });
   }
 
   close() {

@@ -44,9 +44,16 @@ fn main() {
     }
 }
 
+type ParsedFlags = (HashMap<String, String>, Vec<String>, Vec<String>);
+
 /// Token-stepping flag parser so values matching flag names (e.g. `--query --cmd`)
-/// are never misinterpreted as flags.
-fn parse_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> (HashMap<String, String>, Vec<String>, Vec<String>) {
+/// are never misinterpreted as flags, rejecting missing flag values and unknown `--flag` typos.
+fn parse_flags(
+    args: &[String],
+    value_flags: &[&str],
+    bool_flags: &[&str],
+    allow_positional: bool,
+) -> Result<ParsedFlags, String> {
     let mut vals = HashMap::new();
     let mut bools = Vec::new();
     let mut pos = Vec::new();
@@ -65,19 +72,25 @@ fn parse_flags(args: &[String], value_flags: &[&str], bool_flags: &[&str]) -> (H
                 i += 2;
                 continue;
             }
+            return Err(format!("flag '{a}' requires a value"));
         } else if !after_eoo && bool_flags.contains(&a) {
             bools.push(a.to_string());
             i += 1;
             continue;
+        } else if !after_eoo && a.starts_with("--") {
+            return Err(format!("unknown flag '{a}'"));
+        }
+        if !allow_positional {
+            return Err(format!("unexpected argument '{a}'"));
         }
         pos.push(args[i].clone());
         i += 1;
     }
-    (vals, bools, pos)
+    Ok((vals, bools, pos))
 }
 
 fn run_cmd(args: &[String]) -> Result<String, String> {
-    let (flags, _, _) = parse_flags(args, &["--session", "--json", "--json-file"], &[]);
+    let (flags, _, _) = parse_flags(args, &["--session", "--json", "--json-file"], &[], false)?;
     let sid = flags
         .get("--session")
         .cloned()
@@ -100,7 +113,7 @@ fn run_cmd(args: &[String]) -> Result<String, String> {
 }
 
 fn run_open(args: &[String]) -> Result<String, String> {
-    let (_, bools, pos) = parse_flags(args, &[], &["--collapsed"]);
+    let (_, bools, pos) = parse_flags(args, &[], &["--collapsed"], true)?;
     let file = pos
         .into_iter()
         .next()
@@ -146,93 +159,58 @@ fn run_open(args: &[String]) -> Result<String, String> {
             g
         }
     };
-    let sess = SessionData {
-        session_id: format!("open-{}", std::process::id()),
-        mode: SessionMode::File,
+    let mut sess = SessionData::new(
+        format!("open-{}", std::process::id()),
+        SessionMode::File,
         title,
-        orig_cwd: cwd.clone(),
         cwd,
-        origin_cmd: None,
-        file: Some(file),
-        spool_path: None,
-        edited_stage: false,
-        pinned_node_id: None,
-        rev: 1,
-        data_rev: 1,
         graph,
-        undo: Vec::new(),
-        redo: Vec::new(),
-        undo_pins: Vec::new(),
-        redo_pins: Vec::new(),
-        scratch: None,
-        last_run: None,
-        subgrid_stack: Vec::new(),
-        debug: None,
-        view_cache: None,
-    };
+    );
+    sess.file = Some(file);
     let view = build_view(&sess, &reg, problems);
     serde_json::to_string(&view).map_err(|e| e.to_string())
 }
 
 fn run_parse_line(args: &[String]) -> Result<String, String> {
-    let (flags, _, pos) = parse_flags(args, &["--cwd"], &[]);
+    let (flags, _, pos) = parse_flags(args, &["--cwd"], &[], true)?;
     let cwd = flags.get("--cwd").cloned().unwrap_or_else(|| ".".to_string());
     let text = pos.join(" ");
     let reg = NodeRegistry::load(Some(&cwd));
     let graph = parse_bash_to_graph(&text, &reg, false)?;
-    let sess = SessionData {
-        session_id: "parse".into(),
-        mode: SessionMode::Scratch,
-        title: "preview".into(),
-        orig_cwd: cwd.clone(),
-        cwd,
-        origin_cmd: None,
-        file: None,
-        spool_path: None,
-        edited_stage: false,
-        pinned_node_id: None,
-        rev: 1,
-        data_rev: 1,
-        graph,
-        undo: Vec::new(),
-        redo: Vec::new(),
-        undo_pins: Vec::new(),
-        redo_pins: Vec::new(),
-        scratch: None,
-        last_run: None,
-        subgrid_stack: Vec::new(),
-        debug: None,
-        view_cache: None,
-    };
+    let sess = SessionData::new("parse".into(), SessionMode::Scratch, "preview".into(), cwd, graph);
     let view = build_view(&sess, &reg, Vec::new());
     serde_json::to_string(&view).map_err(|e| e.to_string())
 }
 
 fn run_nodes(args: &[String]) -> Result<String, String> {
-    let (flags, _, _) = parse_flags(args, &["--cwd"], &[]);
+    let (flags, _, _) = parse_flags(args, &["--cwd"], &[], false)?;
     let cwd = flags.get("--cwd").map(|s| s.as_str());
     let reg = NodeRegistry::load(cwd);
     serde_json::to_string(&reg.to_palette_views()).map_err(|e| e.to_string())
 }
 
 fn run_flags(args: &[String]) -> Result<String, String> {
-    let (flags, _, _) = parse_flags(args, &["--query", "--subcmd", "--cmd", "--node-type"], &[]);
+    let (flags, _, _) = parse_flags(args, &["--query", "--subcmd", "--cmd", "--node-type", "--cwd"], &[], false)?;
     let query = flags.get("--query").cloned().unwrap_or_default();
     let subcmd = flags.get("--subcmd").map(|s| s.as_str());
+    let cwd = flags.get("--cwd").map(|s| s.as_str());
     let bin = if let Some(b) = flags.get("--cmd") {
         b.clone()
     } else if let Some(nt) = flags.get("--node-type") {
-        let reg = NodeRegistry::load(None);
-        reg.primary_binary(nt).unwrap_or_default()
+        let reg = NodeRegistry::load(cwd);
+        let Some(b) = reg.primary_binary(nt) else {
+            return Ok("[]".to_string());
+        };
+        b
     } else {
-        return Err("usage: matrix-core flags (--node-type TYPE | --cmd BIN) [--subcmd S] [--query Q]".into());
+        return Err("usage: matrix-core flags (--node-type TYPE | --cmd BIN) [--cwd DIR] [--subcmd S] [--query Q]".into());
     };
     let hints = suggest_cli_flags(&bin, subcmd, &query);
     serde_json::to_string(&hints).map_err(|e| e.to_string())
 }
 
 fn run_paths(args: &[String]) -> Result<String, String> {
-    let (flags, _, _) = parse_flags(args, &["--cwd", "--query", "--limit"], &[]);
+    let (flags, _, _) = parse_flags(args, &["--cwd", "--query", "--limit"], &[], false)?;
     let cwd = flags.get("--cwd").cloned().unwrap_or_else(|| ".".to_string());
     let query = flags.get("--query").cloned().unwrap_or_default();
     let limit = flags

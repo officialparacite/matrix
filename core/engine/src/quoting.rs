@@ -15,7 +15,7 @@ fn is_control_char(c: char) -> bool {
 }
 
 /// Returns true if `s` contains any ASCII/C1 control char or Unicode line separator.
-pub fn has_control_chars(s: &str) -> bool {
+pub(crate) fn has_control_chars(s: &str) -> bool {
     s.chars().any(is_control_char)
 }
 
@@ -116,12 +116,12 @@ fn quote_glob_component(part: &str, out: &mut String) {
 }
 
 /// True when an argument starts with `-` and needs `--` before it.
-pub fn needs_end_of_options(s: &str) -> bool {
+pub(crate) fn needs_end_of_options(s: &str) -> bool {
     s.starts_with('-')
 }
 
 /// True when `s` is a valid bash identifier (`[A-Za-z_][A-Za-z0-9_]*`).
-pub fn is_valid_ident(s: &str) -> bool {
+pub(crate) fn is_valid_ident(s: &str) -> bool {
     let mut chars = s.chars();
     match chars.next() {
         Some(c) if c.is_ascii_alphabetic() || c == '_' => {
@@ -132,7 +132,7 @@ pub fn is_valid_ident(s: &str) -> bool {
 }
 
 /// Sanitize a script/node filename stem to safe ASCII `[a-z0-9_-]`.
-pub fn sanitize_slug(s: &str, fallback: &str) -> String {
+pub(crate) fn sanitize_slug(s: &str, fallback: &str) -> String {
     let mut out = String::new();
     for ch in s.chars() {
         let low = ch.to_ascii_lowercase();
@@ -156,7 +156,7 @@ pub fn sanitize_slug(s: &str, fallback: &str) -> String {
 /// Sanitize a session ID into a collision-resistant filename stem `[a-z0-9_-]`.
 /// Appends a deterministic 8-hex FNV-1a suffix whenever `session_id` was normalized or truncated
 /// so distinct long/punctuated session IDs never collide on `.json`/`.lock` files.
-pub fn sanitize_session_stem(session_id: &str) -> String {
+pub(crate) fn sanitize_session_stem(session_id: &str) -> String {
     let base = sanitize_slug(session_id, "default");
     if base == session_id && session_id.len() <= 40 {
         return base;
@@ -170,10 +170,10 @@ pub fn sanitize_session_stem(session_id: &str) -> String {
     format!("{prefix}-{hash:08x}")
 }
 
-/// Raw quote-aware POSIX/Bash tokenizer returning **unquoted** argument strings.
+/// Raw quote-aware POSIX/Bash tokenizer returning `(unquoted_token, was_quoted)` pairs.
 /// Handles single quotes, double quotes, and backslash escapes; allows `\t` as whitespace;
 /// rejects other control chars, unclosed quotes, >32 tokens, and unquoted shell operators.
-pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_shell_tokens_quoted(raw: &str) -> Result<Vec<(String, bool)>, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(Vec::new());
@@ -184,7 +184,7 @@ pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
     let chars: Vec<char> = s.chars().collect();
     let len = chars.len();
     let mut i = 0;
-    let mut tokens: Vec<String> = Vec::new();
+    let mut tokens: Vec<(String, bool)> = Vec::new();
     while i < len {
         while i < len && chars[i].is_whitespace() {
             i += 1;
@@ -194,11 +194,13 @@ pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
         }
         let mut tok = String::new();
         let mut had_token = false;
+        let mut was_quoted = false;
         while i < len && !chars[i].is_whitespace() {
             let ch = chars[i];
             match ch {
                 '\'' => {
                     had_token = true;
+                    was_quoted = true;
                     i += 1;
                     let mut closed = false;
                     while i < len {
@@ -216,6 +218,7 @@ pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
                 }
                 '"' => {
                     had_token = true;
+                    was_quoted = true;
                     i += 1;
                     let mut closed = false;
                     while i < len {
@@ -237,6 +240,7 @@ pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
                 }
                 '\\' => {
                     had_token = true;
+                    was_quoted = true;
                     if i + 1 < len {
                         tok.push(chars[i + 1]);
                         i += 2;
@@ -261,15 +265,23 @@ pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
             if tokens.len() >= 32 {
                 return Err("too many tokens (max 32)".into());
             }
-            tokens.push(tok);
+            tokens.push((tok, was_quoted));
         }
     }
     Ok(tokens)
 }
 
+/// Raw quote-aware POSIX/Bash tokenizer returning **unquoted** argument strings.
+pub(crate) fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
+    Ok(split_shell_tokens_quoted(raw)?
+        .into_iter()
+        .map(|(t, _)| t)
+        .collect())
+}
+
 /// Quote-safe POSIX/Bash splitter for per-node `extra_flags` (e.g. `-n --format="%H %s" -C 3`).
 /// Returns shell-quoted tokens ready for direct bash emission.
-pub fn split_extra_flags(raw: &str) -> Result<Vec<String>, String> {
+pub(crate) fn split_extra_flags(raw: &str) -> Result<Vec<String>, String> {
     let raw_toks = split_shell_tokens(raw)?;
     Ok(raw_toks
         .into_iter()
@@ -355,8 +367,14 @@ fn walk_glob_matches(pattern: &str, cwd: &str) -> Option<Vec<String>> {
             parts.join("/")
         };
         if let Some(ref home) = tilde_home {
-            if let Some(rest) = joined.strip_prefix(home.as_str()) {
-                return format!("~{rest}");
+            let h_clean = home.trim_end_matches('/');
+            if let Some(rest) = joined.strip_prefix(h_clean) {
+                if rest.is_empty() {
+                    return "~".to_string();
+                }
+                if rest.starts_with('/') {
+                    return format!("~{rest}");
+                }
             }
         }
         joined
@@ -418,7 +436,7 @@ fn walk_glob_matches(pattern: &str, cwd: &str) -> Option<Vec<String>> {
 }
 
 /// Safe read-only glob expansion lister (bounded, deterministic sorted order, never runs shell).
-pub fn list_glob_matches(pattern: &str, cwd: &str, max_items: usize) -> Vec<String> {
+pub(crate) fn list_glob_matches(pattern: &str, cwd: &str, max_items: usize) -> Vec<String> {
     let mut matched = walk_glob_matches(pattern, cwd).unwrap_or_default();
     matched.truncate(max_items);
     matched
@@ -565,7 +583,7 @@ fn is_subseq(needle: &str, hay: &str) -> bool {
 
 /// Simple safe glob expansion counter (never runs shell / `$(...)`) for Read/For-each badges.
 /// Handles `dir/*.ext`, `src/*/*.rs`, `[0-9]*.log`, or single existing file paths.
-pub fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {
+pub(crate) fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {
     walk_glob_matches(pattern, cwd).map(|m| m.len())
 }
 
@@ -598,68 +616,75 @@ fn match_char_class(class: &[char], ch: char) -> bool {
     if neg { !matched } else { matched }
 }
 
+/// Iterative O(N*M) glob matcher supporting `*`, `?`, and `[...]` classes with zero recursion
+/// (immune to exponential backtracking ReDoS on patterns like `*a*a*a*a*a*b`).
 fn wildcard_match(pat: &str, text: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
-    wildcard_match_rec(&p, &t)
-}
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti: usize = 0;
 
-fn wildcard_match_rec(p: &[char], t: &[char]) -> bool {
-    let (mut pi, mut ti) = (0, 0);
-    while pi < p.len() {
-        match p[pi] {
-            '*' => {
-                while pi < p.len() && p[pi] == '*' {
-                    pi += 1;
-                }
-                if pi == p.len() {
-                    return true;
-                }
-                for k in ti..=t.len() {
-                    if wildcard_match_rec(&p[pi..], &t[k..]) {
-                        return true;
+    while ti < t.len() {
+        if pi < p.len() {
+            match p[pi] {
+                '*' => {
+                    while pi < p.len() && p[pi] == '*' {
+                        pi += 1;
                     }
+                    star_pi = Some(pi);
+                    star_ti = ti;
+                    continue;
                 }
-                return false;
-            }
-            '?' => {
-                if ti >= t.len() {
-                    return false;
+                '?' => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
                 }
-                pi += 1;
-                ti += 1;
-            }
-            '[' => {
-                if ti >= t.len() {
-                    return false;
-                }
-                if let Some(rel) = p[pi + 1..].iter().position(|&c| c == ']') {
-                    let cls = &p[pi + 1..pi + 1 + rel];
-                    if !cls.is_empty() {
-                        if !match_char_class(cls, t[ti]) {
+                '[' => {
+                    if let Some(rel) = p[pi + 1..].iter().position(|&c| c == ']') {
+                        let cls = &p[pi + 1..pi + 1 + rel];
+                        if !cls.is_empty() {
+                            if match_char_class(cls, t[ti]) {
+                                pi += rel + 2;
+                                ti += 1;
+                                continue;
+                            }
+                            if let Some(sp) = star_pi {
+                                star_ti += 1;
+                                ti = star_ti;
+                                pi = sp;
+                                continue;
+                            }
                             return false;
                         }
-                        pi += rel + 2;
+                    }
+                    if t[ti] == '[' {
+                        pi += 1;
                         ti += 1;
                         continue;
                     }
                 }
-                if t[ti] != '[' {
-                    return false;
+                c if c == t[ti] => {
+                    pi += 1;
+                    ti += 1;
+                    continue;
                 }
-                pi += 1;
-                ti += 1;
-            }
-            c => {
-                if ti >= t.len() || t[ti] != c {
-                    return false;
-                }
-                pi += 1;
-                ti += 1;
+                _ => {}
             }
         }
+        if let Some(sp) = star_pi {
+            star_ti += 1;
+            ti = star_ti;
+            pi = sp;
+        } else {
+            return false;
+        }
     }
-    ti == t.len()
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 #[cfg(test)]

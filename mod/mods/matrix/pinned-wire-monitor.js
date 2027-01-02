@@ -79,8 +79,8 @@ export function renderPinnedWireMonitors(h, w, hPx) {
         const copiedFresh = Boolean(st.copiedAt && Date.now() - st.copiedAt < 1200);
         const isMax = Boolean(st.maximized);
 
-        const monW = isMax ? Math.max(260, w - 36) : clamp(Math.round(st.w || 430), 340, Math.max(340, Math.min(1200, w - 16)));
-        const monH = isMax ? Math.max(220, hPx - 36) : clamp(Math.round(st.h || 290), 210, Math.max(210, Math.min(820, hPx - 16)));
+        const monW = isMax ? Math.max(260, w - 36) : clamp(Math.round(st.w || 430), 340, Math.round(Math.max(1200, w - 16)));
+        const monH = isMax ? Math.max(220, hPx - 36) : clamp(Math.round(st.h || 290), 210, Math.round(Math.max(820, hPx - 16)));
         const mx = isMax ? 18 : Math.round((st.wx ?? 0) * z + h.camera.panX);
         const my = isMax ? 18 : Math.round((st.wy ?? 0) * z + h.camera.panY);
 
@@ -129,7 +129,7 @@ export function renderPinnedWireMonitors(h, w, hPx) {
           }
         }
 
-        const searchMeta = h.computePinnedWireSearch(fullLines, st.query, filterOn);
+        const searchMeta = h.computePinnedWireSearch(fullLines, st.query, filterOn, st);
         const qClean = searchMeta.query;
         const qLower = qClean.toLowerCase();
         const matchCount = searchMeta.matchLineIndices.length;
@@ -454,7 +454,7 @@ export function renderPinnedWireMonitors(h, w, hPx) {
                           copiedFresh ? "Copied" : "Copy",
                           copiedFresh,
                           copiedFresh ? GREEN : MUTED,
-                          (_e, cx) => h.copyLinesToClipboard(displayRows.map(r => r.text), stamp => { st.copiedAt = stamp; }, cx)
+                          (_e, cx) => h.copyLinesToClipboard(displayRows.map(r => r.text), stamp => { st.copiedAt = stamp; }, cx, `pwire:${wid}`)
                         )
                       )
                       .child(

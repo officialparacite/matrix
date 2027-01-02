@@ -56,7 +56,6 @@ export const dragControllerMethods = {
       this.notifyOverlayOnly(cx);
       return;
     }
-    this.pathSuggestions = [];
     const nodeId = ed.nodeId;
     const field = ed.field;
     this.textEdit = null;
@@ -452,10 +451,14 @@ export const dragControllerMethods = {
       autoWire: !suppressWire,
       allowSplice: isUnwired,
     });
+    const prevWireId = d.wireTarget?.wire?.id ?? null;
     d.dropIntent = intent;
     d.dockTarget = intent.kind === "module_edge" ? intent.dockTarget : null;
     d.wireTarget = intent.kind === "wire_splice" ? intent.wireTarget : null;
     this.updateDragIntentHint(intent);
+    if ((d.wireTarget?.wire?.id ?? null) !== prevWireId) {
+      try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
     this.notifyOverlayOnly(cx);
   },
 
@@ -1209,7 +1212,8 @@ export const dragControllerMethods = {
   onStageWindowMove(ev, cx) {
     const d = this.drag;
     if (!d) return;
-    if (ev?.pressed_button !== "left" && ev?.pressed_button !== "middle" && ev?.pressed_button !== "right") {
+    const expectedBtn = d.button || "left";
+    if (ev?.pressed_button !== expectedBtn) {
       this.cancelDrag(cx);
       return;
     }
@@ -1256,8 +1260,8 @@ export const dragControllerMethods = {
       if (st) {
         const cw = Math.max(420, this.canvasSize.w || 960);
         const ch = Math.max(280, this.canvasSize.h || 520);
-        const maxW = Math.max(1200, cw - 16);
-        const maxH = Math.max(820, ch - 16);
+        const maxW = Math.round(Math.max(1200, cw - 16));
+        const maxH = Math.round(Math.max(820, ch - 16));
         if (d.edge === "r" || d.edge === "br") {
           st.w = clamp(Math.round(d.origW + wdx), 340, maxW);
         }
@@ -1755,6 +1759,11 @@ export const dragControllerMethods = {
 
     if (d.kind === "palette") {
       if (d.moved && dropCat) {
+        const cats = this.graph?.palette || [];
+        const srcCat = cats.find(c => c.id === d.paletteNode?.family);
+        if (dropCat.locked || srcCat?.locked || dropCat.id === d.paletteNode?.family) {
+          return;
+        }
         this.dispatchCmd({
           op: "move_node_to_category",
           node_type: d.paletteNode.node_type,
@@ -1843,6 +1852,7 @@ export const dragControllerMethods = {
     if (d.kind === "node") {
       if (!d.moved) return;
       if (dropCat && (!d.draggedNodes || d.draggedNodes.length <= 1)) {
+        if (dropCat.locked) return;
         this.dispatchCmd({
           op: "copy_node_to_category",
           node_id: d.node.id,
@@ -1955,12 +1965,17 @@ export const dragControllerMethods = {
       this.dragHoverCat = null;
       try { if (this.palette) cx.notify(this.palette); } catch (_) {}
     }
+    const kind = this.drag.kind;
+    const clearedScrollbar = kind === "scroll_tap" || kind === "scroll_insp_out";
+    if (clearedScrollbar) this.hoveredScrollbar = null;
     const needCanvas =
-      this.drag.kind === "unplug" ||
-      this.drag.kind === "pan" ||
-      this.drag.kind === "wire" ||
-      this.drag.kind === "knife" ||
-      this.drag.kind === "node" ||
+      kind === "unplug" ||
+      kind === "pan" ||
+      kind === "wire" ||
+      kind === "knife" ||
+      kind === "node" ||
+      kind === "resize_node" ||
+      kind === "scroll_tap" ||
       Boolean(this.drag.livePositions) ||
       Boolean(this.drag.wireTarget);
     this.drag = null;
@@ -1969,6 +1984,9 @@ export const dragControllerMethods = {
     this.notifyRoot(cx);
     if (needCanvas) {
       try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+    }
+    if (kind === "scroll_insp_out") {
+      try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
     }
   },
 

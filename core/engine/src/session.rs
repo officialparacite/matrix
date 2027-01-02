@@ -3,7 +3,7 @@
 //! Hard-bounded (max 32 sessions, max 32 scratch scripts, automatic >24h stale sweep).
 use crate::graph::GraphState;
 use crate::protocol::{EffectReceipt, InteractiveStepSpec, NodeScope, RunResult, ScratchInfo, SessionMode};
-use crate::quoting::{sanitize_session_stem, sanitize_slug};
+use crate::quoting::sanitize_session_stem;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io::Write;
@@ -18,7 +18,32 @@ pub const MAX_SUBGRID_DEPTH: usize = 8;
 pub const MAX_SESSIONS: usize = 32;
 pub const MAX_SCRATCH_FILES: usize = 32;
 const STALE_AGE: Duration = Duration::from_secs(24 * 3600);
+const STALE_TMP_AGE: Duration = Duration::from_secs(3600);
 static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(test)]
+std::thread_local! {
+    static TEST_RUNTIME_DIR: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub(crate) fn swap_test_runtime_dir(next: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_RUNTIME_DIR.with(|c| {
+        let mut r = c.borrow_mut();
+        std::mem::replace(&mut *r, next)
+    })
+}
+
+/// Atomic undo/redo snapshot tying graph state, pinned node, and container spool path together
+/// so sub-grid transitions and `SplitScript` never desynchronize undo stacks.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UndoSnapshot {
+    pub graph: GraphState,
+    #[serde(default)]
+    pub pinned_node_id: Option<u32>,
+    #[serde(default)]
+    pub spool_path: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionViewCache {
@@ -36,9 +61,9 @@ pub struct SessionViewCache {
 pub struct SubGridFrame {
     pub parent_graph: GraphState,
     #[serde(default)]
-    pub parent_undo: Vec<GraphState>,
+    pub parent_undo: Vec<UndoSnapshot>,
     #[serde(default)]
-    pub parent_redo: Vec<GraphState>,
+    pub parent_redo: Vec<UndoSnapshot>,
     pub parent_node_id: u32,
     pub parent_node_type: String,
     pub label: String,
@@ -93,13 +118,9 @@ pub struct SessionData {
     pub data_rev: u64,
     pub graph: GraphState,
     #[serde(default)]
-    pub undo: Vec<GraphState>,
+    pub undo: Vec<UndoSnapshot>,
     #[serde(default)]
-    pub redo: Vec<GraphState>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub undo_pins: Vec<Option<u32>>,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub redo_pins: Vec<Option<u32>>,
+    pub redo: Vec<UndoSnapshot>,
     #[serde(default)]
     pub scratch: Option<ScratchInfo>,
     #[serde(default)]
@@ -113,17 +134,52 @@ pub struct SessionData {
 }
 
 impl SessionData {
+    pub fn new(
+        session_id: String,
+        mode: SessionMode,
+        title: String,
+        cwd: String,
+        graph: GraphState,
+    ) -> Self {
+        Self {
+            session_id,
+            mode,
+            title,
+            orig_cwd: cwd.clone(),
+            cwd,
+            origin_cmd: None,
+            file: None,
+            spool_path: None,
+            edited_stage: false,
+            pinned_node_id: None,
+            rev: 1,
+            data_rev: 1,
+            graph,
+            undo: Vec::new(),
+            redo: Vec::new(),
+            scratch: None,
+            last_run: None,
+            subgrid_stack: Vec::new(),
+            debug: None,
+            view_cache: None,
+        }
+    }
+
+    pub fn snapshot(&self) -> UndoSnapshot {
+        UndoSnapshot {
+            graph: self.graph.clone(),
+            pinned_node_id: self.pinned_node_id,
+            spool_path: self.spool_path.clone(),
+        }
+    }
+
     pub fn push_undo(&mut self) {
-        self.undo.push(self.graph.clone());
-        self.undo_pins.push(self.pinned_node_id);
+        self.undo.push(self.snapshot());
         if self.undo.len() > MAX_UNDO {
             let excess = self.undo.len() - MAX_UNDO;
             self.undo.drain(0..excess);
-            let pin_excess = excess.min(self.undo_pins.len());
-            self.undo_pins.drain(0..pin_excess);
         }
         self.redo.clear();
-        self.redo_pins.clear();
     }
 
     pub fn clear_debug(&mut self) {
@@ -146,7 +202,7 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
             .mode(mode)
             .open(&tmp)?;
         f.write_all(bytes)?;
-        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+        f.set_permissions(std::fs::Permissions::from_mode(mode))?;
         Ok(())
     })();
     if let Err(e) = write_res {
@@ -161,6 +217,10 @@ pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), 
 }
 
 fn runtime_root() -> PathBuf {
+    #[cfg(test)]
+    if let Some(td) = TEST_RUNTIME_DIR.with(|c| c.borrow().clone()) {
+        return td;
+    }
     if let Ok(xdg) = std::env::var("XDG_RUNTIME_DIR") {
         if !xdg.is_empty() {
             return PathBuf::from(xdg);
@@ -177,17 +237,39 @@ pub fn scratch_dir() -> PathBuf {
     runtime_root().join("matrix-scratch")
 }
 
+fn verify_private_dir_node(dir: &Path) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(dir)
+        .map_err(|e| format!("stat runtime dir {} failed: {e}", dir.display()))?;
+    if meta.file_type().is_symlink() || !meta.is_dir() {
+        return Err(format!("refusing unsafe runtime dir {}", dir.display()));
+    }
+    let euid = unsafe { libc::geteuid() };
+    if meta.uid() != euid {
+        return Err(format!("runtime dir {} not owned by current user", dir.display()));
+    }
+    Ok(())
+}
+
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    if let Ok(meta) = std::fs::symlink_metadata(dir) {
-        if meta.file_type().is_symlink() || !meta.is_dir() {
-            return Err(format!("refusing unsafe runtime dir {}", dir.display()));
+    // Also validate parent `/tmp/matrix-uid-<uid>` when XDG_RUNTIME_DIR is unset so a
+    // pre-planted symlink in `/tmp` can never redirect `create_dir_all`.
+    if let Some(parent) = dir.parent() {
+        if parent.starts_with("/tmp/matrix-uid-") {
+            if std::fs::symlink_metadata(parent).is_ok() {
+                verify_private_dir_node(parent)?;
+            } else {
+                std::fs::create_dir(parent)
+                    .map_err(|e| format!("mkdir {} failed: {e}", parent.display()))?;
+                verify_private_dir_node(parent)?;
+            }
+            let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
         }
-        let euid = unsafe { libc::geteuid() };
-        if meta.uid() != euid {
-            return Err(format!("runtime dir {} not owned by current user", dir.display()));
-        }
+    }
+    if std::fs::symlink_metadata(dir).is_ok() {
+        verify_private_dir_node(dir)?;
     } else {
         std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {} failed: {e}", dir.display()))?;
+        verify_private_dir_node(dir)?;
     }
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     Ok(())
@@ -252,6 +334,16 @@ fn sweep_dir(dir: &Path, max_keep: usize, ext: &str) {
             debug_spools.push(p);
             continue;
         }
+        if fname.starts_with('.') && fname.contains(".tmp.") {
+            let mtime = e
+                .metadata()
+                .and_then(|m| m.modified())
+                .unwrap_or(SystemTime::UNIX_EPOCH);
+            if now.duration_since(mtime).unwrap_or_default() > STALE_TMP_AGE {
+                let _ = std::fs::remove_file(&p);
+            }
+            continue;
+        }
         if fname.starts_with('.') || !fname.ends_with(&format!(".{ext}")) {
             continue;
         }
@@ -311,6 +403,28 @@ fn session_lock_path(session_id: &str) -> PathBuf {
 /// invocations never read stale JSON and erase newly added nodes.
 pub struct SessionLock {
     _file: std::fs::File,
+    lock_path: PathBuf,
+}
+
+impl SessionLock {
+    /// Unlink this lock file while STILL holding `LOCK_EX` if the companion session JSON
+    /// is gone and the inode matches — preventing `.lock` leaks on `CloseSession` without
+    /// breaking `flock` mutual exclusion.
+    pub fn unlink_if_orphan_and_unlock(self, session_id: &str) {
+        let comp = session_path(session_id);
+        if !comp.exists() {
+            let same_inode = self
+                ._file
+                .metadata()
+                .ok()
+                .zip(std::fs::metadata(&self.lock_path).ok())
+                .is_some_and(|(a, b)| a.ino() == b.ino() && a.dev() == b.dev());
+            if same_inode {
+                let _ = std::fs::remove_file(&self.lock_path);
+            }
+        }
+        // Dropping `self` releases `flock(LOCK_UN)`.
+    }
 }
 
 impl Drop for SessionLock {
@@ -322,7 +436,7 @@ impl Drop for SessionLock {
     }
 }
 
-fn acquire_flock_path(lock_path: &Path) -> Result<SessionLock, String> {
+pub(crate) fn acquire_flock_path(lock_path: &Path) -> Result<SessionLock, String> {
     use std::os::unix::io::AsRawFd;
     for _attempt in 0..8 {
         let file = std::fs::OpenOptions::new()
@@ -348,7 +462,10 @@ fn acquire_flock_path(lock_path: &Path) -> Result<SessionLock, String> {
         let fd_meta = file.metadata().map_err(|e| format!("fstat lock: {e}"))?;
         if let Ok(path_meta) = std::fs::metadata(lock_path) {
             if fd_meta.ino() == path_meta.ino() && fd_meta.dev() == path_meta.dev() {
-                return Ok(SessionLock { _file: file });
+                return Ok(SessionLock {
+                    _file: file,
+                    lock_path: lock_path.to_path_buf(),
+                });
             }
         }
         // Inode was replaced while waiting — drop lock and retry cleanly.
@@ -374,14 +491,20 @@ pub fn load_session(session_id: &str) -> Result<SessionData, String> {
         serde_json::from_str(&raw).map_err(|e| format!("corrupt session JSON: {e}"))?;
     // Migrate legacy built-in node IDs cleanly on load so saved sessions stay compatible.
     migrate_graph_node_types(&mut sess.graph);
-    for g in &mut sess.undo {
-        migrate_graph_node_types(g);
+    for snap in &mut sess.undo {
+        migrate_graph_node_types(&mut snap.graph);
     }
-    for g in &mut sess.redo {
-        migrate_graph_node_types(g);
+    for snap in &mut sess.redo {
+        migrate_graph_node_types(&mut snap.graph);
     }
     for fr in &mut sess.subgrid_stack {
         migrate_graph_node_types(&mut fr.parent_graph);
+        for snap in &mut fr.parent_undo {
+            migrate_graph_node_types(&mut snap.graph);
+        }
+        for snap in &mut fr.parent_redo {
+            migrate_graph_node_types(&mut snap.graph);
+        }
         fr.parent_node_type = crate::nodes::canonical_node_type(&fr.parent_node_type).to_string();
     }
     Ok(sess)
@@ -399,10 +522,11 @@ fn migrate_graph_node_types(g: &mut GraphState) {
 pub fn save_session(sess: &SessionData) -> Result<(), String> {
     let dir = sessions_dir();
     ensure_private_dir(&dir)?;
-    sweep_dir(&dir, MAX_SESSIONS, "json");
     let p = session_path(&sess.session_id);
     let body = serde_json::to_vec(sess).map_err(|e| format!("serialize session: {e}"))?;
-    write_atomic_private(&p, &body, 0o600)
+    write_atomic_private(&p, &body, 0o600)?;
+    sweep_dir(&dir, MAX_SESSIONS, "json");
+    Ok(())
 }
 
 pub fn debug_spool_path(session_id: &str, node_id: u32, ext: &str) -> Result<PathBuf, String> {
@@ -473,8 +597,12 @@ pub fn write_scratch_script(name_hint: &str, bash: &str) -> Result<ScratchInfo, 
     let dir = scratch_dir();
     ensure_private_dir(&dir)?;
     let _scratch_lock = acquire_flock_path(&dir.join(".scratch.lock"))?;
-    sweep_dir(&dir, MAX_SCRATCH_FILES, "sh");
-    let stem = sanitize_slug(name_hint.trim_end_matches(".sh"), "matrix-script");
+    let trimmed_hint = name_hint.trim_end_matches(".sh");
+    let stem = if trimmed_hint.is_empty() {
+        "matrix-script".to_string()
+    } else {
+        sanitize_session_stem(trimmed_hint)
+    };
     let filename = format!("{stem}.sh");
     let target = dir.join(&filename);
 
@@ -488,6 +616,7 @@ pub fn write_scratch_script(name_hint: &str, bash: &str) -> Result<ScratchInfo, 
     }
 
     write_atomic_private(&target, content.as_bytes(), 0o755)?;
+    sweep_dir(&dir, MAX_SCRATCH_FILES, "sh");
 
     Ok(ScratchInfo {
         path: target.to_string_lossy().to_string(),

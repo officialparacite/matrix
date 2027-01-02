@@ -4,8 +4,9 @@ use super::process::{
     run_bash_bounded,
 };
 use super::{
-    build_run_result_from_bytes, DebugRunCtx, RunResultMeta, MAX_PREVIEW_BYTES,
-    MAX_SCOPE_HEAD_LINES, MAX_STDERR_BYTES, MAX_STDERR_HEAD_LINES, RUN_IN_MATRIX_TIMEOUT_MS,
+    aggregate_out_sources, build_run_result_from_bytes, build_tap_scope, DebugRunCtx,
+    OutWireSource, RunResultMeta, MAX_PREVIEW_BYTES, MAX_SCOPE_HEAD_LINES, MAX_STDERR_BYTES,
+    MAX_STDERR_HEAD_LINES, RUN_IN_MATRIX_TIMEOUT_MS,
 };
 use crate::graph::GraphState;
 use crate::nodes::NodeRegistry;
@@ -15,10 +16,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Walk backwards across zero-overhead pass-through `tap` nodes to find the real upstream producer
-/// (and whether any wire in the chain tapped `stderr`).
-fn resolve_passthrough_source(graph: &GraphState, mut nid: u32) -> (u32, bool) {
+/// AND the original tapped signal mode (`"stderr"`, `"status"`, `"value"`, or `"stream"`).
+fn resolve_passthrough_source(graph: &GraphState, mut nid: u32) -> (u32, &'static str) {
     let mut seen = HashSet::new();
-    let mut is_stderr = false;
+    let mut mode: &'static str = "stream";
     while seen.insert(nid) {
         let Some(node) = graph.node(nid) else {
             break;
@@ -28,14 +29,20 @@ fn resolve_passthrough_source(graph: &GraphState, mut nid: u32) -> (u32, bool) {
         }
         if let Some(iw) = graph.wires.iter().find(|w| w.to_node == nid) {
             if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
-                is_stderr = true;
+                mode = "stderr";
+            } else if matches!(iw.role, WireRole::TriggerOk | WireRole::TriggerFail)
+                || iw.from_port == "status"
+            {
+                mode = "status";
+            } else if matches!(iw.role, WireRole::Capture | WireRole::List) {
+                mode = "value";
             }
             nid = iw.from_node;
         } else {
             break;
         }
     }
-    (nid, is_stderr)
+    (nid, mode)
 }
 
 /// Deterministic topological order of executable routed nodes for Step-by-Step Debugging
@@ -127,8 +134,8 @@ fn read_debug_upstream_bytes(
     pinned_node_id: Option<u32>,
     session_spool: Option<&str>,
 ) -> Vec<u8> {
-    let (real_from, tap_stderr) = resolve_passthrough_source(graph, from_node);
-    let read_err = want_stderr || tap_stderr;
+    let (real_from, tap_mode) = resolve_passthrough_source(graph, from_node);
+    let read_err = want_stderr || tap_mode == "stderr";
     if let Some(rec) = completed.get(&real_from) {
         let file = if read_err {
             rec.stderr_file.as_deref()
@@ -189,24 +196,41 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
         .map(|s| s.name.clone())
         .unwrap_or_else(|| n.node_type.clone());
 
-    // 1. Incoming TriggerOk (`&&`) / TriggerFail (`||`) gate check (resolving through `tap`)
+    // 1. Incoming TriggerOk (`&&`) / TriggerFail (`||`) gate check (resolving through `tap` AND honoring `container` exit_code)
     if let Some(tw) = graph
         .wires
         .iter()
         .find(|w| w.to_node == n.id && matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail))
     {
         let (real_from, _) = resolve_passthrough_source(graph, tw.from_node);
-        if let Some(up) = completed.get(&real_from) {
-            let should_run = !up.gated
-                && ((tw.role == WireRole::TriggerOk && up.exit_code == 0)
-                    || (tw.role == WireRole::TriggerFail && up.exit_code != 0));
+        let up_state: Option<(bool, i32)> = completed
+            .get(&real_from)
+            .map(|up| (up.gated, up.exit_code))
+            .or_else(|| {
+                graph.node(real_from).and_then(|sn| {
+                    if sn.node_type == "container" {
+                        let rc = sn
+                            .fields
+                            .get("exit_code")
+                            .and_then(|v| v.as_i64())
+                            .unwrap_or(0) as i32;
+                        Some((false, rc))
+                    } else {
+                        None
+                    }
+                })
+            });
+        if let Some((up_gated, up_code)) = up_state {
+            let should_run = !up_gated
+                && ((tw.role == WireRole::TriggerOk && up_code == 0)
+                    || (tw.role == WireRole::TriggerFail && up_code != 0));
             if !should_run {
                 return Ok(DebugStepOutcome::Completed(DebugStepRecord {
                     scope: NodeScope {
                         status_text: if tw.role == WireRole::TriggerFail {
                             "skipped (exit 0)".into()
                         } else {
-                            format!("halted (exit {})", up.exit_code)
+                            format!("halted (exit {up_code})")
                         },
                         lifecycle: "gated".into(),
                         scope_mode: "idle".into(),
@@ -214,7 +238,7 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
                     },
                     stdout_file: None,
                     stderr_file: None,
-                    exit_code: up.exit_code,
+                    exit_code: up_code,
                     duration_ms: 0,
                     gated: true,
                 }));
@@ -222,11 +246,10 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
         }
     }
 
-    // 2. Incoming stdin bytes from wired Pipe or Stderr (propagating upstream `gated`!)
-    let in_wire = graph
-        .wires
-        .iter()
-        .find(|w| w.to_node == n.id && matches!(w.role, WireRole::Pipe | WireRole::Stderr));
+    // 2. Incoming stdin bytes from wired Pipe, Stderr, or List (propagating upstream `gated`!)
+    let in_wire = graph.wires.iter().find(|w| {
+        w.to_node == n.id && matches!(w.role, WireRole::Pipe | WireRole::Stderr | WireRole::List)
+    });
     if let Some(iw) = in_wire {
         let (real_from, _) = resolve_passthrough_source(graph, iw.from_node);
         if let Some(up) = completed.get(&real_from) {
@@ -337,13 +360,31 @@ pub fn run_single_debug_node(node_id: u32, ctx: &DebugRunCtx<'_>) -> Result<Debu
         }
     }
 
-    // 4. Collect wired scalar/int args from upstream completed outputs
+    // 4. Collect wired scalar/int args from upstream completed outputs (propagating upstream `gated`!)
     let mut wired_args = HashMap::new();
     for cw in graph
         .wires
         .iter()
         .filter(|w| w.to_node == n.id && w.role == WireRole::Capture)
     {
+        let (real_from, _) = resolve_passthrough_source(graph, cw.from_node);
+        if let Some(up) = completed.get(&real_from) {
+            if up.gated {
+                return Ok(DebugStepOutcome::Completed(DebugStepRecord {
+                    scope: NodeScope {
+                        status_text: "gated (arg upstream halted)".into(),
+                        lifecycle: "gated".into(),
+                        scope_mode: "idle".into(),
+                        ..Default::default()
+                    },
+                    stdout_file: None,
+                    stderr_file: None,
+                    exit_code: up.exit_code,
+                    duration_ms: 0,
+                    gated: true,
+                }));
+            }
+        }
         let arg_bytes = read_debug_upstream_bytes(
             cw.from_node,
             false,
@@ -559,6 +600,95 @@ pub fn record_interactive_debug_step(
     }
 }
 
+struct OwnedDebugOutSource {
+    from_node: u32,
+    from_port: String,
+    to_port: String,
+    is_stderr_wire: bool,
+    bytes: Vec<u8>,
+    stderr_head: Vec<String>,
+    exit_code: Option<i32>,
+    exit_failed: bool,
+    duration_ms: Option<u64>,
+}
+
+fn collect_debug_out_sources(
+    wires: &[&crate::graph::GraphWire],
+    dbg: &DebugSessionState,
+    graph: &GraphState,
+    pinned_node_id: Option<u32>,
+    session_spool: Option<&str>,
+) -> Vec<OwnedDebugOutSource> {
+    let mut out = Vec::new();
+    for iw in wires {
+        let (rf, tap_mode) = resolve_passthrough_source(graph, iw.from_node);
+        let is_err = tap_mode == "stderr" || iw.role == WireRole::Stderr || iw.from_port == "stderr";
+        if let Some(rec) = dbg.completed.get(&rf) {
+            let b = read_debug_upstream_bytes(
+                iw.from_node,
+                is_err,
+                graph,
+                &dbg.completed,
+                pinned_node_id,
+                session_spool,
+            );
+            out.push(OwnedDebugOutSource {
+                from_node: rf,
+                from_port: iw.from_port.clone(),
+                to_port: iw.to_port.clone(),
+                is_stderr_wire: is_err,
+                bytes: b,
+                stderr_head: rec.scope.stderr_head.clone(),
+                exit_code: Some(rec.exit_code),
+                exit_failed: rec.scope.exit_failed,
+                duration_ms: Some(rec.duration_ms),
+            });
+        } else if graph.node(rf).map(|sn| sn.node_type == "container").unwrap_or(false) {
+            let b = read_debug_upstream_bytes(
+                iw.from_node,
+                is_err,
+                graph,
+                &dbg.completed,
+                pinned_node_id,
+                session_spool,
+            );
+            let rc = graph
+                .node(rf)
+                .and_then(|sn| sn.fields.get("exit_code").and_then(|v| v.as_i64()))
+                .unwrap_or(0) as i32;
+            out.push(OwnedDebugOutSource {
+                from_node: rf,
+                from_port: iw.from_port.clone(),
+                to_port: iw.to_port.clone(),
+                is_stderr_wire: is_err,
+                bytes: b,
+                stderr_head: Vec::new(),
+                exit_code: Some(rc),
+                exit_failed: rc != 0,
+                duration_ms: Some(0),
+            });
+        }
+    }
+    out
+}
+
+fn as_out_wire_sources(owned: &[OwnedDebugOutSource]) -> Vec<OutWireSource<'_>> {
+    owned
+        .iter()
+        .map(|x| OutWireSource {
+            from_node: x.from_node,
+            from_port: x.from_port.as_str(),
+            to_port: x.to_port.as_str(),
+            is_stderr_wire: x.is_stderr_wire,
+            bytes: x.bytes.as_slice(),
+            stderr_head: x.stderr_head.as_slice(),
+            exit_code: x.exit_code,
+            exit_failed: x.exit_failed,
+            duration_ms: x.duration_ms,
+        })
+        .collect()
+}
+
 /// Overlay completed Step-Debugger scopes onto `build_view`'s `scopes` map and refresh
 /// `tap` (including chained `tap -> tap`) and `out` scopes from the real stepped outputs!
 pub fn overlay_debug_scopes(
@@ -582,102 +712,42 @@ pub fn overlay_debug_scopes(
         let Some(iw) = graph.wires.iter().find(|w| w.to_node == n.id) else {
             continue;
         };
-        let (real_from, tap_stderr) = resolve_passthrough_source(graph, iw.from_node);
+        let (real_from, tap_mode) = resolve_passthrough_source(graph, iw.from_node);
         let Some(rec) = dbg.completed.get(&real_from) else {
             continue;
         };
         let up_sc = &rec.scope;
-        let is_stderr = tap_stderr || iw.role == WireRole::Stderr || iw.from_port == "stderr";
-        if is_stderr {
-            let ln = up_sc.stderr_head.len();
-            scopes.insert(
-                n.id,
-                NodeScope {
-                    in_lines: ln,
-                    out_lines: ln,
-                    out_bytes: up_sc.stderr_head.iter().map(|s| s.len() + 1).sum(),
-                    in_head: up_sc.stderr_head.clone(),
-                    out_head: up_sc.stderr_head.clone(),
-                    stderr_head: up_sc.stderr_head.clone(),
-                    exit_code: Some(rec.exit_code),
-                    exit_failed: ln > 0 || up_sc.exit_failed,
-                    duration_ms: Some(rec.duration_ms),
-                    status_text: format!("step stderr · {ln} ln"),
-                    pinned: false,
-                    lifecycle: if ln > 0 { "done_err" } else { "done_ok" }.into(),
-                    scope_mode: "stderr".into(),
-                },
-            );
+        let mode: &'static str = if tap_mode != "stream" {
+            tap_mode
+        } else if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+            "stderr"
         } else if matches!(iw.role, WireRole::TriggerOk | WireRole::TriggerFail) || iw.from_port == "status" {
-            let c = rec.exit_code;
-            let pulse_line = if !up_sc.exit_failed {
-                format!("● PULSE OK · exit {c} ({}ms)", rec.duration_ms)
-            } else {
-                format!("✕ FAULT · exit {c} ({}ms)", rec.duration_ms)
-            };
-            let src_name = graph
-                .node(real_from)
-                .and_then(|u| reg.get(&u.node_type).map(|r| r.spec.name.as_str()).or(Some(u.node_type.as_str())))
-                .unwrap_or("node");
-            let head = vec![pulse_line, format!("source: {src_name} ({})", up_sc.status_text)];
-            scopes.insert(
-                n.id,
-                NodeScope {
-                    in_lines: 1,
-                    out_lines: head.len(),
-                    out_bytes: 0,
-                    in_head: head.clone(),
-                    out_head: head,
-                    stderr_head: Vec::new(),
-                    exit_code: Some(c),
-                    exit_failed: up_sc.exit_failed,
-                    duration_ms: Some(rec.duration_ms),
-                    status_text: format!("exit {c}"),
-                    pinned: false,
-                    lifecycle: if !up_sc.exit_failed { "done_ok" } else { "done_err" }.into(),
-                    scope_mode: "status".into(),
-                },
-            );
+            "status"
         } else if iw.role == WireRole::Capture || iw.role == WireRole::List {
-            scopes.insert(
-                n.id,
-                NodeScope {
-                    in_lines: up_sc.out_head.len(),
-                    out_lines: up_sc.out_head.len(),
-                    out_bytes: up_sc.out_bytes,
-                    in_head: up_sc.out_head.clone(),
-                    out_head: up_sc.out_head.clone(),
-                    stderr_head: up_sc.stderr_head.clone(),
-                    exit_code: Some(rec.exit_code),
-                    exit_failed: up_sc.exit_failed,
-                    duration_ms: Some(rec.duration_ms),
-                    status_text: format!("{} val", up_sc.out_head.len()),
-                    pinned: false,
-                    lifecycle: up_sc.lifecycle.clone(),
-                    scope_mode: "value".into(),
-                },
-            );
+            "value"
         } else {
-            scopes.insert(
-                n.id,
-                NodeScope {
-                    in_lines: up_sc.out_lines,
-                    out_lines: up_sc.out_lines,
-                    out_bytes: up_sc.out_bytes,
-                    in_head: up_sc.out_head.clone(),
-                    out_head: up_sc.out_head.clone(),
-                    stderr_head: up_sc.stderr_head.clone(),
-                    exit_code: Some(rec.exit_code),
-                    exit_failed: up_sc.exit_failed,
-                    duration_ms: Some(rec.duration_ms),
-                    status_text: format!("step · {} ln", up_sc.out_lines),
-                    pinned: false,
-                    lifecycle: up_sc.lifecycle.clone(),
-                    scope_mode: "stream".into(),
-                },
-            );
-        }
+            "stream"
+        };
+        let src_name = graph
+            .node(real_from)
+            .and_then(|u| reg.get(&u.node_type).map(|r| r.spec.name.as_str()).or(Some(u.node_type.as_str())))
+            .unwrap_or("node");
+        let scope = build_tap_scope(
+            mode,
+            src_name,
+            &up_sc.status_text,
+            &[],
+            &[],
+            &up_sc.out_head,
+            &up_sc.stderr_head,
+            Some(rec.exit_code),
+            up_sc.exit_failed,
+            Some(rec.duration_ms),
+            "step ",
+        );
+        scopes.insert(n.id, scope);
     }
+
     for n in &graph.nodes {
         if n.node_type != "out" {
             continue;
@@ -691,45 +761,10 @@ pub fn overlay_debug_scopes(
         if in_wires.is_empty() || !any_stepped {
             continue;
         }
-        let mut combined_out = Vec::new();
-        let mut combined_err = Vec::new();
-        let mut final_code: Option<i32> = None;
-        let mut explicit_exit_code: Option<i32> = None;
-        let mut any_failed = false;
-        let mut total_ms: u64 = 0;
-        for iw in &in_wires {
-            let (rf, tap_err) = resolve_passthrough_source(graph, iw.from_node);
-            if let Some(rec) = dbg.completed.get(&rf) {
-                if iw.to_port == "exit" {
-                    explicit_exit_code = Some(rec.exit_code);
-                } else if final_code.is_none() || rec.exit_code != 0 {
-                    final_code = Some(rec.exit_code);
-                }
-                if rec.scope.exit_failed {
-                    any_failed = true;
-                }
-                total_ms = total_ms.saturating_add(rec.duration_ms);
-                let b = read_debug_upstream_bytes(
-                    iw.from_node,
-                    tap_err || iw.role == WireRole::Stderr || iw.from_port == "stderr",
-                    graph,
-                    &dbg.completed,
-                    pinned_node_id,
-                    session_spool,
-                );
-                if iw.to_port == "stderr" {
-                    combined_err.extend(rec.scope.stderr_head.iter().cloned());
-                } else if iw.to_port != "exit" {
-                    let rem = MAX_PREVIEW_BYTES.saturating_sub(combined_out.len());
-                    if rem > 0 {
-                        combined_out.extend_from_slice(&b[..b.len().min(rem)]);
-                    }
-                    combined_err.extend(rec.scope.stderr_head.iter().cloned());
-                }
-            }
-        }
-        final_code = explicit_exit_code.or(final_code);
-        combined_err.truncate(MAX_STDERR_HEAD_LINES);
+        let owned = collect_debug_out_sources(&in_wires, dbg, graph, pinned_node_id, session_spool);
+        let sources = as_out_wire_sources(&owned);
+        let (combined_out, combined_err, final_code, any_failed, total_ms) =
+            aggregate_out_sources(&sources);
         let out_lines = count_lines(&combined_out);
         let out_bytes = combined_out.len();
         let out_head = head_lines(&combined_out, MAX_SCOPE_HEAD_LINES);
@@ -755,7 +790,8 @@ pub fn overlay_debug_scopes(
     }
 }
 
-/// Synthesize a `RunResult` when all nodes in `dbg.order` have finished stepping.
+/// Synthesize a `RunResult` when all nodes in `dbg.order` have finished stepping
+/// (using the shared `aggregate_out_sources` across ALL `OUT` nodes and `container` anchors).
 pub fn synthesize_debug_run_result(
     dbg: &DebugSessionState,
     graph: &GraphState,
@@ -763,45 +799,34 @@ pub fn synthesize_debug_run_result(
     pinned_node_id: Option<u32>,
     session_spool: Option<&str>,
 ) -> RunResult {
-    let mut final_out = Vec::new();
-    let mut final_err = Vec::new();
-    let mut final_code = 0i32;
     let mut total_ms = 0u64;
     for rec in dbg.completed.values() {
         total_ms = total_ms.saturating_add(rec.duration_ms);
     }
-    let out_node = graph.nodes.iter().find(|n| n.node_type == "out");
-    if let Some(on) = out_node {
-        for iw in graph.wires.iter().filter(|w| w.to_node == on.id) {
-            let (rf, tap_err) = resolve_passthrough_source(graph, iw.from_node);
-            if let Some(rec) = dbg.completed.get(&rf) {
-                if final_code == 0 || iw.to_port == "exit" {
-                    final_code = rec.exit_code;
-                }
-                let b = read_debug_upstream_bytes(
-                    iw.from_node,
-                    tap_err || iw.role == WireRole::Stderr || iw.from_port == "stderr",
-                    graph,
-                    &dbg.completed,
-                    pinned_node_id,
-                    session_spool,
-                );
-                if iw.to_port != "stderr" && iw.to_port != "exit" {
-                    let rem = MAX_PREVIEW_BYTES.saturating_sub(final_out.len());
-                    if rem > 0 {
-                        final_out.extend_from_slice(&b[..b.len().min(rem)]);
-                    }
-                }
-                for l in &rec.scope.stderr_head {
-                    final_err.extend_from_slice(l.as_bytes());
-                    final_err.push(b'\n');
-                }
-            }
+    let mut out_nodes: Vec<&crate::graph::GraphNode> = graph
+        .nodes
+        .iter()
+        .filter(|n| n.node_type == "out")
+        .collect();
+    out_nodes.sort_by_key(|n| (n.gy, n.gx, n.id));
+
+    let (final_out, final_err_bytes, final_code) = if !out_nodes.is_empty() {
+        let mut all_wires: Vec<&crate::graph::GraphWire> = Vec::new();
+        for on in out_nodes {
+            all_wires.extend(graph.wires.iter().filter(|w| w.to_node == on.id));
         }
+        let owned = collect_debug_out_sources(&all_wires, dbg, graph, pinned_node_id, session_spool);
+        let sources = as_out_wire_sources(&owned);
+        let (co, ce_lines, fc, _af, _ms) = aggregate_out_sources(&sources);
+        let mut ce = Vec::new();
+        for l in ce_lines {
+            ce.extend_from_slice(l.as_bytes());
+            ce.push(b'\n');
+        }
+        (co, ce, fc.unwrap_or(0))
     } else if let Some(&last_id) = dbg.order.last() {
         if let Some(rec) = dbg.completed.get(&last_id) {
-            final_code = rec.exit_code;
-            final_out = read_debug_upstream_bytes(
+            let fo = read_debug_upstream_bytes(
                 last_id,
                 false,
                 graph,
@@ -809,15 +834,22 @@ pub fn synthesize_debug_run_result(
                 pinned_node_id,
                 session_spool,
             );
+            let mut fe = Vec::new();
             for l in &rec.scope.stderr_head {
-                final_err.extend_from_slice(l.as_bytes());
-                final_err.push(b'\n');
+                fe.extend_from_slice(l.as_bytes());
+                fe.push(b'\n');
             }
+            (fo, fe, rec.exit_code)
+        } else {
+            (Vec::new(), Vec::new(), 0)
         }
-    }
+    } else {
+        (Vec::new(), Vec::new(), 0)
+    };
+
     build_run_result_from_bytes(
         &final_out,
-        &final_err,
+        &final_err_bytes,
         RunResultMeta {
             exit_code: final_code,
             duration_ms: total_ms,

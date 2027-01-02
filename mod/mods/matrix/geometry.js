@@ -285,6 +285,11 @@ export function hitTestWire(graph, cam, px, py, maxDist = 11) {
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
     if (isFlushDocked(fn, tn, p0, p1, cam.zoom)) {
       const flushTol = Math.max(12, maxDist + 2);
+      const minX = Math.min(p0.x, p1.x) - flushTol;
+      const maxX = Math.max(p0.x, p1.x) + flushTol;
+      const minY = Math.min(p0.y, p1.y) - flushTol;
+      const maxY = Math.max(p0.y, p1.y) + flushTol;
+      if (px < minX || px > maxX || py < minY || py > maxY) continue;
       const d = distPointToSegment(px, py, p0.x, p0.y, p1.x, p1.y);
       if (d <= flushTol && d < bestDist) {
         bestDist = d;
@@ -293,6 +298,11 @@ export function hitTestWire(graph, cam, px, py, maxDist = 11) {
       continue;
     }
     const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
+    const minX = Math.min(p0.x, p1.x, c1x, c2x) - maxDist;
+    const maxX = Math.max(p0.x, p1.x, c1x, c2x) + maxDist;
+    const minY = Math.min(p0.y, p1.y, c1y, c2y) - maxDist;
+    const maxY = Math.max(p0.y, p1.y, c1y, c2y) + maxDist;
+    if (px < minX || px > maxX || py < minY || py > maxY) continue;
     let prev = p0;
     for (let s = 1; s <= 18; s++) {
       const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 18);
@@ -319,12 +329,17 @@ export function hitTestStage(graph, cam, sx, sy, canvasSize) {
     return { kind: "minimap" };
   }
 
-  // 2. Ports (top priority over card body!)
+  // 2. Ports (top priority over card body!) with fast screen-space AABB pre-rejection
   const portR = Math.max(10, Math.min(16, 13 * Math.max(0.75, cam.zoom)));
+  const portPad = portR + 18;
   let bestPort = null;
   let bestPortD = portR;
   for (let i = graph.nodes.length - 1; i >= 0; i--) {
     const n = graph.nodes[i];
+    const r = nodeScreenRect(n, cam);
+    if (sx < r.x - portPad || sx > r.x + r.w + portPad || sy < r.y - portPad || sy > r.y + r.h + portPad) {
+      continue;
+    }
     for (const side of ["in", "out"]) {
       const list = staticPortsForNode(n, side);
       for (let pi = 0; pi < list.length; pi++) {

@@ -1,6 +1,6 @@
 // Inspector Patch Overview: Effect Receipts, Step-Debugger banner, Live Run output, and Diagnostics.
 import { div } from "gpui-kit";
-import { h_flex, v_flex, Input } from "gpui-base";
+import { h_flex, v_flex } from "gpui-base";
 import {
   CARD_BG, INPUT_BG, BORDER, BORDER_SUBTLE,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, RED, ORANGE, VIOLET,
@@ -438,9 +438,7 @@ export const inspectorOverviewMethods = {
                   .text_color(outTab === "output" ? WHITE : MUTED)
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
-                    h.liveOutTab = "output";
-                    h.liveOutScroll = 0;
-                    cx.notify();
+                    h.setLiveOutTab("output", cx);
                   })
                   .child("Output")
               )
@@ -459,9 +457,7 @@ export const inspectorOverviewMethods = {
                     .text_color(outTab === "diff" ? WHITE : AMBER)
                     .cursor_pointer()
                     .on_mouse_down("left", (_e, cx) => {
-                      h.liveOutTab = "diff";
-                      h.liveOutScroll = 0;
-                      cx.notify();
+                      h.setLiveOutTab("diff", cx);
                     })
                     .child(`Diff +${lastRun.diff_added} -${lastRun.diff_removed}`)
                 )
@@ -481,9 +477,7 @@ export const inspectorOverviewMethods = {
                     .text_color(outTab === "effects" ? WHITE : ORANGE)
                     .cursor_pointer()
                     .on_mouse_down("left", (_e, cx) => {
-                      h.liveOutTab = "effects";
-                      h.liveOutScroll = 0;
-                      cx.notify();
+                      h.setLiveOutTab("effects", cx);
                     })
                     .child(`Effects ${effects.length}`)
                 )

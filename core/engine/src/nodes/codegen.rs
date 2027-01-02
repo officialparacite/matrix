@@ -1,11 +1,11 @@
 //! `run.sh` parsing (`# matrix: inline` vs subshell script) and bash argument/env rendering helpers.
 use super::ControlSpec;
 use crate::quoting::{
-    is_valid_ident, quote_arg, quote_glob, sanitize_slug, split_extra_flags, split_shell_tokens,
+    is_valid_ident, quote_arg, quote_glob, sanitize_slug, split_extra_flags,
+    split_shell_tokens_quoted,
 };
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
 
 #[derive(Debug, Clone)]
 pub enum RunShParsed {
@@ -48,13 +48,37 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
         let tmpl = code_lines
             .iter()
             .map(|l| l.trim())
-            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with('#')
+                    // Strip standalone `set -...` lines so users adding `# matrix: inline` to starter templates
+                    // never produce broken `set -euo pipefail grep ...`!
+                    && !(l.starts_with("set -") && !l.contains(';') && !l.contains('|') && !l.contains('&'))
+            })
             .collect::<Vec<_>>()
             .join(" ");
         let mut normalized = String::with_capacity(tmpl.len());
         let bytes = tmpl.as_bytes();
         let mut i = 0;
         while i < bytes.len() {
+            // Rewrite `"${field}"` -> `{field}` for declared fields so inline `quote_arg` never double-quotes!
+            if bytes[i] == b'"' && i + 3 < bytes.len() && bytes[i + 1] == b'$' && bytes[i + 2] == b'{' {
+                if let Some(rel_close) = tmpl[i + 3..].find('}') {
+                    let close_idx = i + 3 + rel_close;
+                    let inner = &tmpl[i + 3..close_idx];
+                    if close_idx + 1 < bytes.len()
+                        && bytes[close_idx + 1] == b'"'
+                        && is_valid_ident(inner)
+                        && declared_fields.contains(inner)
+                    {
+                        normalized.push('{');
+                        normalized.push_str(inner);
+                        normalized.push('}');
+                        i = close_idx + 2;
+                        continue;
+                    }
+                }
+            }
             if bytes[i] == b'$' && i + 1 < bytes.len() && bytes[i + 1] == b'{' {
                 if let Some(rel_close) = tmpl[i + 2..].find('}') {
                     let inner = &tmpl[i + 2..i + 2 + rel_close];
@@ -106,10 +130,16 @@ pub fn parse_run_sh(node_id: &str, raw: &str, declared_fields: &HashSet<String>)
 }
 
 
-pub(super) fn quote_glob_list(raw: &str) -> String {
+/// Render a `glob` / `paths` field cleanly without touching the process CWD:
+/// - Preserves `$var`, `"$@"`, `"$*"`, and multi-digit positional params (`$10`).
+/// - Quoted tokens (`'*.log'`, `'my file.log'`) stay literal via `quote_arg` (no surprise glob expansion).
+/// - Unquoted tokens (`*.log`, `src/*.rs`) stay expanding via `quote_glob`.
+///
+/// Returns `(rendered_args, any_token_starts_with_dash)` so `--` is inserted even for 2nd+ dash args!
+pub(super) fn quote_glob_list(raw: &str) -> (String, bool) {
     let t = raw.trim();
     if t.is_empty() {
-        return "''".to_string();
+        return ("''".to_string(), false);
     }
     let var_inner = t
         .trim_matches('"')
@@ -117,32 +147,49 @@ pub(super) fn quote_glob_list(raw: &str) -> String {
         .and_then(|s| s.strip_suffix('}'))
         .or_else(|| t.trim_matches('"').strip_prefix('$'));
     if let Some(v) = var_inner {
-        if is_valid_ident(v) || (v.len() == 1 && v.as_bytes()[0].is_ascii_digit()) {
-            return format!("\"${v}\"");
+        if is_valid_ident(v)
+            || v == "@"
+            || v == "*"
+            || (!v.is_empty() && v.bytes().all(|b| b.is_ascii_digit()))
+        {
+            let expr = if v.len() > 1 && v.bytes().all(|b| b.is_ascii_digit()) {
+                format!("\"${{{v}}}\"")
+            } else {
+                format!("\"${v}\"")
+            };
+            return (expr, false);
         }
     }
-    // Use raw UNQUOTED tokenization so each token is passed once to `quote_glob` (never double-quoted!).
-    // If the user explicitly quoted paths or entered whitespace-separated tokens, split cleanly;
-    // keep a single unquoted existing path with spaces intact.
-    let has_explicit_quotes = t.contains('\'') || t.contains('"');
-    if (has_explicit_quotes || t.contains(' ')) && (has_explicit_quotes || !Path::new(t).exists()) {
-        if let Ok(toks) = split_shell_tokens(t) {
-            if toks.len() > 1 || (toks.len() == 1 && has_explicit_quotes) {
-                return toks.iter().map(|tok| quote_glob(tok)).collect::<Vec<_>>().join(" ");
+    let has_explicit_quotes = t.contains('\'') || t.contains('"') || t.contains('\\');
+    let has_ws = t.contains(' ') || t.contains('\t');
+    if has_explicit_quotes || has_ws {
+        if let Ok(toks) = split_shell_tokens_quoted(t) {
+            if !toks.is_empty() {
+                let any_dash = toks.iter().any(|(tok, _)| tok.starts_with('-'));
+                let rendered = toks
+                    .iter()
+                    .map(|(tok, was_quoted)| {
+                        if *was_quoted {
+                            quote_arg(tok)
+                        } else {
+                            quote_glob(tok)
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return (rendered, any_dash);
             }
         }
     }
-    quote_glob(t)
+    let rendered = quote_glob(t);
+    let starts_dash = t.starts_with('-') || rendered.starts_with('-') || rendered.starts_with("'-");
+    (rendered, starts_dash)
 }
 
+/// Emit custom `run.sh` body verbatim inside `_mx_<slug>() (\n...\n)` without mutating line
+/// prefixes (which would corrupt multi-line strings, heredocs, and embedded Python/Awk!).
 pub(super) fn indent_multiline(body: &str) -> String {
-    if body.contains("<<") {
-        return body.to_string();
-    }
-    body.lines()
-        .map(|l| if l.trim().is_empty() { String::new() } else { format!("  {l}") })
-        .collect::<Vec<_>>()
-        .join("\n")
+    body.to_string()
 }
 
 pub(super) fn extra_flags_str(fields: &HashMap<String, Value>) -> String {
@@ -162,8 +209,22 @@ pub(super) fn extra_flags_str(fields: &HashMap<String, Value>) -> String {
 
 pub(super) fn inject_extra_flags_after_cmd(cmd: &str, extra: &str) -> String {
     let trimmed = cmd.trim();
+    if trimmed.starts_with('(') || trimmed.starts_with('{') {
+        return trimmed.to_string();
+    }
     if let Some(sp) = trimmed.find(char::is_whitespace) {
-        format!("{} {extra}{}", &trimmed[..sp], &trimmed[sp..])
+        let first = &trimmed[..sp];
+        let rest = trimmed[sp..].trim_start();
+        // Keep subcommand verbs intact (`git log` -> `git log -n 5`, not `git -n 5 log`).
+        if matches!(first, "git" | "cargo" | "docker" | "kubectl" | "systemctl" | "npm" | "pnpm") {
+            let sub_end = rest.find(char::is_whitespace).unwrap_or(rest.len());
+            let sub = &rest[..sub_end];
+            if !sub.is_empty() && !sub.starts_with('-') && sub.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') {
+                let tail = &rest[sub_end..];
+                return format!("{first} {sub} {extra}{tail}");
+            }
+        }
+        format!("{first} {extra}{}", &trimmed[sp..])
     } else {
         format!("{trimmed} {extra}")
     }
@@ -205,7 +266,9 @@ pub(super) fn format_run_sh_env_value(
         "stepper" => {
             let def = c.default.as_ref().and_then(|v| v.as_i64()).unwrap_or(1);
             let n = fields.get(&c.field).and_then(|v| v.as_i64()).unwrap_or(def);
-            let n = n.clamp(c.min.unwrap_or(i64::MIN), c.max.unwrap_or(i64::MAX));
+            let lo = c.min.unwrap_or(i64::MIN);
+            let hi = c.max.unwrap_or(i64::MAX);
+            let n = n.clamp(lo.min(hi), lo.max(hi));
             n.to_string()
         }
         "select" => {
@@ -277,8 +340,18 @@ pub(super) fn is_reserved_control_env(name: &str) -> bool {
             | "SHELL"
             | "USER"
             | "TERM"
+            | "UID"
+            | "EUID"
+            | "PPID"
+            | "CDPATH"
+            | "GLOBIGNORE"
+            | "SHELLOPTS"
+            | "PROMPT_COMMAND"
+            | "PS4"
+            | "TMPDIR"
             | "LD_PRELOAD"
             | "LD_LIBRARY_PATH"
+            | "LD_AUDIT"
             | "BASH_ENV"
             | "ENV"
     ) || name.starts_with("BASH_")

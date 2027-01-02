@@ -22,6 +22,7 @@ pub use live::evaluate_live_preview;
 pub use process::{
     read_bounded_spool, run_full_graph_in_matrix, strip_ansi_clean, suggest_cli_flags,
 };
+pub(crate) use safety::is_node_risky;
 pub use safety::is_safe_pure_bash;
 
 use crate::graph::GraphState;
@@ -29,7 +30,7 @@ use crate::nodes::NodeRegistry;
 use crate::protocol::{EffectReceipt, NodeScope, RunResult};
 use crate::session::DebugStepRecord;
 use process::{compute_line_diff, count_lines, head_lines, is_allowed_capture_path, read_bounded_file};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 pub const MAX_STDERR_BYTES: usize = 32 * 1024;
@@ -42,7 +43,243 @@ pub const MAX_HELP_BYTES: usize = 64 * 1024;
 pub struct LivePreviewResult {
     pub scopes: HashMap<u32, NodeScope>,
     pub effects: Vec<EffectReceipt>,
-    pub data_out: HashMap<u32, Vec<u8>>,
+}
+
+/// Shared source input for canonical `OUT` aggregation across live preview, debug scope overlay,
+/// and debug `RunResult` synthesis (preventing stderr duplication, `OUT.stderr` drops, and `OUT.exit` order bugs).
+pub(super) struct OutWireSource<'a> {
+    pub from_node: u32,
+    pub from_port: &'a str,
+    pub to_port: &'a str,
+    pub is_stderr_wire: bool,
+    pub bytes: &'a [u8],
+    pub stderr_head: &'a [String],
+    pub exit_code: Option<i32>,
+    pub exit_failed: bool,
+    pub duration_ms: Option<u64>,
+}
+
+pub(super) fn aggregate_out_sources(
+    sources: &[OutWireSource<'_>],
+) -> (Vec<u8>, Vec<String>, Option<i32>, bool, u64) {
+    let mut combined_out = Vec::new();
+    let mut combined_err = Vec::new();
+    let mut explicit_exit_code: Option<i32> = None;
+    let mut fallback_code: Option<i32> = None;
+    let mut any_failed = false;
+    let mut total_ms: u64 = 0;
+    let mut seen_ms_nodes: HashSet<u32> = HashSet::new();
+    let mut seen_err_nodes: HashSet<u32> = HashSet::new();
+    // If a node already has an explicit wire to `OUT.stderr`, don't also copy its `stderr_head`
+    // passively when processing its `OUT.stdout` wire.
+    let explicit_stderr_nodes: HashSet<u32> = sources
+        .iter()
+        .filter(|s| s.to_port == "stderr")
+        .map(|s| s.from_node)
+        .collect();
+
+    for s in sources {
+        if let Some(c) = s.exit_code {
+            if s.to_port == "exit" {
+                explicit_exit_code = Some(c);
+            } else if fallback_code.is_none() || c != 0 {
+                fallback_code = Some(c);
+            }
+        }
+        if s.exit_failed {
+            any_failed = true;
+        }
+        if seen_ms_nodes.insert(s.from_node) {
+            if let Some(ms) = s.duration_ms {
+                total_ms = total_ms.saturating_add(ms);
+            }
+        }
+        if s.to_port == "stderr" {
+            if s.is_stderr_wire || s.from_port == "stderr" {
+                if seen_err_nodes.insert(s.from_node) {
+                    if !s.stderr_head.is_empty() {
+                        combined_err.extend(s.stderr_head.iter().cloned());
+                    } else if !s.bytes.is_empty() {
+                        combined_err.extend(head_lines(s.bytes, MAX_STDERR_HEAD_LINES));
+                    }
+                }
+            } else {
+                // `Node.out -> OUT.stderr` routes stdout bytes into stderr!
+                combined_err.extend(head_lines(s.bytes, MAX_STDERR_HEAD_LINES));
+            }
+        } else if s.to_port != "exit" {
+            let rem = MAX_PREVIEW_BYTES.saturating_sub(combined_out.len());
+            if rem > 0 && !s.bytes.is_empty() {
+                let take_n = s.bytes.len().min(rem);
+                combined_out.extend_from_slice(&s.bytes[..take_n]);
+            }
+            // Only forward incidental `stderr_head` when this is NOT a `stderr -> OUT.stdout` wire
+            // and this producer isn't already explicitly wired to `OUT.stderr`.
+            if !s.is_stderr_wire
+                && s.from_port != "stderr"
+                && !explicit_stderr_nodes.contains(&s.from_node)
+                && seen_err_nodes.insert(s.from_node)
+            {
+                combined_err.extend(s.stderr_head.iter().cloned());
+            }
+        }
+    }
+    combined_err.truncate(MAX_STDERR_HEAD_LINES);
+    (
+        combined_out,
+        combined_err,
+        explicit_exit_code.or(fallback_code),
+        any_failed,
+        total_ms,
+    )
+}
+
+/// Shared 4-mode `Tap` scope renderer (`stderr`, `status`, `value`, `stream`) for both live preview
+/// and step-debugger overlays.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn build_tap_scope(
+    mode: &str,
+    src_name: &str,
+    src_status_text: &str,
+    in_bytes: &[u8],
+    err_raw: &[u8],
+    out_head_fallback: &[String],
+    err_head: &[String],
+    up_code: Option<i32>,
+    up_failed: bool,
+    ms: Option<u64>,
+    status_prefix: &str,
+) -> NodeScope {
+    match mode {
+        "stderr" => {
+            let lines_vec = if !err_head.is_empty() {
+                err_head.to_vec()
+            } else {
+                head_lines(err_raw, MAX_STDERR_HEAD_LINES)
+            };
+            let ln = lines_vec.len();
+            let err_bytes = if !err_raw.is_empty() {
+                err_raw.len()
+            } else {
+                lines_vec.iter().map(|s| s.len() + 1).sum()
+            };
+            NodeScope {
+                in_lines: ln,
+                out_lines: ln,
+                out_bytes: err_bytes,
+                in_head: lines_vec.clone(),
+                out_head: lines_vec.clone(),
+                stderr_head: lines_vec,
+                exit_code: up_code,
+                exit_failed: ln > 0 || up_failed,
+                duration_ms: ms,
+                status_text: format!("{status_prefix}stderr · {ln} ln"),
+                pinned: false,
+                lifecycle: if ln > 0 { "done_err" } else { "done_ok" }.into(),
+                scope_mode: "stderr".into(),
+            }
+        }
+        "status" => {
+            let c = up_code.unwrap_or(0);
+            let pulse_line = if !up_failed {
+                format!(
+                    "● PULSE OK · exit {c}{}",
+                    ms.map(|m| format!(" ({m}ms)")).unwrap_or_default()
+                )
+            } else {
+                format!(
+                    "✕ FAULT · exit {c}{}",
+                    ms.map(|m| format!(" ({m}ms)")).unwrap_or_default()
+                )
+            };
+            let head = vec![
+                pulse_line,
+                format!("source: {src_name} ({src_status_text})"),
+            ];
+            NodeScope {
+                in_lines: 1,
+                out_lines: head.len(),
+                out_bytes: 0,
+                in_head: head.clone(),
+                out_head: head,
+                stderr_head: Vec::new(),
+                exit_code: Some(c),
+                exit_failed: up_failed,
+                duration_ms: ms,
+                status_text: if c == 0 {
+                    "exit 0".into()
+                } else {
+                    format!("exit {c}")
+                },
+                pinned: false,
+                lifecycle: if !up_failed { "done_ok" } else { "done_err" }.into(),
+                scope_mode: "status".into(),
+            }
+        }
+        "value" => {
+            let raw_head = if !out_head_fallback.is_empty() {
+                out_head_fallback.to_vec()
+            } else {
+                head_lines(in_bytes, MAX_SCOPE_HEAD_LINES)
+            };
+            let lines = raw_head.len();
+            let out_b = in_bytes.len();
+            NodeScope {
+                in_lines: lines,
+                out_lines: lines,
+                out_bytes: out_b,
+                in_head: raw_head.clone(),
+                out_head: raw_head,
+                stderr_head: err_head.to_vec(),
+                exit_code: up_code,
+                exit_failed: up_failed,
+                duration_ms: ms,
+                status_text: format!("{lines} val"),
+                pinned: false,
+                lifecycle: if !up_failed { "done_ok" } else { "done_err" }.into(),
+                scope_mode: "value".into(),
+            }
+        }
+        _ => {
+            let (lines, out_b, head) = if !in_bytes.is_empty() {
+                (
+                    count_lines(in_bytes),
+                    in_bytes.len(),
+                    head_lines(in_bytes, MAX_SCOPE_HEAD_LINES),
+                )
+            } else {
+                (
+                    out_head_fallback.len(),
+                    out_head_fallback.iter().map(|s| s.len() + 1).sum(),
+                    out_head_fallback.to_vec(),
+                )
+            };
+            NodeScope {
+                in_lines: lines,
+                out_lines: lines,
+                out_bytes: out_b,
+                in_head: head.clone(),
+                out_head: head,
+                stderr_head: err_head.to_vec(),
+                exit_code: up_code,
+                exit_failed: up_failed,
+                duration_ms: ms,
+                status_text: if status_prefix.is_empty() {
+                    format!("{lines} ln · {}", format_bytes(out_b))
+                } else {
+                    format!("{status_prefix}{lines} ln")
+                },
+                pinned: false,
+                lifecycle: if up_failed || !err_head.is_empty() {
+                    "done_err"
+                } else {
+                    "done_ok"
+                }
+                .into(),
+                scope_mode: "stream".into(),
+            }
+        }
+    }
 }
 
 pub struct RunResultMeta<'a> {

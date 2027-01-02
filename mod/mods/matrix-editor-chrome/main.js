@@ -12,19 +12,19 @@ const ICON_FULL = "mods/matrix-editor-chrome/icons/fullscreen.svg";
 const ICON_RESTORE = "mods/matrix-editor-chrome/icons/restore.svg";
 const ICON_CLOSE = "mods/matrix-editor-chrome/icons/close.svg";
 
-const BG_BAR = "#0a1611";
-const BG_FOOT = "#07100c";
-const INPUT_BG = "#0d1a14";
-const BORDER = "#1d352a";
-const BORDER_SUB = "#152820";
-const WHITE = "#eaf6ef";
-const FG = "#cfe6da";
-const MUTED = "#7ca392";
-const DIM = "#4d7060";
-const CYAN = "#00e5ff";
-const GREEN = "#00e676";
-const AMBER = "#ffca28";
-const RED = "#ff5252";
+const BG_BAR = "#0c1410";
+const BG_FOOT = "#080d0a";
+const INPUT_BG = "#08100c";
+const BORDER = "#22362b";
+const BORDER_SUB = "#16231c";
+const WHITE = "#f3faf5";
+const FG = "#ddf7e5";
+const MUTED = "#92b89d";
+const DIM = "#5f7f6b";
+const CYAN = "#6fe3d3";
+const GREEN = "#7ee2a0";
+const AMBER = "#ffb547";
+const RED = "#ff6b6b";
 
 function alpha(hex, a) {
   const s = String(hex || CYAN).slice(0, 7);
@@ -83,11 +83,18 @@ function isOwnerTabActive(st) {
 }
 
 function sendMatrixAction(payload, st = null, allowCrossTab = false) {
+  if (!shared("matrix.open")) return false;
   const onOwnerTab = !st || isOwnerTabActive(st);
   if (!onOwnerTab) {
     if (!allowCrossTab) return false;
     try {
-      setShared("matrix.chrome.req", { at: Date.now(), payload });
+      const now = Date.now();
+      const cur = shared("matrix.chrome.req");
+      const list = Array.isArray(cur)
+        ? cur.filter(x => x && (now - Number(x.at || 0)) < 5000).slice(-15)
+        : [];
+      list.push({ at: now, payload });
+      setShared("matrix.chrome.req", list);
       return true;
     } catch (_) {
       return false;

@@ -5,9 +5,9 @@ use super::layout::{
 };
 use super::wiring::{
     add_wire_checked, auto_wire_compatible, best_compatible_in_port, best_compatible_out_port,
-    bridge_and_detach_node, cleanup_removed_node_refs, default_in_port, default_out_port,
-    find_auto_wire_pairs, find_left_splice_wire, find_right_splice_wire, node_in_ports,
-    node_out_ports, port_pair_priority, rewire_port_insertion,
+    bridge_and_detach_node, can_connect_ports, cleanup_removed_node_refs, default_in_port,
+    default_out_port, find_auto_wire_pairs, find_left_splice_wire, find_right_splice_wire,
+    node_in_ports, node_out_ports, port_pair_priority, rewire_port_insertion,
 };
 use crate::graph::{GraphNode, GraphState, GraphWire};
 use crate::nodes::NodeRegistry;
@@ -218,11 +218,18 @@ pub(super) fn apply_patch_cmd(
             }
             let movable: Vec<(u32, i32, i32)> = moves
                 .into_iter()
-                .filter(|(nid, _, _)| {
-                    sess.graph
-                        .node(*nid)
-                        .map(|n| n.node_type != "container")
-                        .unwrap_or(false)
+                .filter_map(|(nid, gx, gy)| {
+                    let n = sess.graph.node(nid)?;
+                    if n.node_type == "container" {
+                        return None;
+                    }
+                    let cgx = gx.clamp(-10000, 10000);
+                    let cgy = gy.clamp(-10000, 10000);
+                    if n.gx != cgx || n.gy != cgy {
+                        Some((nid, cgx, cgy))
+                    } else {
+                        None
+                    }
                 })
                 .collect();
             if movable.is_empty() {
@@ -230,10 +237,10 @@ pub(super) fn apply_patch_cmd(
             }
             sess.push_undo();
             let mut moved_ids = Vec::new();
-            for (nid, gx, gy) in movable {
+            for (nid, cgx, cgy) in movable {
                 if let Some(n) = sess.graph.node_mut(nid) {
-                    n.gx = gx.clamp(-10000, 10000);
-                    n.gy = gy.clamp(-10000, 10000);
+                    n.gx = cgx;
+                    n.gy = cgy;
                     moved_ids.push(nid);
                 }
             }
@@ -277,9 +284,11 @@ pub(super) fn apply_patch_cmd(
             let Some(wire) = sess.graph.wires.iter().find(|w| w.id == wire_id).cloned() else {
                 return Err(format!("wire {wire_id} not found"));
             };
-            let ni = default_in_port(&canon, reg)
+            let ni = best_compatible_in_port(&canon, wire.kind, &wire.from_port, reg)
+                .or_else(|| default_in_port(&canon, reg))
                 .ok_or_else(|| format!("'{canon}' has no input port to splice onto a wire"))?;
-            let no = default_out_port(&canon, reg)
+            let no = best_compatible_out_port(&canon, wire.kind, &wire.to_port, reg)
+                .or_else(|| default_out_port(&canon, reg))
                 .ok_or_else(|| format!("'{canon}' has no output port to splice onto a wire"))?;
 
             let from_pos = sess
@@ -356,14 +365,18 @@ pub(super) fn apply_patch_cmd(
             if ntype == "container" {
                 return Ok(());
             }
-            let Some(ni) = default_in_port(&ntype, reg) else {
+            let Some(ni) = best_compatible_in_port(&ntype, wire.kind, &wire.from_port, reg)
+                .or_else(|| default_in_port(&ntype, reg))
+            else {
                 return Ok(());
             };
-            let Some(no) = default_out_port(&ntype, reg) else {
+            let Some(no) = best_compatible_out_port(&ntype, wire.kind, &wire.to_port, reg)
+                .or_else(|| default_out_port(&ntype, reg))
+            else {
                 return Ok(());
             };
             sess.push_undo();
-            bridge_and_detach_node(&mut sess.graph, node_id);
+            bridge_and_detach_node(&mut sess.graph, node_id, reg);
             if let Some(n) = sess.graph.node_mut(node_id) {
                 if let (Some(x), Some(y)) = (drop_gx, drop_gy) {
                     n.gx = x.clamp(-10000, 10000);
@@ -651,7 +664,7 @@ pub(super) fn apply_patch_cmd(
                     return Ok(());
                 }
                 sess.push_undo();
-                bridge_and_detach_node(&mut sess.graph, nid);
+                bridge_and_detach_node(&mut sess.graph, nid, reg);
                 if let Some(n) = sess.graph.node_mut(nid) {
                     n.gx = target.gx;
                     n.gy = target.gy;
@@ -723,20 +736,13 @@ pub(super) fn apply_patch_cmd(
                 .wires
                 .retain(|w| w.from_node != target_node && w.to_node != target_node);
 
-            if sess.graph.gate_node_id == Some(target_node) {
-                sess.graph.gate_node_id = Some(rep_id);
-            }
+            cleanup_removed_node_refs(sess, &[target_node], Some(rep_id));
             if sess.pinned_node_id == Some(target_node) {
                 sess.pinned_node_id = if rep_type == target.node_type {
                     Some(rep_id)
                 } else {
                     None
                 };
-            }
-            if let Some(pos) = sess.graph.breakpoints.iter().position(|&id| id == target_node) {
-                sess.graph.breakpoints[pos] = rep_id;
-                sess.graph.breakpoints.sort_unstable();
-                sess.graph.breakpoints.dedup();
             }
 
             let rep_ins = node_in_ports(&rep_type, reg);
@@ -894,7 +900,7 @@ pub(super) fn apply_patch_cmd(
                 .map(|n| node_grid_size(n, reg))
                 .unwrap_or_else(|| node_type_default_size(&ntype, reg));
             sess.push_undo();
-            bridge_and_detach_node(&mut sess.graph, node_id);
+            bridge_and_detach_node(&mut sess.graph, node_id, reg);
             if let Some(n) = sess.graph.node_mut(node_id) {
                 match (drop_gx, drop_gy) {
                     (Some(x), Some(y)) => {
@@ -948,6 +954,15 @@ pub(super) fn apply_patch_cmd(
             to_node,
             to_port,
         } => {
+            if !can_connect_ports(&sess.graph, from_node, &from_port, to_node, &to_port, reg) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("Incompatible or unknown ports '{from_port}' -> '{to_port}'"),
+                    node_id: Some(to_node),
+                    help: None,
+                });
+                return Ok(());
+            }
             if sess.graph.would_cycle(from_node, to_node) {
                 problems.push(Diagnostic {
                     severity: "error".into(),
@@ -981,6 +996,15 @@ pub(super) fn apply_patch_cmd(
             let Some(orig) = sess.graph.wires.iter().find(|w| w.id == wire_id).cloned() else {
                 return Err(format!("wire {wire_id} not found"));
             };
+            if !can_connect_ports(&sess.graph, orig.from_node, &orig.from_port, to_node, &to_port, reg) {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("Cannot replug '{}' onto incompatible port '{to_port}'", orig.from_port),
+                    node_id: Some(to_node),
+                    help: None,
+                });
+                return Ok(());
+            }
             if sess
                 .graph
                 .would_cycle_ignoring(orig.from_node, to_node, Some(wire_id))
@@ -1041,20 +1065,17 @@ pub(super) fn apply_patch_cmd(
 
             if node_ids.len() == 1 && wire_ids.is_empty() {
                 let nid = node_ids[0];
-                bridge_and_detach_node(&mut sess.graph, nid);
+                bridge_and_detach_node(&mut sess.graph, nid, reg);
                 sess.graph.nodes.retain(|n| n.id != nid);
-                if sess.graph.gate_node_id == Some(nid) {
-                    sess.graph.gate_node_id = None;
-                }
+                cleanup_removed_node_refs(sess, &[nid], None);
                 if sess.pinned_node_id == Some(nid) {
                     sess.pinned_node_id = None;
                 }
-                sess.graph.breakpoints.retain(|&id| id != nid);
                 sess.graph.dirty_topology = true;
                 return Ok(());
             }
 
-            let nset: HashSet<u32> = node_ids.into_iter().collect();
+            let nset: HashSet<u32> = node_ids.iter().copied().collect();
             let wset: HashSet<u32> = wire_ids.into_iter().collect();
             sess.graph.nodes.retain(|n| !nset.contains(&n.id));
             sess.graph.wires.retain(|w| {
@@ -1062,12 +1083,7 @@ pub(super) fn apply_patch_cmd(
                     && !nset.contains(&w.from_node)
                     && !nset.contains(&w.to_node)
             });
-            sess.graph.breakpoints.retain(|id| !nset.contains(id));
-            if let Some(gid) = sess.graph.gate_node_id {
-                if nset.contains(&gid) {
-                    sess.graph.gate_node_id = None;
-                }
-            }
+            cleanup_removed_node_refs(sess, &node_ids, None);
             if let Some(pid) = sess.pinned_node_id {
                 if nset.contains(&pid) {
                     sess.pinned_node_id = None;
@@ -1233,6 +1249,14 @@ pub(super) fn apply_patch_cmd(
                 })
                 .map(|sn| sn.id);
 
+            let sink_local_id = sub
+                .nodes
+                .iter()
+                .filter(|sn| !sub.wires.iter().any(|w| w.from_node == sn.id))
+                .max_by_key(|sn| (sn.gx, sn.id))
+                .or_else(|| sub.nodes.last())
+                .map(|sn| sn.id);
+
             let mut id_map = HashMap::new();
             let mut added_ids = Vec::new();
             let mut first_new = None;
@@ -1243,7 +1267,9 @@ pub(super) fn apply_patch_cmd(
                 if entry_local_id == Some(old) || first_new.is_none() {
                     first_new = Some(nid);
                 }
-                last_new = Some(nid);
+                if sink_local_id == Some(old) {
+                    last_new = Some(nid);
+                }
                 added_ids.push(nid);
                 id_map.insert(old, nid);
                 sess.graph.nodes.push(GraphNode {
@@ -1260,6 +1286,9 @@ pub(super) fn apply_patch_cmd(
                     alt_matches: sn.alt_matches,
                 });
             }
+            if last_new.is_none() {
+                last_new = added_ids.last().copied();
+            }
             for sw in sub.wires {
                 if let (Some(&f), Some(&t)) = (id_map.get(&sw.from_node), id_map.get(&sw.to_node)) {
                     let wid = sess.graph.alloc_wire_id();
@@ -1275,24 +1304,38 @@ pub(super) fn apply_patch_cmd(
                 }
             }
             if let Some(first_id) = first_new {
+                let first_type = sess.graph.node(first_id).map(|n| n.node_type.clone()).unwrap_or_default();
                 for iw in incoming {
+                    let target_p = if can_connect_ports(&sess.graph, iw.from_node, &iw.from_port, first_id, &iw.to_port, reg) {
+                        iw.to_port.clone()
+                    } else {
+                        best_compatible_in_port(&first_type, iw.kind, &iw.from_port, reg)
+                            .unwrap_or_else(|| iw.to_port.clone())
+                    };
                     add_wire_checked(
                         &mut sess.graph,
                         iw.from_node,
                         &iw.from_port,
                         first_id,
-                        &iw.to_port,
+                        &target_p,
                         reg,
                         problems,
                     );
                 }
             }
             if let Some(last_id) = last_new {
+                let last_type = sess.graph.node(last_id).map(|n| n.node_type.clone()).unwrap_or_default();
                 for ow in outgoing {
+                    let src_p = if can_connect_ports(&sess.graph, last_id, &ow.from_port, ow.to_node, &ow.to_port, reg) {
+                        ow.from_port.clone()
+                    } else {
+                        best_compatible_out_port(&last_type, ow.kind, &ow.to_port, reg)
+                            .unwrap_or_else(|| ow.from_port.clone())
+                    };
                     add_wire_checked(
                         &mut sess.graph,
                         last_id,
-                        &ow.from_port,
+                        &src_p,
                         ow.to_node,
                         &ow.to_port,
                         reg,
@@ -1377,21 +1420,25 @@ pub(super) fn apply_patch_cmd(
                 ..Default::default()
             });
             for iw in ext_in {
+                let dst_p = best_compatible_in_port("script", iw.kind, &iw.from_port, reg)
+                    .unwrap_or_else(|| "in".to_string());
                 add_wire_checked(
                     &mut sess.graph,
                     iw.from_node,
                     &iw.from_port,
                     sid,
-                    "in",
+                    &dst_p,
                     reg,
                     problems,
                 );
             }
             for ow in ext_out {
+                let src_p = best_compatible_out_port("script", ow.kind, &ow.to_port, reg)
+                    .unwrap_or_else(|| "out".to_string());
                 add_wire_checked(
                     &mut sess.graph,
                     sid,
-                    "out",
+                    &src_p,
                     ow.to_node,
                     &ow.to_port,
                     reg,
@@ -1458,20 +1505,31 @@ pub(super) fn apply_patch_cmd(
 
             let mut id_map = HashMap::new();
             let mut first_new = None;
+            let mut last_new = None;
             let mut added_ids = Vec::new();
+            let sink_local_id = parsed
+                .nodes
+                .iter()
+                .filter(|pn| !parsed.wires.iter().any(|w| w.from_node == pn.id))
+                .max_by_key(|pn| (pn.gx, pn.id))
+                .or_else(|| parsed.nodes.last())
+                .map(|pn| pn.id);
             for pn in parsed.nodes {
                 let old = pn.id;
                 let nid = sess.graph.alloc_node_id();
                 if first_new.is_none() {
                     first_new = Some(nid);
                 }
+                if sink_local_id == Some(old) {
+                    last_new = Some(nid);
+                }
                 id_map.insert(old, nid);
                 added_ids.push(nid);
                 sess.graph.nodes.push(GraphNode {
                     id: nid,
                     node_type: pn.node_type,
-                    gx: pn.gx - 2 + base_x,
-                    gy: pn.gy - 2 + base_y,
+                    gx: (pn.gx - 2 + base_x).clamp(-10000, 10000),
+                    gy: (pn.gy - 2 + base_y).clamp(-10000, 10000),
                     gw: pn.gw,
                     gh: pn.gh,
                     fields: pn.fields,
@@ -1497,6 +1555,38 @@ pub(super) fn apply_patch_cmd(
             }
             if append_pipe {
                 if let (Some(t), Some(first_id)) = (tail, first_new) {
+                    let out_wires: Vec<GraphWire> = sess
+                        .graph
+                        .wires
+                        .iter()
+                        .filter(|w| {
+                            w.from_node == t.id
+                                && w.role == WireRole::Pipe
+                                && sess
+                                    .graph
+                                    .node(w.to_node)
+                                    .map(|n| n.node_type == "out")
+                                    .unwrap_or(false)
+                        })
+                        .cloned()
+                        .collect();
+                    if !out_wires.is_empty() {
+                        let ow_ids: HashSet<u32> = out_wires.iter().map(|w| w.id).collect();
+                        sess.graph.wires.retain(|w| !ow_ids.contains(&w.id));
+                        if let Some(last_id) = last_new {
+                            for ow in out_wires {
+                                add_wire_checked(
+                                    &mut sess.graph,
+                                    last_id,
+                                    "out",
+                                    ow.to_node,
+                                    &ow.to_port,
+                                    reg,
+                                    problems,
+                                );
+                            }
+                        }
+                    }
                     add_wire_checked(&mut sess.graph, t.id, "out", first_id, "in", reg, problems);
                 }
             }
@@ -1559,31 +1649,23 @@ pub(super) fn apply_patch_cmd(
 
         MatrixCommand::Undo => {
             if let Some(prev) = sess.undo.pop() {
-                sess.redo.push(sess.graph.clone());
-                sess.redo_pins.push(sess.pinned_node_id);
-                sess.graph = prev;
-                if let Some(prev_pin) = sess.undo_pins.pop() {
-                    sess.pinned_node_id = prev_pin.filter(|&pid| sess.graph.node(pid).is_some());
-                } else if let Some(pid) = sess.pinned_node_id {
-                    if sess.graph.node(pid).is_none() {
-                        sess.pinned_node_id = None;
-                    }
-                }
+                sess.redo.push(sess.snapshot());
+                sess.graph = prev.graph;
+                sess.pinned_node_id = prev
+                    .pinned_node_id
+                    .filter(|&pid| sess.graph.node(pid).is_some());
+                sess.spool_path = prev.spool_path;
             }
         }
 
         MatrixCommand::Redo => {
             if let Some(next) = sess.redo.pop() {
-                sess.undo.push(sess.graph.clone());
-                sess.undo_pins.push(sess.pinned_node_id);
-                sess.graph = next;
-                if let Some(next_pin) = sess.redo_pins.pop() {
-                    sess.pinned_node_id = next_pin.filter(|&pid| sess.graph.node(pid).is_some());
-                } else if let Some(pid) = sess.pinned_node_id {
-                    if sess.graph.node(pid).is_none() {
-                        sess.pinned_node_id = None;
-                    }
-                }
+                sess.undo.push(sess.snapshot());
+                sess.graph = next.graph;
+                sess.pinned_node_id = next
+                    .pinned_node_id
+                    .filter(|&pid| sess.graph.node(pid).is_some());
+                sess.spool_path = next.spool_path;
             }
         }
 

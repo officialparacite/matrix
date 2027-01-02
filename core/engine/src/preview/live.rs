@@ -1,12 +1,16 @@
 //! Safe automatic live preview evaluator for pure/read nodes.
 use super::process::{count_lines, head_lines, read_bounded_spool, run_pure_stage};
 use super::safety::{evaluate_effect_receipts, is_safe_pure_bash};
-use super::{format_bytes, LivePreviewResult, MAX_PREVIEW_BYTES, MAX_SCOPE_HEAD_LINES, MAX_STDERR_HEAD_LINES};
+use super::{
+    aggregate_out_sources, build_tap_scope, format_bytes, LivePreviewResult, OutWireSource,
+    MAX_SCOPE_HEAD_LINES, MAX_STDERR_HEAD_LINES,
+};
 use crate::graph::GraphState;
-use crate::nodes::NodeRegistry;
+use crate::nodes::{NodeRegistry, RunShParsed};
 use crate::protocol::*;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::Arc;
 
 /// Evaluate live telemetry scopes + virtual dry-run EffectReceipts across both pinned
 /// terminal-block pipelines AND safe scratch/read graphs.
@@ -18,8 +22,9 @@ pub fn evaluate_live_preview(
     spool_path: Option<&str>,
 ) -> LivePreviewResult {
     let mut scopes: HashMap<u32, NodeScope> = HashMap::new();
-    let mut data_out: HashMap<u32, Vec<u8>> = HashMap::new();
-    let mut data_err: HashMap<u32, Vec<u8>> = HashMap::new();
+    let mut data_out: HashMap<u32, Arc<[u8]>> = HashMap::new();
+    let mut data_err: HashMap<u32, Arc<[u8]>> = HashMap::new();
+    let mut tap_modes: HashMap<u32, &'static str> = HashMap::new();
     let mut exit_codes: HashMap<u32, i32> = HashMap::new();
     let gate_allowed: Option<HashSet<u32>> = graph.gate_node_id.map(|gid| graph.ancestors_of(gid));
     let mut gated_nodes: HashSet<u32> = HashSet::new();
@@ -47,7 +52,7 @@ pub fn evaluate_live_preview(
                         scope_mode: "stream".into(),
                     },
                 );
-                data_out.insert(pid, bytes);
+                data_out.insert(pid, Arc::from(bytes));
                 exit_codes.insert(pid, 0);
             }
         }
@@ -56,9 +61,9 @@ pub fn evaluate_live_preview(
     let max_live_execs: usize = if graph.nodes.len() > 20 { 8 } else { 32 };
     let mut live_execs: usize = 0;
 
-    // 2. Topological pass (bounded iterations to guarantee termination)
+    // 2. Topological pass (bounded to graph node count so chains >64 never stall silently)
     let mut evaluated: HashSet<u32> = data_out.keys().copied().collect();
-    for _pass in 0..graph.nodes.len().min(64) {
+    for _pass in 0..graph.nodes.len().max(1) {
         let mut progressed = false;
         for n in &graph.nodes {
             if evaluated.contains(&n.id) {
@@ -149,7 +154,7 @@ pub fn evaluate_live_preview(
                         ..Default::default()
                     },
                 );
-                data_out.insert(n.id, Vec::new());
+                data_out.insert(n.id, Arc::from(Vec::<u8>::new()));
                 exit_codes.insert(n.id, 0);
                 evaluated.insert(n.id);
                 progressed = true;
@@ -187,14 +192,14 @@ pub fn evaluate_live_preview(
                         ..Default::default()
                     },
                 );
-                data_out.insert(n.id, bytes);
+                data_out.insert(n.id, Arc::from(bytes));
                 exit_codes.insert(n.id, rc);
                 evaluated.insert(n.id);
                 progressed = true;
                 continue;
             }
 
-            // Special Case 0b: `out` (Terminal Out sink) — mirrors wired stdout/stderr/exit live!
+            // Special Case 0b: `out` (Terminal Out sink) — mirrors wired stdout/stderr/exit via shared aggregator!
             if n.node_type == "out" {
                 let in_wires: Vec<&crate::graph::GraphWire> = graph
                     .wires
@@ -218,55 +223,41 @@ pub fn evaluate_live_preview(
                 if !in_wires.iter().all(|w| evaluated.contains(&w.from_node)) {
                     continue;
                 }
-                let mut combined_out = Vec::new();
-                let mut combined_err = Vec::new();
-                let mut final_code: Option<i32> = None;
-                let mut explicit_exit_code: Option<i32> = None;
-                let mut any_failed = false;
-                let mut total_ms: u64 = 0;
-                for iw in &in_wires {
-                    let up_sc = scopes.get(&iw.from_node);
-                    let up_bytes = if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
-                        data_err.get(&iw.from_node).cloned().unwrap_or_default()
-                    } else {
-                        data_out.get(&iw.from_node).cloned().unwrap_or_default()
-                    };
-                    if let Some(c) = exit_codes.get(&iw.from_node).copied() {
-                        if iw.to_port == "exit" {
-                            explicit_exit_code = Some(c);
-                        } else if final_code.is_none() || c != 0 {
-                            final_code = Some(c);
-                        }
-                    }
-                    if up_sc.map(|s| s.exit_failed).unwrap_or(false) {
-                        any_failed = true;
-                    }
-                    if let Some(ms) = up_sc.and_then(|s| s.duration_ms) {
-                        total_ms = total_ms.saturating_add(ms);
-                    }
-                    if iw.to_port == "stderr" {
-                        if iw.from_port == "stderr" {
-                            if let Some(sc) = up_sc {
-                                combined_err.extend(sc.stderr_head.iter().cloned());
-                            }
+                let empty_slice: &[u8] = &[];
+                let empty_head: &[String] = &[];
+                let sources: Vec<OutWireSource<'_>> = in_wires
+                    .iter()
+                    .map(|iw| {
+                        let up_sc = scopes.get(&iw.from_node);
+                        let is_err = iw.role == WireRole::Stderr
+                            || iw.from_port == "stderr"
+                            || tap_modes.get(&iw.from_node).copied() == Some("stderr");
+                        let bytes: &[u8] = if is_err {
+                            data_err
+                                .get(&iw.from_node)
+                                .map(|a| a.as_ref())
+                                .unwrap_or(empty_slice)
                         } else {
-                            combined_err.extend(head_lines(&up_bytes, MAX_STDERR_HEAD_LINES));
+                            data_out
+                                .get(&iw.from_node)
+                                .map(|a| a.as_ref())
+                                .unwrap_or(empty_slice)
+                        };
+                        OutWireSource {
+                            from_node: iw.from_node,
+                            from_port: iw.from_port.as_str(),
+                            to_port: iw.to_port.as_str(),
+                            is_stderr_wire: is_err,
+                            bytes,
+                            stderr_head: up_sc.map(|s| s.stderr_head.as_slice()).unwrap_or(empty_head),
+                            exit_code: exit_codes.get(&iw.from_node).copied(),
+                            exit_failed: up_sc.map(|s| s.exit_failed).unwrap_or(false),
+                            duration_ms: up_sc.and_then(|s| s.duration_ms),
                         }
-                    } else if iw.to_port != "exit" {
-                        let rem = MAX_PREVIEW_BYTES.saturating_sub(combined_out.len());
-                        if rem > 0 {
-                            let take_n = up_bytes.len().min(rem);
-                            combined_out.extend_from_slice(&up_bytes[..take_n]);
-                        }
-                        if iw.from_port != "stderr" {
-                            if let Some(sc) = up_sc {
-                                combined_err.extend(sc.stderr_head.iter().cloned());
-                            }
-                        }
-                    }
-                }
-                final_code = explicit_exit_code.or(final_code);
-                combined_err.truncate(MAX_STDERR_HEAD_LINES);
+                    })
+                    .collect();
+                let (combined_out, combined_err, final_code, any_failed, total_ms) =
+                    aggregate_out_sources(&sources);
                 let out_lines = count_lines(&combined_out);
                 let out_bytes = combined_out.len();
                 let out_head = head_lines(&combined_out, MAX_SCOPE_HEAD_LINES);
@@ -295,31 +286,69 @@ pub fn evaluate_live_preview(
                         scope_mode: "stream".into(),
                     },
                 );
-                data_out.insert(n.id, combined_out);
+                data_out.insert(n.id, Arc::from(combined_out));
                 exit_codes.insert(n.id, final_code.unwrap_or(0));
                 evaluated.insert(n.id);
                 progressed = true;
                 continue;
             }
 
-            // Special Case 0: Bypassed / Muted module (`m`)
+            // Special Case 0: Bypassed / Muted module (`m`) — supports Pipe, Stderr, List, and gated/paused propagation!
             if n.bypassed {
-                let in_wire = graph
-                    .wires
-                    .iter()
-                    .find(|w| w.to_node == n.id && w.role == WireRole::Pipe);
-                let in_bytes = if let Some(iw) = in_wire {
-                    let Some(b) = data_out.get(&iw.from_node).cloned() else {
+                let in_wire = graph.wires.iter().find(|w| {
+                    w.to_node == n.id
+                        && matches!(w.role, WireRole::Pipe | WireRole::Stderr | WireRole::List)
+                });
+                let mut err_arc: Option<Arc<[u8]>> = None;
+                let in_arc: Arc<[u8]> = if let Some(iw) = in_wire {
+                    if !evaluated.contains(&iw.from_node) {
                         continue;
-                    };
-                    b
+                    }
+                    if gated_nodes.contains(&iw.from_node) {
+                        gated_nodes.insert(n.id);
+                        scopes.insert(
+                            n.id,
+                            NodeScope {
+                                status_text: "gated".into(),
+                                lifecycle: "gated".into(),
+                                scope_mode: "idle".into(),
+                                ..Default::default()
+                            },
+                        );
+                        evaluated.insert(n.id);
+                        progressed = true;
+                        continue;
+                    }
+                    err_arc = data_err.get(&iw.from_node).cloned();
+                    if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+                        data_err
+                            .get(&iw.from_node)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::from(Vec::<u8>::new()))
+                    } else if let Some(b) = data_out.get(&iw.from_node).cloned() {
+                        b
+                    } else {
+                        // Upstream evaluated without output (paused/waiting/error) — don't stall downstream!
+                        scopes.insert(
+                            n.id,
+                            NodeScope {
+                                status_text: "muted (waiting)".into(),
+                                lifecycle: "muted".into(),
+                                scope_mode: "idle".into(),
+                                ..Default::default()
+                            },
+                        );
+                        evaluated.insert(n.id);
+                        progressed = true;
+                        continue;
+                    }
                 } else {
-                    Vec::new()
+                    Arc::from(Vec::<u8>::new())
                 };
                 let up_code = in_wire.and_then(|iw| exit_codes.get(&iw.from_node).copied());
-                let lines = count_lines(&in_bytes);
-                let out_b = in_bytes.len();
-                let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
+                let lines = count_lines(&in_arc);
+                let out_b = in_arc.len();
+                let head = head_lines(&in_arc, MAX_SCOPE_HEAD_LINES);
                 scopes.insert(
                     n.id,
                     NodeScope {
@@ -328,7 +357,10 @@ pub fn evaluate_live_preview(
                         out_bytes: out_b,
                         in_head: head.clone(),
                         out_head: head,
-                        stderr_head: Vec::new(),
+                        stderr_head: err_arc
+                            .as_deref()
+                            .map(|e| head_lines(e, MAX_STDERR_HEAD_LINES))
+                            .unwrap_or_default(),
                         exit_code: up_code,
                         exit_failed: false,
                         duration_ms: Some(0),
@@ -338,7 +370,10 @@ pub fn evaluate_live_preview(
                         scope_mode: "stream".into(),
                     },
                 );
-                data_out.insert(n.id, in_bytes);
+                data_out.insert(n.id, in_arc);
+                if let Some(ea) = err_arc {
+                    data_err.insert(n.id, ea);
+                }
                 if let Some(c) = up_code {
                     exit_codes.insert(n.id, c);
                 }
@@ -347,7 +382,7 @@ pub fn evaluate_live_preview(
                 continue;
             }
 
-            // Special Case A: Universal Auto-Morphing `tap` — inspects ANY signal wire!
+            // Special Case A: Universal Auto-Morphing `tap` — preserves signal mode across multi-hop `Tap -> Tap`!
             if n.node_type == "tap" {
                 let in_wire = graph.wires.iter().find(|w| w.to_node == n.id);
                 let Some(iw) = in_wire else {
@@ -367,131 +402,58 @@ pub fn evaluate_live_preview(
                 if !evaluated.contains(&iw.from_node) {
                     continue;
                 }
-                let up_scope = scopes.get(&iw.from_node).cloned();
+                let up_scope = scopes.get(&iw.from_node);
                 let up_code = exit_codes.get(&iw.from_node).copied();
-                let up_failed = up_scope.as_ref().map(|s| s.exit_failed).unwrap_or(false);
+                let up_failed = up_scope.map(|s| s.exit_failed).unwrap_or(false);
                 let up_node = graph.node(iw.from_node);
-                let ms = up_scope.as_ref().and_then(|s| s.duration_ms);
-                let err_head = up_scope.as_ref().map(|s| s.stderr_head.clone()).unwrap_or_default();
-                let err_raw = data_err.get(&iw.from_node).cloned().unwrap_or_default();
+                let ms = up_scope.and_then(|s| s.duration_ms);
+                let err_head: &[String] = up_scope.map(|s| s.stderr_head.as_slice()).unwrap_or(&[]);
+                let out_head_fb: &[String] = up_scope.map(|s| s.out_head.as_slice()).unwrap_or(&[]);
+                let empty_arc: Arc<[u8]> = Arc::from(Vec::<u8>::new());
+                let err_arc = data_err.get(&iw.from_node).cloned().unwrap_or_else(|| empty_arc.clone());
+                let out_arc = data_out.get(&iw.from_node).cloned().unwrap_or_else(|| empty_arc.clone());
+                let src_name = up_node
+                    .and_then(|u| reg.get(&u.node_type).map(|r| r.spec.name.as_str()).or(Some(u.node_type.as_str())))
+                    .unwrap_or("node");
+                let src_status = up_scope.map(|s| s.status_text.as_str()).unwrap_or("done");
 
-                if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
-                    let ln = err_head.len();
-                    let err_bytes = if !err_raw.is_empty() {
-                        err_raw.len()
-                    } else {
-                        err_head.iter().map(|s| s.len() + 1).sum()
-                    };
-                    scopes.insert(
-                        n.id,
-                        NodeScope {
-                            in_lines: ln,
-                            out_lines: ln,
-                            out_bytes: err_bytes,
-                            in_head: err_head.clone(),
-                            out_head: err_head.clone(),
-                            stderr_head: err_head,
-                            exit_code: up_code,
-                            exit_failed: ln > 0 || up_failed,
-                            duration_ms: ms,
-                            status_text: format!("stderr · {ln} ln"),
-                            pinned: false,
-                            lifecycle: if ln > 0 { "done_err" } else { "done_ok" }.into(),
-                            scope_mode: "stderr".into(),
-                        },
-                    );
-                    data_out.insert(n.id, err_raw.clone());
-                    data_err.insert(n.id, err_raw);
+                // Inherit upstream `Tap`'s signal mode on `Tap -> Tap` chains!
+                let prev_tap_mode = tap_modes.get(&iw.from_node).copied();
+                let mode: &'static str = if let Some(pm) = prev_tap_mode {
+                    pm
+                } else if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+                    "stderr"
                 } else if matches!(iw.role, WireRole::TriggerOk | WireRole::TriggerFail) || iw.from_port == "status" {
-                    let c = up_code.unwrap_or(0);
-                    let pulse_line = if !up_failed {
-                        format!("● PULSE OK · exit {c}{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
-                    } else {
-                        format!("✕ FAULT · exit {c}{}", ms.map(|m| format!(" ({m}ms)")).unwrap_or_default())
-                    };
-                    let src_name = up_node
-                        .and_then(|u| reg.get(&u.node_type).map(|r| r.spec.name.as_str()).or(Some(u.node_type.as_str())))
-                        .unwrap_or("node");
-                    let head = vec![
-                        pulse_line,
-                        format!("source: {src_name} ({})", up_scope.as_ref().map(|s| s.status_text.as_str()).unwrap_or("done")),
-                    ];
-                    scopes.insert(
-                        n.id,
-                        NodeScope {
-                            in_lines: 1,
-                            out_lines: head.len(),
-                            out_bytes: 0,
-                            in_head: head.clone(),
-                            out_head: head,
-                            stderr_head: Vec::new(),
-                            exit_code: Some(c),
-                            exit_failed: up_failed,
-                            duration_ms: ms,
-                            status_text: if c == 0 { "exit 0".into() } else { format!("exit {c}") },
-                            pinned: false,
-                            lifecycle: if !up_failed { "done_ok" } else { "done_err" }.into(),
-                            scope_mode: "status".into(),
-                        },
-                    );
-                    data_out.insert(n.id, Vec::new());
+                    "status"
                 } else if iw.role == WireRole::Capture || iw.role == WireRole::List {
-                    let in_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
-                    let raw_head = up_scope
-                        .as_ref()
-                        .map(|s| s.out_head.clone())
-                        .filter(|h| !h.is_empty())
-                        .unwrap_or_else(|| head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES));
-                    let lines = raw_head.len();
-                    let out_b = in_bytes.len();
-                    scopes.insert(
-                        n.id,
-                        NodeScope {
-                            in_lines: lines,
-                            out_lines: lines,
-                            out_bytes: out_b,
-                            in_head: raw_head.clone(),
-                            out_head: raw_head,
-                            stderr_head: err_head,
-                            exit_code: up_code,
-                            exit_failed: up_failed,
-                            duration_ms: ms,
-                            status_text: format!("{lines} val"),
-                            pinned: false,
-                            lifecycle: if !up_failed { "done_ok" } else { "done_err" }.into(),
-                            scope_mode: "value".into(),
-                        },
-                    );
-                    data_out.insert(n.id, in_bytes);
+                    "value"
                 } else {
-                    let in_bytes = data_out.get(&iw.from_node).cloned().unwrap_or_default();
-                    let lines = count_lines(&in_bytes);
-                    let out_b = in_bytes.len();
-                    let head = head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES);
-                    scopes.insert(
-                        n.id,
-                        NodeScope {
-                            in_lines: lines,
-                            out_lines: lines,
-                            out_bytes: out_b,
-                            in_head: head.clone(),
-                            out_head: head,
-                            stderr_head: err_head.clone(),
-                            exit_code: up_code,
-                            exit_failed: up_failed,
-                            duration_ms: ms,
-                            status_text: format!("{lines} ln · {}", format_bytes(out_b)),
-                            pinned: false,
-                            lifecycle: if up_failed || !err_head.is_empty() {
-                                "done_err"
-                            } else {
-                                "done_ok"
-                            }
-                            .into(),
-                            scope_mode: "stream".into(),
-                        },
-                    );
-                    data_out.insert(n.id, in_bytes);
+                    "stream"
+                };
+
+                let tap_scope = build_tap_scope(
+                    mode,
+                    src_name,
+                    src_status,
+                    &out_arc,
+                    &err_arc,
+                    out_head_fb,
+                    err_head,
+                    up_code,
+                    up_failed,
+                    ms,
+                    "",
+                );
+                scopes.insert(n.id, tap_scope);
+                tap_modes.insert(n.id, mode);
+                if mode == "stderr" {
+                    data_out.insert(n.id, err_arc.clone());
+                    data_err.insert(n.id, err_arc);
+                } else {
+                    data_out.insert(n.id, out_arc);
+                    if !err_arc.is_empty() {
+                        data_err.insert(n.id, err_arc);
+                    }
                 }
                 if let Some(c) = up_code {
                     exit_codes.insert(n.id, c);
@@ -503,11 +465,11 @@ pub fn evaluate_live_preview(
 
             // Special Case D: Terminal Block Sub-Grid (`block`) — PINNED spool vs LIVE command preview!
             if n.node_type == "block" {
-                let in_wire = graph
-                    .wires
-                    .iter()
-                    .find(|w| w.to_node == n.id && matches!(w.role, WireRole::Pipe | WireRole::Stderr));
-                let in_bytes = if let Some(iw) = in_wire {
+                let in_wire = graph.wires.iter().find(|w| {
+                    w.to_node == n.id
+                        && matches!(w.role, WireRole::Pipe | WireRole::Stderr | WireRole::List)
+                });
+                let in_bytes: Arc<[u8]> = if let Some(iw) = in_wire {
                     if !evaluated.contains(&iw.from_node) {
                         continue;
                     }
@@ -526,16 +488,29 @@ pub fn evaluate_live_preview(
                         progressed = true;
                         continue;
                     }
-                    if iw.role == WireRole::Stderr {
-                        data_err.get(&iw.from_node).cloned().unwrap_or_default()
-                    } else {
-                        let Some(b) = data_out.get(&iw.from_node).cloned() else {
-                            continue;
-                        };
+                    if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+                        data_err
+                            .get(&iw.from_node)
+                            .cloned()
+                            .unwrap_or_else(|| Arc::from(Vec::<u8>::new()))
+                    } else if let Some(b) = data_out.get(&iw.from_node).cloned() {
                         b
+                    } else {
+                        scopes.insert(
+                            n.id,
+                            NodeScope {
+                                status_text: "waiting on upstream · Run".into(),
+                                lifecycle: "paused".into(),
+                                scope_mode: "idle".into(),
+                                ..Default::default()
+                            },
+                        );
+                        evaluated.insert(n.id);
+                        progressed = true;
+                        continue;
                     }
                 } else {
-                    Vec::new()
+                    Arc::from(Vec::<u8>::new())
                 };
                 let source_mode = n
                     .fields
@@ -562,7 +537,7 @@ pub fn evaluate_live_preview(
                                 ..Default::default()
                             },
                         );
-                        data_out.insert(n.id, bytes);
+                        data_out.insert(n.id, Arc::from(bytes));
                         exit_codes.insert(n.id, 0);
                         evaluated.insert(n.id);
                         progressed = true;
@@ -583,8 +558,8 @@ pub fn evaluate_live_preview(
                     }
                 }
                 let code = n.fields.get("code").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let pure_ok = n.fields.get("pure_override").and_then(|v| v.as_bool()).unwrap_or(false)
-                    || is_safe_pure_bash(code);
+                // Even with `pure_override`, still enforce `is_safe_pure_bash` so destructive blocks never auto-exec!
+                let pure_ok = is_safe_pure_bash(code);
                 let wrap_cwd = n.fields.get("wrap_cwd").and_then(|v| v.as_bool()).unwrap_or(false);
                 let eff_cwd = if wrap_cwd {
                     n.fields
@@ -637,8 +612,8 @@ pub fn evaluate_live_preview(
                                     scope_mode: "stream".into(),
                                 },
                             );
-                            data_out.insert(n.id, res.out);
-                            data_err.insert(n.id, res.err);
+                            data_out.insert(n.id, Arc::from(res.out));
+                            data_err.insert(n.id, Arc::from(res.err));
                             exit_codes.insert(n.id, res.exit_code);
                         }
                         Err((rc, ms, msg)) => {
@@ -690,8 +665,6 @@ pub fn evaluate_live_preview(
                             || t.starts_with("seq ")
                             || t == "true"
                             || t == "false")
-                            && !t.contains("$(")
-                            && !t.contains('`')
                             && is_safe_pure_bash(t)
                     })
                     .unwrap_or(false);
@@ -700,12 +673,12 @@ pub fn evaluate_live_preview(
             let is_user_reads =
                 effect == NodeEffect::Reads && reg.get(&n.node_type).map(|r| r.is_user).unwrap_or(false);
 
-            // Check incoming Pipe or Stderr wire (if any)
-            let in_wire = graph
-                .wires
-                .iter()
-                .find(|w| w.to_node == n.id && matches!(w.role, WireRole::Pipe | WireRole::Stderr));
-            let in_bytes: Vec<u8> = if let Some(iw) = in_wire {
+            // Check incoming Pipe, Stderr, or List wire (if any)
+            let in_wire = graph.wires.iter().find(|w| {
+                w.to_node == n.id
+                    && matches!(w.role, WireRole::Pipe | WireRole::Stderr | WireRole::List)
+            });
+            let in_bytes: Arc<[u8]> = if let Some(iw) = in_wire {
                 if !evaluated.contains(&iw.from_node) {
                     continue;
                 }
@@ -724,13 +697,27 @@ pub fn evaluate_live_preview(
                     progressed = true;
                     continue;
                 }
-                if iw.role == WireRole::Stderr {
-                    data_err.get(&iw.from_node).cloned().unwrap_or_default()
-                } else {
-                    let Some(b) = data_out.get(&iw.from_node).cloned() else {
-                        continue;
-                    };
+                if iw.role == WireRole::Stderr || iw.from_port == "stderr" {
+                    data_err
+                        .get(&iw.from_node)
+                        .cloned()
+                        .unwrap_or_else(|| Arc::from(Vec::<u8>::new()))
+                } else if let Some(b) = data_out.get(&iw.from_node).cloned() {
                     b
+                } else {
+                    // Upstream was already evaluated (paused/waiting/error) with no stdout — mark paused & move on so `OUT` never stalls!
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            status_text: "waiting on upstream · Run".into(),
+                            lifecycle: "paused".into(),
+                            scope_mode: "idle".into(),
+                            ..Default::default()
+                        },
+                    );
+                    evaluated.insert(n.id);
+                    progressed = true;
+                    continue;
                 }
             } else {
                 // Root node (no incoming stream): allow `cat`, user `effect="reads"` (like `bat`!),
@@ -750,9 +737,26 @@ pub fn evaluate_live_preview(
                     || is_pure_cmd_node
                     || (!spec_has_stream_in && effect == NodeEffect::Pure);
                 if !is_safe_root {
+                    // Mark non-previewable root (e.g. `Changes` / `Interactive` / `Script` with no incoming wire)
+                    // as paused & evaluated so downstream nodes + `OUT` resolve cleanly instead of stalling!
+                    scopes.insert(
+                        n.id,
+                        NodeScope {
+                            status_text: match effect {
+                                NodeEffect::Changes => "changes · Run".to_string(),
+                                NodeEffect::Interactive => "interactive".to_string(),
+                                _ => "paused · Run".to_string(),
+                            },
+                            lifecycle: "paused".into(),
+                            scope_mode: "idle".into(),
+                            ..Default::default()
+                        },
+                    );
+                    evaluated.insert(n.id);
+                    progressed = true;
                     continue;
                 }
-                Vec::new()
+                Arc::from(Vec::<u8>::new())
             };
 
             let pure_override = n.node_type == "script"
@@ -792,12 +796,17 @@ pub fn evaluate_live_preview(
 
             // Collect wired scalar/int args if upstream data is already available
             let mut wired_args = HashMap::new();
-            let mut missing_arg = false;
+            let mut pending_arg = false;
+            let mut paused_arg = false;
             for cw in graph
                 .wires
                 .iter()
                 .filter(|w| w.to_node == n.id && w.role == WireRole::Capture)
             {
+                if !evaluated.contains(&cw.from_node) {
+                    pending_arg = true;
+                    break;
+                }
                 if let Some(arg_bytes) = data_out.get(&cw.from_node) {
                     let s = String::from_utf8_lossy(arg_bytes).trim_end_matches(&['\r', '\n'][..]).to_string();
                     let field = cw.to_port.strip_prefix("arg:").unwrap_or(&cw.to_port).to_string();
@@ -809,10 +818,26 @@ pub fn evaluate_live_preview(
                         wired_args.insert(field, crate::quoting::quote_arg(&s));
                     }
                 } else {
-                    missing_arg = true;
+                    paused_arg = true;
                 }
             }
-            if missing_arg {
+            if pending_arg {
+                continue;
+            }
+            if paused_arg {
+                scopes.insert(
+                    n.id,
+                    NodeScope {
+                        in_lines,
+                        in_head: head_lines(&in_bytes, MAX_SCOPE_HEAD_LINES),
+                        status_text: "waiting on arg · Run".into(),
+                        lifecycle: "paused".into(),
+                        scope_mode: "idle".into(),
+                        ..Default::default()
+                    },
+                );
+                evaluated.insert(n.id);
+                progressed = true;
                 continue;
             }
 
@@ -846,7 +871,22 @@ pub fn evaluate_live_preview(
             }
 
             let cmd = reg.render_bash(&n.node_type, &n.fields, &wired_args);
-            if !is_safe_pure_bash(&cmd) {
+            // For custom `RunShParsed::Script` bundles, validate the script `body` itself against the
+            // strict allowlist (plus safe `extra_flags` parsing) so our generated `_mx_<slug>` wrapper
+            // doesn't trip the verb allowlist while still blocking destructive bodies!
+            let safe_to_preview = match reg.get(&n.node_type).and_then(|r| r.run_parsed.as_ref()) {
+                Some(RunShParsed::Script { body, .. }) => {
+                    let extra_ok = n
+                        .fields
+                        .get("extra_flags")
+                        .and_then(|v| v.as_str())
+                        .map(|s| s.trim().is_empty() || crate::quoting::split_extra_flags(s).is_ok())
+                        .unwrap_or(true);
+                    extra_ok && is_safe_pure_bash(body)
+                }
+                _ => is_safe_pure_bash(&cmd),
+            };
+            if !safe_to_preview {
                 scopes.insert(
                     n.id,
                     NodeScope {
@@ -911,8 +951,8 @@ pub fn evaluate_live_preview(
                             scope_mode: "stream".into(),
                         },
                     );
-                    data_out.insert(n.id, res.out);
-                    data_err.insert(n.id, res.err);
+                    data_out.insert(n.id, Arc::from(res.out));
+                    data_err.insert(n.id, Arc::from(res.err));
                     exit_codes.insert(n.id, res.exit_code);
                 }
                 Err((rc, ms, msg)) => {
@@ -955,10 +995,6 @@ pub fn evaluate_live_preview(
         }
     }
     let effects = evaluate_effect_receipts(graph, reg, cwd, &gated_nodes);
-    LivePreviewResult {
-        scopes,
-        effects,
-        data_out,
-    }
+    LivePreviewResult { scopes, effects }
 }
 

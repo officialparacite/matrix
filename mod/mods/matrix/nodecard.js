@@ -18,7 +18,7 @@ const MUTE_BG = "#111614";
 const MUTE_BORDER = "#3b4742";
 const MUTE_GRAY = "#7a8882";
 
-export function portJack(size, borderW, col, connected, wireState) {
+function portJack(size, borderW, col, connected, wireState) {
   if (wireState === "dim") {
     return div()
       .w(size)
@@ -95,6 +95,8 @@ export function renderUnifiedNodeCard({
   cam,
   dragRole = null,
   spotlight = null,
+  selNodeSet = null,
+  portMetrics = null,
   portWireStateFn = null,
   rawPaletteNode = null,
   ghostKey = null,
@@ -107,7 +109,7 @@ export function renderUnifiedNodeCard({
   const rw = Math.max(18, Math.round(rect.w));
   const rh = Math.max(12, Math.round(rect.h));
 
-  const selected = isCanvas && h.sel.nodeIds.includes(node.id);
+  const selected = isCanvas && (selNodeSet ? selNodeSet.has(node.id) : h.sel.nodeIds.includes(node.id));
   const isLifted = isGhost || (isCanvas && dragRole === "drag");
   const isDragOrigin = isCanvas && dragRole === "origin";
   const isResizing = isCanvas && dragRole === "resize";
@@ -164,7 +166,7 @@ export function renderUnifiedNodeCard({
                     ? alpha(rawFamCol, 0.52)
                     : rawFamCol;
 
-  const { borderW, padOuter, dotSize, headerH, footerH } = cardPortMetrics(cam);
+  const { borderW, padOuter, dotSize, headerH, footerH } = portMetrics || cardPortMetrics(cam);
   const cardRadius = Math.max(4, Math.round(11 * z));
   const dotBorder = Math.max(1, Math.round(2 * z));
   const titleFs = Math.max(7, 15 * z);
@@ -1062,7 +1064,7 @@ function renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas) {
                   if (h.graph?.nodes?.some(x => x.id === node.id)) {
                     h.tapOpts[node.id] = { ...h.getTapOpts(node.id), copiedAt: stamp };
                   }
-                }, cx);
+                }, cx, `tap:${node.id}`);
               }))
           )
       )
@@ -1171,11 +1173,7 @@ function renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas) {
       .rounded_full()
       .bg(isSbHot ? alpha(CYAN, 0.22) : alpha(WHITE, 0.08))
       .on_hover((entering, cx) => {
-        const next = entering ? sbKey : (h.hoveredScrollbar === sbKey ? null : h.hoveredScrollbar);
-        if (next !== h.hoveredScrollbar) {
-          h.hoveredScrollbar = next;
-          cx.notify();
-        }
+        h.setHoveredScrollbar(sbKey, entering, cx);
       })
       .on_mouse_down("left", (ev, cx) => {
         cx.stop_propagation();

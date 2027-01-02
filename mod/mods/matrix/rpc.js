@@ -102,6 +102,7 @@ export const rpcMethods = {
     this.tapOpts = {};
     this.clearPinnedWires(cx, true);
     this.closeAllFloatingEditors(cx, true);
+    this.stopRunPtySync();
     this.externalFileDrag = null;
     this.pathSuggestions = [];
     this.lastPulseDataRev = 0;
@@ -175,51 +176,74 @@ export const rpcMethods = {
 
   drainCmdQueue(cx) {
     if (!this.alive || this.cmdRunning || this.cmdQueue.length === 0) return;
-    this.cmdRunning = true;
-    cx.spawn(async c => {
-      try {
-        while (this.alive && this.cmdQueue.length > 0) {
-          const item = this.cmdQueue.shift();
-          const reqSid = item.sid || this.sessionId || "scratch";
-          let result = null;
-          try {
-            const res = await exec(matrixBin(), ["cmd", "--session", reqSid, "--json", JSON.stringify(item.cmdObj)]);
-            if (!this.alive) {
-              try { item.resolve?.(null); } catch (_) {}
-              break;
-            }
-            // Fence against stale session switch mid-flight!
-            if (reqSid !== (this.sessionId || "scratch")) {
-              try { item.resolve?.(null); } catch (_) {}
-              continue;
-            }
-            const parsed = safeJson(res?.stdout);
-            if (!parsed || parsed.error) {
-              this.statusMsg = { err: true, text: parsed?.message || res?.stderr || "matrix-core failed" };
-            } else {
-              result = parsed;
-              this.applyGraphView(parsed, c);
-              if (item.onDone) item.onDone(parsed, c);
-            }
-          } catch (err) {
-            if (!this.alive) {
-              try { item.resolve?.(null); } catch (_) {}
-              break;
-            }
-            if (reqSid === (this.sessionId || "scratch")) {
-              this.statusMsg = { err: true, text: String(err?.message || err) };
-            }
-          }
-          try { item.resolve?.(result); } catch (_) {}
-          this.notifyAll(c);
-        }
-      } finally {
-        this.cmdRunning = false;
-        if (this.alive && this.cmdQueue.length > 0) {
-          this.drainCmdQueue(c);
-        }
+    const runnerCx = cx?.spawn ? cx : this.rootCx;
+    if (!runnerCx?.spawn) {
+      while (this.cmdQueue.length > 0) {
+        const it = this.cmdQueue.shift();
+        try { it?.resolve?.(null); } catch (_) {}
       }
-    });
+      return;
+    }
+    this.cmdRunning = true;
+    try {
+      runnerCx.spawn(async c => {
+        try {
+          while (this.alive && this.cmdQueue.length > 0) {
+            const item = this.cmdQueue.shift();
+            const reqSid = item.sid || this.sessionId || "scratch";
+            let result = null;
+            try {
+              const op = item.cmdObj?.op;
+              const timeout = (op === "run_in_matrix" || op === "debug_step" || op === "debug_continue") ? 30000 : 8000;
+              const res = await exec(matrixBin(), ["cmd", "--session", reqSid, "--json", JSON.stringify(item.cmdObj)], { timeout });
+              if (!this.alive) {
+                try { item.resolve?.(null); } catch (_) {}
+                break;
+              }
+              // Fence against stale session switch mid-flight!
+              if (reqSid !== (this.sessionId || "scratch")) {
+                try { item.resolve?.(null); } catch (_) {}
+                continue;
+              }
+              const parsed = safeJson(res?.stdout);
+              if (!parsed || parsed.error) {
+                this.statusMsg = { err: true, text: parsed?.message || res?.stderr || "matrix-core failed" };
+              } else {
+                result = parsed;
+                this.applyGraphView(parsed, c);
+                if (item.onDone) item.onDone(parsed, c);
+              }
+            } catch (err) {
+              if (!this.alive) {
+                try { item.resolve?.(null); } catch (_) {}
+                break;
+              }
+              if (reqSid === (this.sessionId || "scratch")) {
+                this.statusMsg = { err: true, text: String(err?.message || err) };
+              }
+            }
+            try { item.resolve?.(result); } catch (_) {}
+            this.notifyAll(c);
+          }
+        } finally {
+          this.cmdRunning = false;
+          if (!this.alive) {
+            while (this.cmdQueue.length > 0) {
+              const it = this.cmdQueue.shift();
+              try { it?.resolve?.(null); } catch (_) {}
+            }
+          } else if (this.cmdQueue.length > 0) {
+            this.drainCmdQueue(c);
+          }
+        }
+      });
+    } catch (_) {
+      this.cmdRunning = false;
+      while (this.cmdQueue.length > 0) {
+        const it = this.cmdQueue.shift();
+        try { it?.resolve?.(null); } catch (_) {}
+      }
+    }
   },
 
   dispatchCmdAwait(cmdObj, cx) {
@@ -274,13 +298,30 @@ export const rpcMethods = {
         this.hoverKey = "";
       }
     }
+    if (this.drag) {
+      const dk = this.drag.kind;
+      const dragStale =
+        ((dk === "node" || dk === "resize_node") && this.drag.node && !liveNodes.has(this.drag.node.id))
+        || (dk === "scroll_tap" && !liveNodes.has(this.drag.nodeId))
+        || (dk === "wire" && !liveNodes.has(this.drag.fromNodeId))
+        || ((dk === "wire_click" || dk === "unplug" || dk === "pwire_move" || dk === "pwire_resize") && !liveWires.has(this.drag.wireId));
+      if (dragStale) {
+        if (cx) this.cancelDrag(cx);
+        else this.drag = null;
+      }
+    }
+    let focusedPwireDeleted = false;
     if (this.pinnedWires) {
       for (const [wid, st] of Array.from(this.pinnedWires.entries())) {
         if (!liveWires.has(wid)) {
+          if (st?.searchFocused) focusedPwireDeleted = true;
           this.pinnedWires.delete(wid);
           this.disposePinnedWireState(st, cx);
         }
       }
+    }
+    if (focusedPwireDeleted && cx && !this.activePinnedWireSearch()) {
+      this.focusSelf(cx);
     }
     if (this.scopeScroll) {
       for (const k of Object.keys(this.scopeScroll)) {
@@ -311,7 +352,7 @@ export const rpcMethods = {
   },
 
   async dumpTempJson(path, obj) {
-    if (typeof path !== "string" || !path.startsWith("/tmp/")) return;
+    if (typeof path !== "string" || !path.startsWith("/tmp/") || path.includes("..")) return;
     try {
       const prev = await readTextFile(path).catch(() => null);
       await writeTextFile(path, JSON.stringify(obj), prev);

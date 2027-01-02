@@ -64,14 +64,16 @@ if state_file and state_file ~= "" then
         break
       end
     end
-    local f = io.open(state_file, "w")
+    local tmp = state_file .. ".tmp"
+    local f = io.open(tmp, "w")
     if f then
       f:write(tostring(dirty) .. " " .. tostring(save_seq) .. "\n")
       f:close()
+      pcall(os.rename, tmp, state_file)
     end
   end
   vim.api.nvim_create_autocmd(
-    { "VimEnter", "BufEnter", "BufModifiedSet", "TextChanged", "TextChangedI", "TextChangedP" },
+    { "VimEnter", "BufEnter", "BufModifiedSet", "BufDelete", "BufWipeout" },
     {
       group = grp,
       callback = function()
@@ -87,8 +89,22 @@ if state_file and state_file ~= "" then
   })
 end
 
+local function focus_normal_win()
+  local cfg = vim.api.nvim_win_get_config(0)
+  if cfg and cfg.relative and cfg.relative ~= "" then
+    for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+      local wc = vim.api.nvim_win_get_config(win)
+      if not wc or not wc.relative or wc.relative == "" then
+        pcall(vim.api.nvim_set_current_win, win)
+        return
+      end
+    end
+  end
+end
+
 function _G.MatrixSwitchTab(path)
   vim.opt.hidden = true
+  focus_normal_win()
   pcall(vim.cmd, "silent! only")
   local cur = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(0), ":p")
   local tgt = vim.fn.fnamemodify(path, ":p")
@@ -100,6 +116,7 @@ end
 
 function _G.MatrixOpenSplit(sh_path, kdl_path)
   vim.opt.hidden = true
+  focus_normal_win()
   pcall(vim.cmd, "silent! only")
   local sh = vim.fn.fnamemodify(sh_path, ":p")
   local kdl = vim.fn.fnamemodify(kdl_path, ":p")

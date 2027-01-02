@@ -32,8 +32,11 @@ export function findInvalidPortTarget(graph, cam, sx, sy, opts) {
   const { wantSide, wireKind, excludeNodeId, fromNodeForCycle, toNodeForCycle } = opts || {};
   let best = null;
   let bestDist = opts?.radius ?? 24;
+  const pad = bestDist + 18;
   for (let ni = 0; ni < graph.nodes.length; ni++) {
     const n = graph.nodes[ni];
+    const r = nodeScreenRect(n, cam);
+    if (sx < r.x - pad || sx > r.x + r.w + pad || sy < r.y - pad || sy > r.y + r.h + pad) continue;
     const ports = staticPortsForNode(n, wantSide);
     for (let pi = 0; pi < ports.length; pi++) {
       const p = ports[pi];
@@ -88,10 +91,13 @@ export function findPortHighlightTarget(graph, cam, sx, sy, opts) {
 
   let best = null;
   let bestDist = opts?.radius ?? HIGHLIGHT_RADIUS;
+  const pad = bestDist + 18;
 
   for (let ni = 0; ni < graph.nodes.length; ni++) {
     const n = graph.nodes[ni];
     if (excludeNodeId != null && n.id === excludeNodeId) continue;
+    const r = nodeScreenRect(n, cam);
+    if (sx < r.x - pad || sx > r.x + r.w + pad || sy < r.y - pad || sy > r.y + r.h + pad) continue;
 
     const checkSide = side => {
       if (wantSide !== "either" && wantSide !== side) return;
@@ -155,6 +161,11 @@ export function findWireInsertTarget(graph, cam, px, py, excludeNodeId = null) {
     const p0 = portScreenPos(fn, w.from_port, "out", cam);
     const p1 = portScreenPos(tn, w.to_port, "in", cam);
     if (isFlushDocked(fn, tn, p0, p1, cam.zoom)) {
+      const minX = Math.min(p0.x, p1.x) - bestDist;
+      const maxX = Math.max(p0.x, p1.x) + bestDist;
+      const minY = Math.min(p0.y, p1.y) - bestDist;
+      const maxY = Math.max(p0.y, p1.y) + bestDist;
+      if (px < minX || px > maxX || py < minY || py > maxY) continue;
       const d = distPointToSegment(px, py, p0.x, p0.y, p1.x, p1.y);
       if (d < bestDist) {
         bestDist = d;
@@ -163,6 +174,11 @@ export function findWireInsertTarget(graph, cam, px, py, excludeNodeId = null) {
       continue;
     }
     const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, cam.zoom);
+    const minX = Math.min(p0.x, p1.x, c1x, c2x) - bestDist;
+    const maxX = Math.max(p0.x, p1.x, c1x, c2x) + bestDist;
+    const minY = Math.min(p0.y, p1.y, c1y, c2y) - bestDist;
+    const maxY = Math.max(p0.y, p1.y, c1y, c2y) + bestDist;
+    if (px < minX || px > maxX || py < minY || py > maxY) continue;
     let prev = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 1 / 16);
     for (let s = 2; s <= 15; s++) {
       const pt = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, s / 16);

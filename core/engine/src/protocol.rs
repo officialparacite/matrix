@@ -64,7 +64,6 @@ pub enum WireRole {
     TriggerOk,
     TriggerFail,
     Stderr,
-    StderrMerge,
 }
 
 /// Discrete semantic commands sent on user actions (never on 60 Hz PointerMove).
@@ -549,12 +548,6 @@ pub struct NodeView {
     pub has_factory_default: bool,
     #[serde(default)]
     pub is_factory_override: bool,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub kdl_source: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub run_sh: String,
-    #[serde(default, skip_serializing_if = "String::is_empty")]
-    pub readme_md: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_dir: Option<String>,
 }

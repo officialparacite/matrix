@@ -78,7 +78,7 @@ pub fn compute_default_grid_size(spec: &NodeFileSpec) -> (i32, i32) {
 
     let raw_gh = if let Some(explicit_h) = spec.ui.gh {
         explicit_h.clamp(8, 42)
-    } else if is_tap {
+    } else if spec.id == "tap" {
         12
     } else {
         let layout_px: f32 = if layout.is_empty() {
@@ -95,7 +95,9 @@ pub fn compute_default_grid_size(spec: &NodeFileSpec) -> (i32, i32) {
         let body_px = layout_px.max(port_px);
         let total_px = 76.0 + body_px;
         let units = (total_px / 20.0).ceil() as i32;
-        let floor_h = if has_code || matches!(spec.id.as_str(), "script" | "block") {
+        let floor_h = if is_tap {
+            12
+        } else if has_code || matches!(spec.id.as_str(), "script" | "block") {
             10
         } else {
             8

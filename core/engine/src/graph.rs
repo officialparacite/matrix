@@ -225,10 +225,10 @@ impl GraphState {
         out
     }
 
-    /// True when `nid` is a terminal `Tap` (`tap`) with no downstream stream wire.
+    /// True when `nid` is a terminal `Tap` (`tap`) with no downstream wires of any kind.
     pub fn is_leaf_tap(&self, nid: u32) -> bool {
         self.node(nid).map(|n| n.node_type == "tap").unwrap_or(false)
-            && !self.wires.iter().any(|w| w.from_node == nid && w.role == WireRole::Pipe)
+            && !self.wires.iter().any(|w| w.from_node == nid)
     }
 
     /// Audio-Out routing rule:
@@ -318,8 +318,15 @@ impl GraphState {
 
     fn try_patch_local_spans(&self, orig: &str, reg: &NodeRegistry) -> Option<String> {
         let mut edits: Vec<(usize, usize, String)> = Vec::new();
+        let mut seen_ids: HashSet<u32> = HashSet::new();
         for &nid in &self.dirty_nodes {
+            if !seen_ids.insert(nid) {
+                continue;
+            }
             let n = self.node(nid)?;
+            if n.bypassed {
+                return None;
+            }
             let (s, e) = n.span?;
             if s > e || e > orig.len() || !orig.is_char_boundary(s) || !orig.is_char_boundary(e) {
                 return None;
@@ -371,14 +378,22 @@ impl<'a> BashEmitter<'a> {
             }
         }
 
-        // 1. Command streams with >= 2 Capture (`arg`/`int`) wires hoist once as `_vN=$(...)`
+        // 1. Command streams with >= 2 Capture (`arg`/`int`) wires — OR both Capture AND
+        // another outgoing flow wire (Pipe/Stderr/Trigger/List) — hoist once as `_vN=$(...)`
+        // so the producer is neither dropped nor executed twice.
         let mut capture_fanout: HashMap<u32, usize> = HashMap::new();
+        let mut non_capture_out: HashMap<u32, usize> = HashMap::new();
         for w in &self.graph.wires {
-            if w.role == WireRole::Capture
-                && !self.consumed.contains(&w.from_node)
-                && !self.consumed.contains(&w.to_node)
+            if self.consumed.contains(&w.from_node)
+                || self.consumed.contains(&w.to_node)
+                || self.graph.is_leaf_tap(w.to_node)
             {
+                continue;
+            }
+            if w.role == WireRole::Capture {
                 *capture_fanout.entry(w.from_node).or_insert(0) += 1;
+            } else {
+                *non_capture_out.entry(w.from_node).or_insert(0) += 1;
             }
         }
         let mut ordered_nodes: Vec<&GraphNode> = self.graph.nodes.iter().collect();
@@ -389,7 +404,9 @@ impl<'a> BashEmitter<'a> {
                 continue;
             }
             let cap_deg = capture_fanout.get(&n.id).copied().unwrap_or(0);
-            if cap_deg >= 2
+            let other_deg = non_capture_out.get(&n.id).copied().unwrap_or(0);
+            let hoist_mixed = cap_deg >= 1 && other_deg >= 1;
+            if (cap_deg >= 2 || hoist_mixed)
                 && !matches!(n.node_type.as_str(), "in" | "container" | "out")
                 && !self.var_names.contains_key(&n.id)
             {
@@ -398,7 +415,11 @@ impl<'a> BashEmitter<'a> {
                 self.var_idx += 1;
                 let vname = format!("_v{}", self.var_idx);
                 self.prefix_stmts.push(format!("{vname}=$({expr})"));
-                self.var_names.insert(n.id, vname);
+                self.var_names.insert(n.id, vname.clone());
+                // If this producer also feeds downstream pipes/OUT, keep it available to emit `printf '%s\n' "$_vN"`
+                if hoist_mixed {
+                    self.consumed.remove(&n.id);
+                }
             }
         }
 
@@ -476,10 +497,10 @@ impl<'a> BashEmitter<'a> {
                 }
                 let anc = self.graph.ancestors_of(iw.from_node);
                 let has_fanout_or_flow = anc.iter().any(|&aid| {
-                    self.graph.out_pipe_degree(aid) >= 2
+                    self.routed_out_pipe_degree(aid) >= 2
                         || self.graph.wires.iter().any(|w| {
                             w.from_node == aid
-                                && anc.contains(&w.to_node)
+                                && !self.consumed.contains(&w.to_node)
                                 && matches!(
                                     w.role,
                                     WireRole::TriggerOk
@@ -498,10 +519,10 @@ impl<'a> BashEmitter<'a> {
                     continue;
                 }
                 // Route stdout -> stderr (`>&2`) or stderr -> stdout (`2>&1 >/dev/null`) cleanly
-                if iw.to_port == "stderr" && iw.from_port != "stderr" && !s.ends_with(">&2") {
-                    s = format!("{s} >&2");
-                } else if iw.to_port == "stdout" && iw.from_port == "stderr" && !s.contains("2>&1") {
-                    s = format!("{s} 2>&1 >/dev/null");
+                if iw.to_port == "stderr" && iw.from_port != "stderr" {
+                    s = attach_out_redir(&s, ">&2");
+                } else if iw.to_port == "stdout" && iw.from_port == "stderr" {
+                    s = attach_out_redir(&s, "2>&1 >/dev/null");
                 }
                 stmts.push(s);
             }
@@ -554,6 +575,72 @@ impl<'a> BashEmitter<'a> {
             return full.join("\n");
         }
         stmts.join("\n")
+    }
+
+    fn routed_out_pipe_degree(&self, node_id: u32) -> usize {
+        self.graph
+            .wires
+            .iter()
+            .filter(|w| {
+                w.from_node == node_id
+                    && w.role == WireRole::Pipe
+                    && !self.consumed.contains(&w.to_node)
+                    && !self.graph.is_leaf_tap(w.to_node)
+            })
+            .count()
+    }
+
+    /// Resolve outgoing targets through any pass-through `tap` nodes (with cycle guard)
+    /// so splicing `Tap` onto `List`/`TriggerOk`/`TriggerFail` wires preserves downstream emission.
+    fn collect_downstream_through_taps(&mut self, from_id: u32, is_list: bool) -> Vec<(WireRole, u32)> {
+        let mut out = Vec::new();
+        let mut queue: VecDeque<(u32, Option<WireRole>)> = VecDeque::new();
+        let mut visited: HashSet<u32> = HashSet::new();
+        visited.insert(from_id);
+        queue.push_back((from_id, None));
+
+        while let Some((cur_id, inherited_role)) = queue.pop_front() {
+            let mut matching: Vec<&GraphWire> = self
+                .graph
+                .wires
+                .iter()
+                .filter(|w| {
+                    if w.from_node != cur_id || self.consumed.contains(&w.to_node) {
+                        return false;
+                    }
+                    if let Some(_r) = inherited_role {
+                        // Exiting a pass-through `tap`: follow Pipe/List/Trigger
+                        if is_list {
+                            matches!(w.role, WireRole::List | WireRole::Pipe)
+                        } else {
+                            matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail | WireRole::Pipe)
+                        }
+                    } else if is_list {
+                        w.role == WireRole::List
+                    } else {
+                        matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail)
+                    }
+                })
+                .collect();
+            matching.sort_by_key(|w| (w.role as u8, w.id));
+            for w in matching {
+                let eff_role = inherited_role.unwrap_or(w.role);
+                let is_tap = self
+                    .graph
+                    .node(w.to_node)
+                    .map(|n| n.node_type == "tap")
+                    .unwrap_or(false);
+                if is_tap {
+                    self.consumed.insert(w.to_node);
+                    if !self.graph.is_leaf_tap(w.to_node) && visited.insert(w.to_node) {
+                        queue.push_back((w.to_node, Some(eff_role)));
+                    }
+                } else {
+                    out.push((eff_role, w.to_node));
+                }
+            }
+        }
+        out
     }
 
     fn chain_root(&self, mut nid: u32) -> u32 {
@@ -627,14 +714,14 @@ impl<'a> BashEmitter<'a> {
                 }
             } else if let Some(vname) = self.var_names.get(&cw.from_node).cloned() {
                 match mode {
-                    PortMode::Int => format!("\"$(( ${{{vname}:-0}} ))\""),
+                    PortMode::Int => format!("\"$(printf '%s\\n' \"${{{vname}:-0}}\" | awk 'NR==1{{print int($1);f=1}}END{{if(!f)print 0}}')\""),
                     _ => format!("\"${vname}\""),
                 }
             } else {
                 let root = self.chain_root(cw.from_node);
                 let inner = self.emit_chain_until(root, Some(cw.from_node), None);
                 match mode {
-                    PortMode::Int => format!("\"$(( $({inner}) ))\""),
+                    PortMode::Int => format!("\"$({inner} | awk 'NR==1{{print int($1);f=1}}END{{if(!f)print 0}}')\""),
                     _ => format!("\"$({inner})\""),
                 }
             };
@@ -661,6 +748,9 @@ impl<'a> BashEmitter<'a> {
         let mut cur = start_id;
         let mut first = true;
         loop {
+            if self.consumed.contains(&cur) {
+                break;
+            }
             self.consumed.insert(cur);
             let skip_stage = self
                 .graph
@@ -668,7 +758,11 @@ impl<'a> BashEmitter<'a> {
                 .map(|n| matches!(n.node_type.as_str(), "tap" | "in" | "container" | "out") || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
-                let mut cmd = self.render_single_node(cur);
+                let mut cmd = if let Some(vname) = self.var_names.get(&cur).cloned() {
+                    format!("printf '%s\\n' \"${vname}\"")
+                } else {
+                    self.render_single_node(cur)
+                };
                 if first {
                     if let Some(in_var) = stdin_redir {
                         cmd = attach_stdin_redir(&cmd, in_var);
@@ -687,6 +781,7 @@ impl<'a> BashEmitter<'a> {
                 .filter(|w| {
                     w.from_node == cur
                         && matches!(w.role, WireRole::Pipe | WireRole::Stderr)
+                        && !self.consumed.contains(&w.to_node)
                         && !self.graph.is_leaf_tap(w.to_node)
                 })
                 .cloned()
@@ -724,21 +819,28 @@ impl<'a> BashEmitter<'a> {
 
     fn emit_chain_from(&mut self, start_id: u32, stdin_redir: Option<&str>) -> String {
         let mut pipe_parts: Vec<String> = Vec::new();
+        let mut visited_stages: Vec<u32> = Vec::new();
         let mut cur = start_id;
         let mut first = true;
+        let mut fanout_stmt: Option<String> = None;
 
         loop {
             if self.consumed.contains(&cur) {
                 break;
             }
             self.consumed.insert(cur);
+            visited_stages.push(cur);
             let skip_stage = self
                 .graph
                 .node(cur)
                 .map(|n| matches!(n.node_type.as_str(), "tap" | "in" | "container" | "out") || n.bypassed)
                 .unwrap_or(false);
             if !skip_stage {
-                let mut cmd = self.render_single_node(cur);
+                let mut cmd = if let Some(vname) = self.var_names.get(&cur).cloned() {
+                    format!("printf '%s\\n' \"${vname}\"")
+                } else {
+                    self.render_single_node(cur)
+                };
                 if first {
                     if let Some(in_var) = stdin_redir {
                         cmd = attach_stdin_redir(&cmd, in_var);
@@ -750,16 +852,24 @@ impl<'a> BashEmitter<'a> {
 
             let mut pipe_outs: Vec<GraphWire> = Vec::new();
             let mut stderr_outs: Vec<GraphWire> = Vec::new();
-            for w in self.graph.wires.iter().filter(|w| {
-                w.from_node == cur && matches!(w.role, WireRole::Pipe | WireRole::Stderr)
-            }) {
+            let mut leaf_taps: Vec<u32> = Vec::new();
+            for w in self.graph.wires.iter() {
+                if w.from_node != cur
+                    || self.consumed.contains(&w.to_node)
+                    || !matches!(w.role, WireRole::Pipe | WireRole::Stderr)
+                {
+                    continue;
+                }
                 if self.graph.is_leaf_tap(w.to_node) {
-                    self.consumed.insert(w.to_node);
+                    leaf_taps.push(w.to_node);
                 } else if w.role == WireRole::Stderr {
                     stderr_outs.push(w.clone());
                 } else {
                     pipe_outs.push(w.clone());
                 }
+            }
+            for tid in leaf_taps {
+                self.consumed.insert(tid);
             }
             pipe_outs.sort_by_key(|w| {
                 self.graph
@@ -775,8 +885,9 @@ impl<'a> BashEmitter<'a> {
             });
 
             // Handle stderr -> non-OUT consumers cleanly:
-            // - If stdout ALSO pipes downstream, attach `2> >(stderr_branch)` to the producer stage.
-            // - If stderr is the ONLY downstream stream, pipe `2>&1 >/dev/null | stderr_branch`.
+            // - Include `out` sinks when checking whether stdout is ALSO consumed (so `cmd.out -> OUT.stdout`
+            //   + `cmd.stderr -> grep` never discards stdout with `>/dev/null`!).
+            // - For 2+ stderr consumers, fan out via `2> >(tee >(g1) >(g2) >/dev/null)` instead of overwriting FD 2!
             let non_out_stderr: Vec<GraphWire> = stderr_outs
                 .iter()
                 .filter(|w| {
@@ -788,19 +899,34 @@ impl<'a> BashEmitter<'a> {
                 .cloned()
                 .collect();
             if !non_out_stderr.is_empty() && !pipe_parts.is_empty() {
-                let has_stdout_pipe = pipe_outs.iter().any(|w| {
-                    self.graph
-                        .node(w.to_node)
-                        .map(|n| n.node_type != "out")
-                        .unwrap_or(false)
-                });
-                if has_stdout_pipe || non_out_stderr.len() > 1 {
+                let has_stdout_consumer = !pipe_outs.is_empty()
+                    || self.graph.wires.iter().any(|w| {
+                        w.from_node == cur
+                            && w.role == WireRole::Pipe
+                            && self
+                                .graph
+                                .node(w.to_node)
+                                .map(|n| n.node_type == "out")
+                                .unwrap_or(false)
+                    });
+                if non_out_stderr.len() > 1 {
+                    let mut subs: Vec<String> = Vec::new();
                     for sw in non_out_stderr {
                         let br = self.emit_chain_from(sw.to_node, None);
                         if !br.is_empty() {
-                            if let Some(last) = pipe_parts.last_mut() {
-                                *last = format!("{last} 2> >({br})");
-                            }
+                            subs.push(format!(">({br})"));
+                        }
+                    }
+                    if !subs.is_empty() {
+                        if let Some(last) = pipe_parts.last_mut() {
+                            *last = format!("{last} 2> >(tee {} >/dev/null)", subs.join(" "));
+                        }
+                    }
+                } else if has_stdout_consumer {
+                    let br = self.emit_chain_from(non_out_stderr[0].to_node, None);
+                    if !br.is_empty() {
+                        if let Some(last) = pipe_parts.last_mut() {
+                            *last = format!("{last} 2> >({br})");
                         }
                     }
                 } else {
@@ -822,7 +948,7 @@ impl<'a> BashEmitter<'a> {
                             && !pipe_parts.is_empty()
                         {
                             if let Some(last) = pipe_parts.last_mut() {
-                                *last = format!("{last} >&2");
+                                *last = attach_out_redir(last, ">&2");
                             }
                         }
                         // Keep `cur` as the last command node (NOT `OUT`) so outgoing triggers/lists still emit!
@@ -848,9 +974,14 @@ impl<'a> BashEmitter<'a> {
             if non_out_branches.len() >= 2 {
                 self.temp_idx += 1;
                 let tvar = format!("_m{}", self.temp_idx);
-                // Support fan-out directly from `IN.stdin` / `Container` / bypassed stage via `cat`!
+                // Support fan-out directly from `IN.stdin` / `Container` / bypassed stage via `cat`,
+                // preserving any incoming `stdin_redir` on nested fan-outs!
                 let prod = if pipe_parts.is_empty() {
-                    "cat".to_string()
+                    if let Some(in_var) = stdin_redir {
+                        attach_stdin_redir("cat", in_var)
+                    } else {
+                        "cat".to_string()
+                    }
                 } else {
                     pipe_parts.join(" | ")
                 };
@@ -865,7 +996,8 @@ impl<'a> BashEmitter<'a> {
                         sub_stmts.push(br_cmd);
                     }
                 }
-                return format!("( {} )", sub_stmts.join("; "));
+                fanout_stmt = Some(format!("( {} )", sub_stmts.join("; ")));
+                break;
             }
             if non_out_branches.len() == 1 {
                 cur = non_out_branches[0].to_node;
@@ -874,59 +1006,40 @@ impl<'a> BashEmitter<'a> {
             break;
         }
 
-        let mut stmt = pipe_parts.join(" | ");
+        let mut stmt = fanout_stmt.unwrap_or_else(|| pipe_parts.join(" | "));
 
-        // Follow outgoing `each_line` (`WireRole::List`) wires from tail node `cur`
-        let list_outs: Vec<GraphWire> = self
-            .graph
-            .wires
-            .iter()
-            .filter(|w| {
-                w.from_node == cur
-                    && w.role == WireRole::List
-                    && !self
-                        .graph
-                        .node(w.to_node)
-                        .map(|n| n.node_type == "tap")
-                        .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        for lw in list_outs {
-            if self.consumed.contains(&lw.to_node) {
-                continue;
+        // Follow outgoing `each_line` (`WireRole::List`) and Trigger (`&&`/`||`) wires
+        // from the tail node AND any visited intermediate stages (walking through pass-through `tap` nodes).
+        for &stage_id in visited_stages.iter().rev() {
+            let list_targets = self.collect_downstream_through_taps(stage_id, true);
+            for (_role, target_id) in list_targets {
+                if self.consumed.contains(&target_id) {
+                    continue;
+                }
+                let rhs = self.emit_chain_from(target_id, None);
+                if !rhs.is_empty() {
+                    if stmt.is_empty() {
+                        stmt = format!("while IFS= read -r item; do {rhs}; done");
+                    } else {
+                        stmt = format!("{stmt} | while IFS= read -r item; do {rhs}; done");
+                    }
+                }
             }
-            let rhs = self.emit_chain_from(lw.to_node, None);
-            if !rhs.is_empty() {
-                stmt = format!("{stmt} | while IFS= read -r item; do {rhs}; done");
-            }
-        }
 
-        // Follow outgoing Trigger (`&&` / `||`) wires from tail node `cur` (ignoring Tap nodes)
-        let mut triggers: Vec<GraphWire> = self
-            .graph
-            .wires
-            .iter()
-            .filter(|w| {
-                w.from_node == cur
-                    && matches!(w.role, WireRole::TriggerOk | WireRole::TriggerFail)
-                    && !self
-                        .graph
-                        .node(w.to_node)
-                        .map(|n| n.node_type == "tap")
-                        .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        triggers.sort_by_key(|w| (w.role as u8, w.id));
-        for tw in triggers {
-            if self.consumed.contains(&tw.to_node) {
-                continue;
-            }
-            let op = if tw.role == WireRole::TriggerOk { "&&" } else { "||" };
-            let rhs = self.emit_chain_from(tw.to_node, None);
-            if !rhs.is_empty() {
-                stmt = format!("{stmt} {op} {rhs}");
+            let trig_targets = self.collect_downstream_through_taps(stage_id, false);
+            for (role, target_id) in trig_targets {
+                if self.consumed.contains(&target_id) {
+                    continue;
+                }
+                let op = if role == WireRole::TriggerOk { "&&" } else { "||" };
+                let rhs = self.emit_chain_from(target_id, None);
+                if !rhs.is_empty() {
+                    if stmt.is_empty() {
+                        stmt = rhs;
+                    } else {
+                        stmt = format!("{stmt} {op} {rhs}");
+                    }
+                }
             }
         }
 
@@ -934,15 +1047,43 @@ impl<'a> BashEmitter<'a> {
     }
 }
 
+/// Strip a single unescaped trailing `;` (never corrupting `\;` such as `find . -exec {} \;`).
+fn strip_unescaped_trailing_semicolon(s: &str) -> &str {
+    let mut cur = s.trim_end();
+    while let Some(prefix) = cur.strip_suffix(';') {
+        let bs = prefix.bytes().rev().take_while(|&b| b == b'\\').count();
+        if bs % 2 == 1 {
+            break;
+        }
+        cur = prefix.trim_end();
+    }
+    cur
+}
+
 /// Attach `< "$var"` cleanly: wrap multi-command / multiline / comment-bearing snippets in `{ ... }`
 /// so stdin feeds the FIRST stage and comments or trailing `;` never break Bash syntax!
 fn attach_stdin_redir(cmd: &str, in_var: &str) -> String {
-    let clean = cmd.trim().trim_end_matches(';').trim_end();
+    let clean = strip_unescaped_trailing_semicolon(cmd.trim());
     if clean.contains('\n') || clean.contains('#') {
         format!("{{\n{clean}\n}} < \"${in_var}\"")
     } else if clean.contains('|') || clean.contains(';') || clean.contains("&&") || clean.contains("||") {
         format!("{{ {clean}; }} < \"${in_var}\"")
     } else {
         format!("{clean} < \"${in_var}\"")
+    }
+}
+
+/// Attach an output redirection (`>&2` or `2>&1 >/dev/null`) cleanly across compound/multiline commands.
+fn attach_out_redir(cmd: &str, redir: &str) -> String {
+    let clean = strip_unescaped_trailing_semicolon(cmd.trim());
+    if clean.is_empty() {
+        return String::new();
+    }
+    if clean.contains('\n') || clean.contains('#') {
+        format!("{{\n{clean}\n}} {redir}")
+    } else if clean.contains(';') || clean.contains("&&") || clean.contains("||") {
+        format!("{{ {clean}; }} {redir}")
+    } else {
+        format!("{clean} {redir}")
     }
 }

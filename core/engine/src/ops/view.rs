@@ -16,6 +16,7 @@ pub(super) fn build_view_and_cache(
     sess: &mut SessionData,
     reg: &NodeRegistry,
     problems: Vec<Diagnostic>,
+    precomputed_bash: Option<String>,
 ) -> GraphView {
     let cache_valid = sess
         .view_cache
@@ -47,19 +48,28 @@ pub(super) fn build_view_and_cache(
             can_split: can_split_map,
         });
     }
-    build_view(sess, reg, problems)
+    build_view_inner(sess, reg, problems, precomputed_bash)
 }
 
 pub fn build_view(
     sess: &SessionData,
     reg: &NodeRegistry,
+    problems: Vec<Diagnostic>,
+) -> GraphView {
+    build_view_inner(sess, reg, problems, None)
+}
+
+fn build_view_inner(
+    sess: &SessionData,
+    reg: &NodeRegistry,
     mut problems: Vec<Diagnostic>,
+    precomputed_bash: Option<String>,
 ) -> GraphView {
     for lp in &reg.load_problems {
         problems.push(lp.clone());
     }
 
-    let bash = fold_full_bash(sess, reg);
+    let bash = precomputed_bash.unwrap_or_else(|| fold_full_bash(sess, reg));
     let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
         (sess.pinned_node_id, sess.spool_path.as_deref())
     } else {
@@ -95,13 +105,23 @@ pub fn build_view(
         }
     }
 
+    // Pre-index incoming/outgoing wires per node once to avoid O(N * W * P) scans.
+    let mut wires_in: HashMap<u32, Vec<&GraphWire>> = HashMap::new();
+    let mut wires_out: HashMap<u32, Vec<&GraphWire>> = HashMap::new();
+    for w in &sess.graph.wires {
+        wires_in.entry(w.to_node).or_default().push(w);
+        wires_out.entry(w.from_node).or_default().push(w);
+    }
+
     // Per-node diagnostics: all verbose error/warning copy lives in `problems` (shown in Inspector),
     // while each `NodeView` only carries clean `has_error` / `has_warning` visual hint flags!
     let mut bin_cache: HashMap<String, bool> = HashMap::new();
+    let mut missing_bins_by_node: HashMap<u32, Vec<String>> = HashMap::new();
     for n in &sess.graph.nodes {
         let item = reg.get(&n.node_type);
         let spec = item.map(|r| &r.spec);
         let scope = scopes.get(&n.id);
+        let in_list = wires_in.get(&n.id).map(|v| v.as_slice()).unwrap_or(&[]);
 
         if let Some(raw) = n.fields.get("extra_flags").and_then(|v| v.as_str()) {
             if let Err(msg) = split_extra_flags(raw) {
@@ -123,6 +143,7 @@ pub fn build_view(
                     node_id: Some(n.id),
                     help: Some("Install the tool or update `requires` in node.kdl".into()),
                 });
+                missing_bins_by_node.insert(n.id, missing);
             }
 
             // Pre-flight `required=#true` control checks (quiet warning instead of running incomplete command!)
@@ -132,11 +153,7 @@ pub fn build_view(
                         continue;
                     }
                     let arg_port = format!("arg:{}", c.field);
-                    let wired = sess
-                        .graph
-                        .wires
-                        .iter()
-                        .any(|w| w.to_node == n.id && w.to_port == arg_port);
+                    let wired = in_list.iter().any(|w| w.to_port == arg_port);
                     if wired {
                         continue;
                     }
@@ -158,16 +175,13 @@ pub fn build_view(
         }
 
         // Detached OUT warning (moves verbose "Wire a stream here" copy into Inspector!)
-        if n.node_type == "out" {
-            let has_in = sess.graph.wires.iter().any(|w| w.to_node == n.id);
-            if !has_in {
-                problems.push(Diagnostic {
-                    severity: "warn".into(),
-                    message: "No stream wired to OUT — connect a node to stdout or stderr to emit Bash.".into(),
-                    node_id: Some(n.id),
-                    help: Some("Drag an output port into OUT, or dock a node flush on its left edge.".into()),
-                });
-            }
+        if n.node_type == "out" && in_list.is_empty() {
+            problems.push(Diagnostic {
+                severity: "warn".into(),
+                message: "No stream wired to OUT — connect a node to stdout or stderr to emit Bash.".into(),
+                node_id: Some(n.id),
+                help: Some("Drag an output port into OUT, or dock a node flush on its left edge.".into()),
+            });
         }
 
         // Ambiguous `read` match warning (non-blocking — offers 1-click swap in Inspector!)
@@ -255,7 +269,10 @@ pub fn build_view(
                 .map(|s| s.family.clone())
                 .unwrap_or_else(|| "shell".into());
 
-            if !n.bypassed && matches!(effect, NodeEffect::Changes) {
+            let in_list = wires_in.get(&n.id).map(|v| v.as_slice()).unwrap_or(&[]);
+            let out_list = wires_out.get(&n.id).map(|v| v.as_slice()).unwrap_or(&[]);
+            let in_routed = routed_set.as_ref().map(|r| r.contains(&n.id)).unwrap_or(true);
+            if in_routed && effect != NodeEffect::Interactive && crate::preview::is_node_risky(n, reg) {
                 mutating_nodes.push(name.clone());
                 if let Some(f) = n.fields.get("file").and_then(|v| v.as_str()) {
                     if !f.is_empty() {
@@ -267,11 +284,7 @@ pub fn build_view(
             let mut ports_in = Vec::new();
             if let Some(sp) = spec {
                 for p in &sp.ports.inputs {
-                    let conn = sess
-                        .graph
-                        .wires
-                        .iter()
-                        .any(|w| w.to_node == n.id && w.to_port == p.id);
+                    let conn = in_list.iter().any(|w| w.to_port == p.id);
                     ports_in.push(PortView {
                         id: p.id.clone(),
                         side: PortSide::In,
@@ -285,11 +298,7 @@ pub fn build_view(
                 for c in &sp.ui.controls {
                     if c.port {
                         let pid = format!("arg:{}", c.field);
-                        let conn = sess
-                            .graph
-                            .wires
-                            .iter()
-                            .any(|w| w.to_node == n.id && w.to_port == pid);
+                        let conn = in_list.iter().any(|w| w.to_port == pid);
                         ports_in.push(PortView {
                             id: pid,
                             side: PortSide::In,
@@ -306,11 +315,7 @@ pub fn build_view(
             let mut ports_out = Vec::new();
             if let Some(sp) = spec {
                 for p in &sp.ports.outputs {
-                    let conn = sess
-                        .graph
-                        .wires
-                        .iter()
-                        .any(|w| w.from_node == n.id && w.from_port == p.id);
+                    let conn = out_list.iter().any(|w| w.from_port == p.id);
                     ports_out.push(PortView {
                         id: p.id.clone(),
                         side: PortSide::Out,
@@ -323,11 +328,7 @@ pub fn build_view(
                 }
             }
             if !ports_out.iter().any(|p| p.id == "stderr")
-                && sess
-                    .graph
-                    .wires
-                    .iter()
-                    .any(|w| w.from_node == n.id && w.from_port == "stderr")
+                && out_list.iter().any(|w| w.from_port == "stderr")
             {
                 ports_out.push(PortView {
                     id: "stderr".into(),
@@ -347,11 +348,7 @@ pub fn build_view(
                         .iter()
                         .map(|c| {
                             let pid = format!("arg:{}", c.field);
-                            let wired = sess
-                                .graph
-                                .wires
-                                .iter()
-                                .any(|w| w.to_node == n.id && w.to_port == pid);
+                            let wired = in_list.iter().any(|w| w.to_port == pid);
                             let val = n.fields.get(&c.field).cloned().unwrap_or(Value::Null);
                             ControlView {
                                 field: c.field.clone(),
@@ -559,12 +556,7 @@ pub fn build_view(
                 .unwrap_or(false);
 
             let mut preview_wired_args: HashMap<String, String> = HashMap::new();
-            for cw in sess
-                .graph
-                .wires
-                .iter()
-                .filter(|w| w.to_node == n.id && w.role == WireRole::Capture)
-            {
+            for cw in in_list.iter().copied().filter(|w| w.role == WireRole::Capture) {
                 let field = cw
                     .to_port
                     .strip_prefix("arg:")
@@ -587,7 +579,7 @@ pub fn build_view(
                         src_cmd
                     };
                     match mode {
-                        PortMode::Int => format!("\"$(( $({src_cmd}) ))\""),
+                        PortMode::Int => format!("\"$({src_cmd} | awk 'NR==1{{print int($1);f=1}}END{{if(!f)print 0}}')\""),
                         _ => format!("\"$({src_cmd})\""),
                     }
                 };
@@ -628,9 +620,7 @@ pub fn build_view(
                 .unwrap_or("")
                 .to_string();
             let can_dive = can_dive_node_type(&n.node_type);
-            let missing_bins = spec
-                .map(|sp| crate::nodes::find_missing_bins_cached(&sp.requires, &mut bin_cache))
-                .unwrap_or_default();
+            let missing_bins = missing_bins_by_node.remove(&n.id).unwrap_or_default();
             let locked_cat = reg.is_category_locked_cached(&family);
             NodeView {
                 id: n.id,
@@ -678,9 +668,6 @@ pub fn build_view(
                     .unwrap_or(false),
                 has_factory_default: item.map(|r| r.has_factory_default).unwrap_or(false),
                 is_factory_override: item.map(|r| r.is_factory_override).unwrap_or(false),
-                kdl_source: String::new(),
-                run_sh: String::new(),
-                readme_md: String::new(),
                 bundle_dir: item
                     .and_then(|r| r.bundle_dir.as_ref())
                     .map(|p| p.to_string_lossy().to_string()),
@@ -721,7 +708,7 @@ pub fn build_view(
                         WireRole::Pipe | WireRole::List => sc.out_lines > 0,
                         WireRole::TriggerOk => sc.exit_code == Some(0),
                         WireRole::TriggerFail => sc.exit_code.map(|c| c != 0).unwrap_or(false),
-                        WireRole::Stderr | WireRole::StderrMerge => !sc.stderr_head.is_empty(),
+                        WireRole::Stderr => !sc.stderr_head.is_empty(),
                         WireRole::Capture => !sc.out_head.is_empty(),
                     })
                     .unwrap_or(false);
@@ -947,7 +934,7 @@ pub(super) fn build_wire_peek(
             }
             (Some("Status".into()), hdr, lines)
         }
-        WireRole::Stderr | WireRole::StderrMerge => {
+        WireRole::Stderr => {
             let lines: Vec<String> = sc.stderr_head.iter().take(8).cloned().collect();
             let hdr = if lines.is_empty() {
                 "0 stderr lines".into()

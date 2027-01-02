@@ -349,6 +349,7 @@ pub(super) fn cleanup_removed_node_refs(sess: &mut SessionData, removed: &[u32],
 
 pub(super) fn collect_risky_nodes_in_graph(graph: &GraphState, reg: &NodeRegistry, out: &mut Vec<String>) {
     let active_set = graph.gate_node_id.map(|gid| graph.ancestors_of(gid));
+    let routed_set = graph.active_routed_nodes(reg);
     for n in &graph.nodes {
         if n.bypassed {
             continue;
@@ -358,17 +359,18 @@ pub(super) fn collect_risky_nodes_in_graph(graph: &GraphState, reg: &NodeRegistr
                 continue;
             }
         }
-        if let Some(r) = reg.get(&n.node_type) {
-            let is_pure_script = (n.node_type == "script" || n.node_type == "block")
-                && n.fields
-                    .get("pure_override")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-            if !is_pure_script
-                && matches!(r.spec.effect, NodeEffect::Changes | NodeEffect::Interactive)
-                && !out.contains(&r.spec.name)
-            {
-                out.push(r.spec.name.clone());
+        if let Some(ref rset) = routed_set {
+            if !rset.contains(&n.id) {
+                continue;
+            }
+        }
+        if crate::preview::is_node_risky(n, reg) {
+            let name = reg
+                .get(&n.node_type)
+                .map(|r| r.spec.name.clone())
+                .unwrap_or_else(|| n.node_type.clone());
+            if !out.contains(&name) {
+                out.push(name);
             }
         }
     }
@@ -441,6 +443,34 @@ pub(super) fn rewire_port_insertion(
     }
 }
 
+/// Validate that both nodes exist, both ports exist, and their `PortKind`s are compatible
+/// BEFORE mutating the graph or deleting existing wires.
+pub(super) fn can_connect_ports(
+    graph: &GraphState,
+    from_node: u32,
+    from_port: &str,
+    to_node: u32,
+    to_port: &str,
+    reg: &NodeRegistry,
+) -> bool {
+    let (Some(fn_node), Some(tn_node)) = (graph.node(from_node), graph.node(to_node)) else {
+        return false;
+    };
+    let Some((_, out_kind)) = node_out_ports(&fn_node.node_type, reg)
+        .into_iter()
+        .find(|(id, _)| id == from_port)
+    else {
+        return false;
+    };
+    let Some((_, in_kind)) = node_in_ports(&tn_node.node_type, reg)
+        .into_iter()
+        .find(|(id, _)| id == to_port)
+    else {
+        return false;
+    };
+    port_kinds_compatible(out_kind, in_kind)
+}
+
 pub(super) fn add_wire_checked(
     graph: &mut GraphState,
     from_node: u32,
@@ -450,16 +480,7 @@ pub(super) fn add_wire_checked(
     reg: &NodeRegistry,
     problems: &mut Vec<Diagnostic>,
 ) {
-    let (Some(fn_node), Some(tn_node)) = (graph.node(from_node), graph.node(to_node)) else {
-        return;
-    };
-    let out_ok = node_out_ports(&fn_node.node_type, reg)
-        .iter()
-        .any(|(id, _)| id == from_port);
-    let in_ok = node_in_ports(&tn_node.node_type, reg)
-        .iter()
-        .any(|(id, _)| id == to_port);
-    if !out_ok || !in_ok {
+    if !can_connect_ports(graph, from_node, from_port, to_node, to_port, reg) {
         return;
     }
     if graph.wires.iter().any(|w| {
@@ -558,16 +579,16 @@ pub(super) fn infer_wire_role(
     (PortKind::Stream, WireRole::Pipe)
 }
 
-pub(super) fn bridge_and_detach_node(graph: &mut GraphState, nid: u32) {
+pub(super) fn bridge_and_detach_node(graph: &mut GraphState, nid: u32, reg: &NodeRegistry) {
     let in_stream = graph
         .wires
         .iter()
-        .find(|w| w.to_node == nid && w.role == WireRole::Pipe)
+        .find(|w| w.to_node == nid && matches!(w.role, WireRole::Pipe | WireRole::Stderr))
         .cloned();
     let out_streams: Vec<GraphWire> = graph
         .wires
         .iter()
-        .filter(|w| w.from_node == nid && w.role == WireRole::Pipe)
+        .filter(|w| w.from_node == nid && matches!(w.role, WireRole::Pipe | WireRole::Stderr))
         .cloned()
         .collect();
     graph
@@ -581,7 +602,12 @@ pub(super) fn bridge_and_detach_node(graph: &mut GraphState, nid: u32) {
                     && w.to_node == ow.to_node
                     && w.to_port == ow.to_port
             });
-            if !dup && !graph.would_cycle(iw.from_node, ow.to_node) {
+            if !dup
+                && can_connect_ports(graph, iw.from_node, &iw.from_port, ow.to_node, &ow.to_port, reg)
+                && !graph.would_cycle(iw.from_node, ow.to_node)
+            {
+                let (kind, role) =
+                    infer_wire_role(graph, iw.from_node, &iw.from_port, ow.to_node, &ow.to_port, reg);
                 let wid = graph.alloc_wire_id();
                 graph.wires.push(GraphWire {
                     id: wid,
@@ -589,8 +615,8 @@ pub(super) fn bridge_and_detach_node(graph: &mut GraphState, nid: u32) {
                     from_port: iw.from_port.clone(),
                     to_node: ow.to_node,
                     to_port: ow.to_port,
-                    kind: PortKind::Stream,
-                    role: WireRole::Pipe,
+                    kind,
+                    role,
                 });
             }
         }

@@ -19,14 +19,20 @@ export const pinnedWireMethods = {
     try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
   },
 
-  copyLinesToClipboard(lines, onFlash, cx) {
+  copyLinesToClipboard(lines, onFlash, cx, key = null) {
     const text = (Array.isArray(lines) ? lines : []).join("\n");
     try { cx?.write_to_clipboard?.(text); } catch (_) {}
     const stamp = Date.now();
+    if (!this._copyFlashTokens) this._copyFlashTokens = new Map();
+    const tokenKey = key || onFlash;
+    const token = (this._copyFlashTokens.get(tokenKey) || 0) + 1;
+    this._copyFlashTokens.set(tokenKey, token);
     if (onFlash) onFlash(stamp);
     cx.spawn(async c => {
       await c.sleep(1100);
       if (!this.alive) return;
+      if (this._copyFlashTokens?.get(tokenKey) !== token) return;
+      this._copyFlashTokens?.delete(tokenKey);
       if (onFlash) onFlash(0);
       try { if (this.canvas) c.notify(this.canvas); } catch (_) {}
       try { if (this.inspector) c.notify(this.inspector); } catch (_) {}
@@ -76,8 +82,12 @@ export const pinnedWireMethods = {
     return (srcSc?.out_head?.length ? srcSc.out_head : wire.peek_lines) || [];
   },
 
-  computePinnedWireSearch(lines, query, filterMode = true) {
+  computePinnedWireSearch(lines, query, filterMode = true, st = null) {
     const rawQ = String(query || "").trim();
+    const fMode = Boolean(filterMode);
+    if (st?._searchCache && st._searchCache.lines === lines && st._searchCache.rawQ === rawQ && st._searchCache.filterMode === fMode) {
+      return st._searchCache.result;
+    }
     const q = rawQ.toLowerCase();
     const matchLineIndices = [];
     const displayRows = [];
@@ -85,7 +95,9 @@ export const pinnedWireMethods = {
       for (let i = 0; i < lines.length; i++) {
         displayRows.push({ lineIdx: i, text: lines[i] ?? "", isMatch: false, matchOrder: -1 });
       }
-      return { query: rawQ, matchLineIndices, displayRows };
+      const res = { query: rawQ, matchLineIndices, displayRows };
+      if (st) st._searchCache = { lines, rawQ, filterMode: fMode, result: res };
+      return res;
     }
     for (let i = 0; i < lines.length; i++) {
       const txt = String(lines[i] ?? "");
@@ -94,18 +106,20 @@ export const pinnedWireMethods = {
         const order = matchLineIndices.length;
         matchLineIndices.push(i);
         displayRows.push({ lineIdx: i, text: txt, isMatch: true, matchOrder: order });
-      } else if (!filterMode) {
+      } else if (!fMode) {
         displayRows.push({ lineIdx: i, text: txt, isMatch: false, matchOrder: -1 });
       }
     }
-    return { query: rawQ, matchLineIndices, displayRows };
+    const res = { query: rawQ, matchLineIndices, displayRows };
+    if (st) st._searchCache = { lines, rawQ, filterMode: fMode, result: res };
+    return res;
   },
 
   scrollPinnedWireToActiveMatch(wireId) {
     const st = this.pinnedWires?.get(wireId);
     if (!st || !st.scrollHandle) return;
     const lines = this.getPinnedWireLines(wireId);
-    const meta = this.computePinnedWireSearch(lines, st.query, st.filterMode);
+    const meta = this.computePinnedWireSearch(lines, st.query, st.filterMode, st);
     if (meta.matchLineIndices.length === 0) {
       st.activeMatch = 0;
       return;
@@ -122,7 +136,7 @@ export const pinnedWireMethods = {
     const st = this.pinnedWires?.get(wireId);
     if (!st) return;
     const lines = this.getPinnedWireLines(wireId);
-    const meta = this.computePinnedWireSearch(lines, st.query, st.filterMode);
+    const meta = this.computePinnedWireSearch(lines, st.query, st.filterMode, st);
     const total = meta.matchLineIndices.length;
     if (total === 0) return;
     st.activeMatch = ((st.activeMatch || 0) + delta + total * 1000) % total;
@@ -178,10 +192,11 @@ export const pinnedWireMethods = {
     if (!this.pinnedWires.has(wireId)) {
       const nodes = this.graph?.nodes || [];
       const wire = (this.graph?.wires || []).find(x => x.id === wireId);
-      const fn = wire ? nodes.find(n => n.id === wire.from_node) : null;
-      const tn = wire ? nodes.find(n => n.id === wire.to_node) : null;
-      const p0 = wire && fn ? portScreenPos(fn, wire.from_port, "out", this.camera) : { x: 240, y: 180 };
-      const p1 = wire && tn ? portScreenPos(tn, wire.to_port, "in", this.camera) : { x: 420, y: 180 };
+      if (!wire) return;
+      const fn = nodes.find(n => n.id === wire.from_node);
+      const tn = nodes.find(n => n.id === wire.to_node);
+      const p0 = fn ? portScreenPos(fn, wire.from_port, "out", this.camera) : { x: 240, y: 180 };
+      const p1 = tn ? portScreenPos(tn, wire.to_port, "in", this.camera) : { x: 420, y: 180 };
       const cw = Math.max(420, this.canvasSize.w || 960);
       const ch = Math.max(280, this.canvasSize.h || 520);
       const monW = 430;
@@ -281,6 +296,19 @@ export const pinnedWireMethods = {
   focusPinnedWireSearch(wireId, cx) {
     const st = this.pinnedWires?.get(wireId);
     if (!st) return;
+    // Pan monitor into viewport if it is currently offscreen (so its Input mounts & receives focus!)
+    if (!st.maximized) {
+      const w = Math.max(120, this.canvasSize.w || 960);
+      const hPx = Math.max(120, this.canvasSize.h || 520);
+      const z = this.camera.zoom || 1;
+      const monW = clamp(Math.round(st.w || 430), 340, Math.round(Math.max(1200, w - 16)));
+      const monH = clamp(Math.round(st.h || 290), 210, Math.round(Math.max(820, hPx - 16)));
+      const mx = Math.round((st.wx ?? 0) * z + this.camera.panX);
+      const my = Math.round((st.wy ?? 0) * z + this.camera.panY);
+      if (mx + monW < 6 || mx > w - 6 || my + monH < 6 || my > hPx - 6) {
+        this.focusPinnedWire(wireId, cx);
+      }
+    }
     this.bringPinnedWireToFront(wireId, cx);
     st.searchFocused = true;
     try { st.searchState?.focus?.(); } catch (_) {}
@@ -298,6 +326,7 @@ export const pinnedWireMethods = {
       this.notifyOverlayOnly(cx);
       return;
     }
+    if (clearOnly) return;
     st.searchFocused = false;
     try { st.searchState?.blur?.(); } catch (_) {}
     this.focusSelf(cx);

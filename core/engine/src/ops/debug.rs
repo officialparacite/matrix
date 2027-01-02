@@ -7,9 +7,85 @@ use crate::preview::{
     run_full_graph_in_matrix, run_single_debug_node, synthesize_debug_run_result,
     DebugRunCtx, DebugStepOutcome, RunResultMeta,
 };
-use crate::protocol::{Diagnostic, MatrixCommand, NodeEffect, SessionMode};
+use crate::protocol::{Diagnostic, MatrixCommand, SessionMode};
 use crate::session::{sessions_dir, DebugSessionState, SessionData};
 use std::collections::HashMap;
+
+fn cleanup_pending_stdin(dbg: &DebugSessionState) {
+    if let Some(ref pi) = dbg.pending_interactive {
+        if let Some(ref f) = pi.stdin_file {
+            let p = std::path::PathBuf::from(f);
+            if p.starts_with(sessions_dir()) {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+}
+
+fn ensure_debug_initialized(
+    sess: &mut SessionData,
+    reg: &NodeRegistry,
+    empty_msg: &str,
+    problems: &mut Vec<Diagnostic>,
+) -> bool {
+    let restart = sess
+        .debug
+        .as_ref()
+        .map(|d| !d.active || d.order.is_empty() || d.completed.len() >= d.order.len())
+        .unwrap_or(true);
+    if !restart {
+        return true;
+    }
+    sess.clear_debug();
+    let order = compute_step_order(&sess.graph, reg);
+    if order.is_empty() {
+        problems.push(Diagnostic {
+            severity: "warn".into(),
+            message: empty_msg.into(),
+            node_id: None,
+            help: None,
+        });
+        return false;
+    }
+    sess.debug = Some(DebugSessionState {
+        active: true,
+        order,
+        completed: HashMap::new(),
+        paused_at_breakpoint: false,
+        paused_node_id: None,
+        pending_interactive: None,
+    });
+    true
+}
+
+fn finalize_debug_run(
+    sess: &mut SessionData,
+    reg: &NodeRegistry,
+    pin_id: Option<u32>,
+    sp_path: Option<&str>,
+) {
+    if let Some(ref dbg) = sess.debug {
+        let bash = if sess.subgrid_stack.is_empty() {
+            fold_full_bash(sess, reg)
+        } else {
+            sess.graph.emit_bash(reg)
+        };
+        sess.last_run = Some(synthesize_debug_run_result(
+            dbg,
+            &sess.graph,
+            RunResultMeta {
+                cmd: &bash,
+                exit_code: 0,
+                duration_ms: 0,
+                prev: sess.last_run.as_ref(),
+                rev: sess.rev + 1,
+                data_rev: sess.data_rev,
+            },
+            pin_id,
+            sp_path,
+        ));
+    }
+}
 
 pub(super) fn apply_debug_cmd(
     sess: &mut SessionData,
@@ -37,7 +113,12 @@ pub(super) fn apply_debug_cmd(
             } else {
                 fold_full_bash(sess, reg)
             };
-            let has_out_sink = sess.graph.nodes.iter().any(|n| n.node_type == "out");
+            let sink_graph = if sess.graph.gate_node_id.is_some() || sess.subgrid_stack.is_empty() {
+                &sess.graph
+            } else {
+                &sess.subgrid_stack[0].parent_graph
+            };
+            let has_out_sink = sink_graph.nodes.iter().any(|n| n.node_type == "out");
             let stdin_spool = if sess.mode == SessionMode::Container {
                 sess.spool_path.as_deref()
             } else {
@@ -64,6 +145,11 @@ pub(super) fn apply_debug_cmd(
             }
             if let Some(pos) = sess.graph.breakpoints.iter().position(|&id| id == node_id) {
                 sess.graph.breakpoints.remove(pos);
+                if let Some(ref mut dbg) = sess.debug {
+                    if dbg.paused_node_id == Some(node_id) {
+                        dbg.paused_at_breakpoint = false;
+                    }
+                }
             } else {
                 sess.graph.breakpoints.push(node_id);
                 sess.graph.breakpoints.sort_unstable();
@@ -77,14 +163,8 @@ pub(super) fn apply_debug_cmd(
 
         MatrixCommand::DebugCancelInteractive => {
             if let Some(ref mut dbg) = sess.debug {
-                if let Some(pi) = dbg.pending_interactive.take() {
-                    if let Some(ref f) = pi.stdin_file {
-                        let p = std::path::PathBuf::from(f);
-                        if p.starts_with(sessions_dir()) {
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
-                }
+                cleanup_pending_stdin(dbg);
+                dbg.pending_interactive = None;
                 dbg.paused_at_breakpoint = false;
                 dbg.paused_node_id = dbg
                     .order
@@ -95,31 +175,13 @@ pub(super) fn apply_debug_cmd(
         }
 
         MatrixCommand::DebugStep => {
-            let restart = sess
-                .debug
-                .as_ref()
-                .map(|d| !d.active || d.order.is_empty() || d.completed.len() >= d.order.len())
-                .unwrap_or(true);
-            if restart {
-                sess.clear_debug();
-                let order = compute_step_order(&sess.graph, reg);
-                if order.is_empty() {
-                    problems.push(Diagnostic {
-                        severity: "warn".into(),
-                        message: "Nothing to step — add or wire a node into OUT first.".into(),
-                        node_id: None,
-                        help: None,
-                    });
-                    return Ok(());
-                }
-                sess.debug = Some(DebugSessionState {
-                    active: true,
-                    order,
-                    completed: HashMap::new(),
-                    paused_at_breakpoint: false,
-                    paused_node_id: None,
-                    pending_interactive: None,
-                });
+            if !ensure_debug_initialized(
+                sess,
+                reg,
+                "Nothing to step — add or wire a node into OUT first.",
+                problems,
+            ) {
+                return Ok(());
             }
             let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
                 (sess.pinned_node_id, sess.spool_path.clone())
@@ -174,50 +236,52 @@ pub(super) fn apply_debug_cmd(
                 }
             }
             if all_done {
-                if let Some(ref dbg) = sess.debug {
-                    let bash = fold_full_bash(sess, reg);
-                    sess.last_run = Some(synthesize_debug_run_result(
-                        dbg,
-                        &sess.graph,
-                        RunResultMeta {
-                            cmd: &bash,
-                            exit_code: 0,
-                            duration_ms: 0,
-                            prev: sess.last_run.as_ref(),
-                            rev: sess.rev + 1,
-                            data_rev: sess.data_rev,
-                        },
-                        pin_id,
-                        sp_path.as_deref(),
-                    ));
-                }
+                finalize_debug_run(sess, reg, pin_id, sp_path.as_deref());
             }
         }
 
         MatrixCommand::DebugContinue { force } => {
             if !force {
-                let risky_changes: Vec<String> = sess
-                    .graph
-                    .nodes
-                    .iter()
-                    .filter(|n| !n.bypassed)
-                    .filter(|n| {
-                        reg.get(&n.node_type)
-                            .map(|r| r.spec.effect == NodeEffect::Changes)
-                            .unwrap_or(false)
-                    })
-                    .filter(|n| {
-                        sess.debug
-                            .as_ref()
-                            .map(|d| !d.completed.contains_key(&n.id))
-                            .unwrap_or(true)
-                    })
-                    .map(|n| {
-                        reg.get(&n.node_type)
+                let active_set = sess.graph.gate_node_id.map(|gid| sess.graph.ancestors_of(gid));
+                let routed_set = sess.graph.active_routed_nodes(reg);
+                let mut risky_changes: Vec<String> = Vec::new();
+                for n in &sess.graph.nodes {
+                    if n.bypassed {
+                        continue;
+                    }
+                    if let Some(ref set) = active_set {
+                        if !set.contains(&n.id) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref rset) = routed_set {
+                        if !rset.contains(&n.id) {
+                            continue;
+                        }
+                    }
+                    if sess
+                        .debug
+                        .as_ref()
+                        .map(|d| d.completed.contains_key(&n.id))
+                        .unwrap_or(false)
+                    {
+                        continue;
+                    }
+                    // Interactive nodes pause cleanly for floating PTY; guard disk-writing / unknown nodes!
+                    let is_interactive = reg
+                        .get(&n.node_type)
+                        .map(|r| r.spec.effect == crate::protocol::NodeEffect::Interactive)
+                        .unwrap_or(false);
+                    if !is_interactive && crate::preview::is_node_risky(n, reg) {
+                        let name = reg
+                            .get(&n.node_type)
                             .map(|r| r.spec.name.clone())
-                            .unwrap_or_else(|| n.node_type.clone())
-                    })
-                    .collect();
+                            .unwrap_or_else(|| n.node_type.clone());
+                        if !risky_changes.contains(&name) {
+                            risky_changes.push(name);
+                        }
+                    }
+                }
                 if !risky_changes.is_empty() {
                     problems.push(Diagnostic {
                         severity: "warn".into(),
@@ -231,36 +295,18 @@ pub(super) fn apply_debug_cmd(
                     return Ok(());
                 }
             }
-            let restart = sess
+            let mut resumed_bp_id = sess
                 .debug
                 .as_ref()
-                .map(|d| !d.active || d.order.is_empty() || d.completed.len() >= d.order.len())
-                .unwrap_or(true);
-            let mut resumed_bp_id: Option<u32> = None;
-            if restart {
-                sess.clear_debug();
-                let order = compute_step_order(&sess.graph, reg);
-                if order.is_empty() {
-                    problems.push(Diagnostic {
-                        severity: "warn".into(),
-                        message: "Nothing to run — add or wire a node into OUT first.".into(),
-                        node_id: None,
-                        help: None,
-                    });
-                    return Ok(());
-                }
-                sess.debug = Some(DebugSessionState {
-                    active: true,
-                    order,
-                    completed: HashMap::new(),
-                    paused_at_breakpoint: false,
-                    paused_node_id: None,
-                    pending_interactive: None,
-                });
-            } else if let Some(ref dbg) = sess.debug {
-                if dbg.paused_at_breakpoint {
-                    resumed_bp_id = dbg.paused_node_id;
-                }
+                .filter(|d| d.active && d.paused_at_breakpoint && d.completed.len() < d.order.len())
+                .and_then(|d| d.paused_node_id);
+            if !ensure_debug_initialized(
+                sess,
+                reg,
+                "Nothing to run — add or wire a node into OUT first.",
+                problems,
+            ) {
+                return Ok(());
             }
 
             let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
@@ -333,23 +379,7 @@ pub(super) fn apply_debug_cmd(
                 }
             }
             if all_done {
-                if let Some(ref dbg) = sess.debug {
-                    let bash = fold_full_bash(sess, reg);
-                    sess.last_run = Some(synthesize_debug_run_result(
-                        dbg,
-                        &sess.graph,
-                        RunResultMeta {
-                            cmd: &bash,
-                            exit_code: 0,
-                            duration_ms: 0,
-                            prev: sess.last_run.as_ref(),
-                            rev: sess.rev + 1,
-                            data_rev: sess.data_rev,
-                        },
-                        pin_id,
-                        sp_path.as_deref(),
-                    ));
-                }
+                finalize_debug_run(sess, reg, pin_id, sp_path.as_deref());
             }
         }
 
@@ -360,37 +390,24 @@ pub(super) fn apply_debug_cmd(
             exit_code,
             duration_ms,
         } => {
-            if sess.debug.is_none() {
-                let order = compute_step_order(&sess.graph, reg);
-                sess.debug = Some(DebugSessionState {
-                    active: true,
-                    order,
-                    completed: HashMap::new(),
-                    paused_at_breakpoint: false,
-                    paused_node_id: None,
-                    pending_interactive: None,
-                });
+            // Never resurrect a debug session that was cleared/reset by a concurrent graph edit!
+            let Some(ref dbg) = sess.debug else {
+                return Ok(());
+            };
+            if !dbg.active || !dbg.order.contains(&node_id) {
+                return Ok(());
             }
-            if let Some(ref dbg) = sess.debug {
-                if !dbg.order.contains(&node_id) {
-                    return Err(format!("node {node_id} is not in the active step order"));
+            if let Some(ref pi) = dbg.pending_interactive {
+                if pi.node_id != node_id {
+                    return Ok(());
                 }
             }
+            cleanup_pending_stdin(dbg);
             let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
                 (sess.pinned_node_id, sess.spool_path.clone())
             } else {
                 (None, None)
             };
-            if let Some(ref dbg) = sess.debug {
-                if let Some(ref pi) = dbg.pending_interactive {
-                    if let Some(ref f) = pi.stdin_file {
-                        let p = std::path::PathBuf::from(f);
-                        if p.starts_with(sessions_dir()) {
-                            let _ = std::fs::remove_file(p);
-                        }
-                    }
-                }
-            }
             let rec = {
                 let dbg_ref = sess.debug.as_ref().unwrap();
                 let run_ctx = DebugRunCtx {
@@ -432,23 +449,7 @@ pub(super) fn apply_debug_cmd(
                 }
             }
             if all_done {
-                if let Some(ref dbg) = sess.debug {
-                    let bash = fold_full_bash(sess, reg);
-                    sess.last_run = Some(synthesize_debug_run_result(
-                        dbg,
-                        &sess.graph,
-                        RunResultMeta {
-                            cmd: &bash,
-                            exit_code: 0,
-                            duration_ms: 0,
-                            prev: sess.last_run.as_ref(),
-                            rev: sess.rev + 1,
-                            data_rev: sess.data_rev,
-                        },
-                        pin_id,
-                        sp_path.as_deref(),
-                    ));
-                }
+                finalize_debug_run(sess, reg, pin_id, sp_path.as_deref());
             }
         }
 

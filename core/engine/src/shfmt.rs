@@ -63,7 +63,7 @@ pub fn parse_to_json(src: &str) -> Result<Value, String> {
     let out_h = child.stdout.take().map(|mut o| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();
-            let _ = (&mut o).take(MAX_SHFMT_JSON_BYTES).read_to_end(&mut buf);
+            let _ = (&mut o).take(MAX_SHFMT_JSON_BYTES + 1).read_to_end(&mut buf);
             buf
         })
     });
@@ -121,6 +121,9 @@ pub fn parse_to_json(src: &str) -> Result<Value, String> {
     }
     let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
     let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    if stdout.len() as u64 > MAX_SHFMT_JSON_BYTES {
+        return Err("script AST exceeds 4 MiB limit".to_string());
+    }
     if !status.success() {
         let err = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if err.is_empty() {
@@ -145,7 +148,8 @@ fn max_end_offset(node: &Value, cur: usize) -> usize {
                 best = best.max(end_off as usize);
             }
             for (k, v) in map {
-                if k != "Pos" && k != "End" {
+                // Skip trailing `Comments` so Law-1 local span patches and pipelines never swallow `# comments`!
+                if k != "Pos" && k != "End" && k != "Comments" {
                     best = max_end_offset(v, best);
                 }
             }
@@ -235,8 +239,25 @@ fn word_literal(word: &Value) -> Option<String> {
     Some(out)
 }
 
-/// If `word` is `"$(...)"` or `$(...)`, return the inner command slice.
-fn word_cmd_subst<'a>(src: &'a str, word: &Value) -> Option<&'a str> {
+/// True when any part of a shfmt `Word` was explicitly quoted or backslash-escaped.
+fn word_is_quoted(word: &Value) -> bool {
+    let Some(parts) = word.get("Parts").and_then(|p| p.as_array()) else {
+        return false;
+    };
+    parts.iter().any(|p| match p.get("Type").and_then(|t| t.as_str()) {
+        Some("SglQuoted" | "DblQuoted") => true,
+        Some("Lit") => p
+            .get("Value")
+            .and_then(|v| v.as_str())
+            .map(|s| s.contains('\\'))
+            .unwrap_or(false),
+        _ => false,
+    })
+}
+
+/// If `word` is `"$(...)"` or `$(...)` (excluding `$"..."` and backticks), return its parsed `Stmts` slice
+/// so callers can walk the existing JSON AST directly with zero redundant `shfmt` forks!
+fn word_cmd_subst_stmts(word: &Value) -> Option<&[Value]> {
     let parts = word.get("Parts")?.as_array()?;
     if parts.len() != 1 {
         return None;
@@ -245,6 +266,9 @@ fn word_cmd_subst<'a>(src: &'a str, word: &Value) -> Option<&'a str> {
     let cs = match p.get("Type")?.as_str()? {
         "CmdSubst" => p,
         "DblQuoted" => {
+            if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
+                return None;
+            }
             let inner = p.get("Parts")?.as_array()?;
             if inner.len() == 1 && inner[0].get("Type").and_then(|t| t.as_str()) == Some("CmdSubst") {
                 &inner[0]
@@ -254,7 +278,19 @@ fn word_cmd_subst<'a>(src: &'a str, word: &Value) -> Option<&'a str> {
         }
         _ => return None,
     };
+    if cs.get("Backquotes").and_then(|b| b.as_bool()).unwrap_or(false) {
+        return None;
+    }
     let stmts = cs.get("Stmts")?.as_array()?;
+    if stmts.is_empty() {
+        return None;
+    }
+    Some(stmts.as_slice())
+}
+
+/// If `word` is `"$(...)"` or `$(...)`, return the inner command slice.
+fn word_cmd_subst<'a>(src: &'a str, word: &Value) -> Option<&'a str> {
+    let stmts = word_cmd_subst_stmts(word)?;
     let (s, _) = span_of(stmts.first()?)?;
     let (_, e) = span_of(stmts.last()?)?;
     if s <= e && e <= src.len() && src.is_char_boundary(s) && src.is_char_boundary(e) {
@@ -345,6 +381,7 @@ pub fn parse_bash_to_graph(
         reg,
         graph: &mut g,
         var_producers: HashMap::new(),
+        outer_vars: HashMap::new(),
     };
     parser.parse_stmt_list(&stmts, 2, 2);
     g.dirty_topology = false;
@@ -424,6 +461,7 @@ pub fn split_script_one_level(
                 reg,
                 graph: &mut sub,
                 var_producers: HashMap::new(),
+                outer_vars: HashMap::new(),
             };
             p.parse_stmt_list(&stmts, base_gx, base_gy);
             return Ok(sub);
@@ -453,6 +491,7 @@ pub fn split_script_one_level(
         reg,
         graph: &mut sub,
         var_producers: HashMap::new(),
+        outer_vars: HashMap::new(),
     };
     p.parse_stmt_list(&stmts, base_gx, base_gy);
     Ok(sub)
@@ -500,18 +539,46 @@ struct AstToGraph<'a> {
     reg: &'a NodeRegistry,
     graph: &'a mut GraphState,
     var_producers: HashMap<String, u32>,
+    /// External parent-graph `_vN` producers visible inside transactional sub-AST parses
+    /// (encoded as negative/sentinel `from_node` resolved on merge so fan-out subshells inherit `_vN`!).
+    outer_vars: HashMap<String, u32>,
 }
 
+const OUTER_VAR_SENTINEL: u32 = 0x8000_0000;
+
 impl<'a> AstToGraph<'a> {
+    /// Parse an already-parsed sub-AST (`Stmts` slice) transactionally into a local `GraphState`
+    /// with ZERO additional `shfmt` subprocess forks, inheriting parent `_vN` variable bindings!
+    fn parse_sub_ast_stmts(&self, stmts: &[Value]) -> Option<GraphState> {
+        let mut sub = GraphState::new();
+        let mut inherited = self.outer_vars.clone();
+        for (k, &v) in &self.var_producers {
+            inherited.insert(k.clone(), v);
+        }
+        let mut p = AstToGraph {
+            src: self.src,
+            reg: self.reg,
+            graph: &mut sub,
+            var_producers: HashMap::new(),
+            outer_vars: inherited,
+        };
+        p.parse_stmt_list(stmts, 2, 2);
+        if sub.nodes.is_empty() {
+            None
+        } else {
+            Some(sub)
+        }
+    }
+
     fn parse_stmt_list(&mut self, stmts: &[Value], start_gx: i32, start_gy: i32) {
         let mut row_y = start_gy;
         for st in stmts {
             let before_len = self.graph.nodes.len();
-            // Internal Matrix variable fan-out `_v1=$(...)` -> register producer node, wired on use!
+            // Internal Matrix variable fan-out `_v1=$(...)` -> walk existing sub-AST directly (0 extra shfmt forks!)
             if let Some((var_name, val_word)) = is_matrix_var_assign(st) {
                 if is_matrix_fanout_var(&var_name) {
-                    if let Some(inner_cmd) = word_cmd_subst(self.src, &val_word) {
-                        if let Ok(inner_g) = parse_bash_to_graph(inner_cmd, self.reg, false) {
+                    if let Some(cs_stmts) = word_cmd_subst_stmts(&val_word) {
+                        if let Some(inner_g) = self.parse_sub_ast_stmts(cs_stmts) {
                             if let Some(out_id) = self.merge_subgraph(inner_g, start_gx, row_y) {
                                 self.var_producers.insert(var_name, out_id);
                                 let max_y = self.graph.nodes[before_len..]
@@ -559,7 +626,12 @@ impl<'a> AstToGraph<'a> {
             });
         }
         for w in sub.wires {
-            if let (Some(&f), Some(&t)) = (id_map.get(&w.from_node), id_map.get(&w.to_node)) {
+            let from_opt = if (w.from_node & OUTER_VAR_SENTINEL) != 0 {
+                Some(w.from_node & !OUTER_VAR_SENTINEL)
+            } else {
+                id_map.get(&w.from_node).copied()
+            };
+            if let (Some(f), Some(&t)) = (from_opt, id_map.get(&w.to_node)) {
                 let wid = self.graph.alloc_wire_id();
                 self.graph.wires.push(GraphWire {
                     id: wid,
@@ -616,6 +688,18 @@ impl<'a> AstToGraph<'a> {
                 if op == "|" {
                     let mut stages = Vec::new();
                     flatten_pipe(st, &mut stages);
+                    // Piped heredocs (`cat <<'EOF' | grep h\n...\nEOF`) have overlapping stage spans
+                    // in shfmt JSON — keep them verbatim in a lossless `script` node so re-emit stays valid!
+                    let has_heredoc_or_overlap = stages.iter().any(|stg| stmt_has_heredoc(stg))
+                        || stages.windows(2).any(|pair| {
+                            match (span_of(pair[0]), span_of(pair[1])) {
+                                (Some((_, e0)), Some((s1, _))) => e0 > s1,
+                                _ => false,
+                            }
+                        });
+                    if has_heredoc_or_overlap {
+                        return self.make_script_node(st, gx, gy);
+                    }
                     return self.parse_pipe_stages(&stages, gx, gy);
                 }
                 self.make_script_node(st, gx, gy)
@@ -720,19 +804,14 @@ impl<'a> AstToGraph<'a> {
         if !stmt_has_redir_to_var(prod_stmt, ">", &var_name) {
             return None;
         }
-        // Transactional phase: parse producer AND every consumer into local graphs BEFORE mutating `self.graph`!
-        let prod_raw = strip_redir_span(self.src, prod_stmt, ">", &var_name)?;
-        let prod_sub = parse_bash_to_graph(&prod_raw, self.reg, false).ok()?;
-        if prod_sub.nodes.is_empty() {
-            return None;
-        }
+        // Transactional phase: strip matching `>`/`<` redir directly on the JSON AST (zero shfmt forks!)
+        // and parse producer + every consumer with inherited `_vN` variable bindings BEFORE mutating `self.graph`!
+        let prod_stmts = strip_redir_from_ast(prod_stmt, ">", &var_name)?;
+        let prod_sub = self.parse_sub_ast_stmts(&prod_stmts)?;
         let mut cons_subs: Vec<GraphState> = Vec::with_capacity(stmts.len() - 3);
         for cons_st in &stmts[3..] {
-            let cons_raw = strip_redir_span(self.src, cons_st, "<", &var_name)?;
-            let cons_sub = parse_bash_to_graph(&cons_raw, self.reg, false).ok()?;
-            if cons_sub.nodes.is_empty() {
-                return None;
-            }
+            let cons_stmts = strip_redir_from_ast(cons_st, "<", &var_name)?;
+            let cons_sub = self.parse_sub_ast_stmts(&cons_stmts)?;
             cons_subs.push(cons_sub);
         }
 
@@ -807,12 +886,12 @@ impl<'a> AstToGraph<'a> {
             let mut all_valid = true;
             for (field_name, arg_src) in matched.wired_fields {
                 match arg_src {
-                    WiredArgSource::CmdSubst(inner_cmd) => {
-                        match parse_bash_to_graph(&inner_cmd, self.reg, false) {
-                            Ok(sub) if !sub.nodes.is_empty() => {
+                    WiredArgSource::CmdSubst(cs_stmts) => {
+                        match self.parse_sub_ast_stmts(&cs_stmts) {
+                            Some(sub) => {
                                 prepared.push((field_name, Ok(sub)));
                             }
-                            _ => {
+                            None => {
                                 all_valid = false;
                                 break;
                             }
@@ -821,6 +900,8 @@ impl<'a> AstToGraph<'a> {
                     WiredArgSource::VarRef(vname) => {
                         if let Some(&prod_id) = self.var_producers.get(&vname) {
                             prepared.push((field_name, Err(prod_id)));
+                        } else if let Some(&outer_id) = self.outer_vars.get(&vname) {
+                            prepared.push((field_name, Err(outer_id | OUTER_VAR_SENTINEL)));
                         } else {
                             all_valid = false;
                             break;
@@ -907,6 +988,26 @@ impl<'a> AstToGraph<'a> {
     }
 }
 
+fn stmt_has_heredoc(st: &Value) -> bool {
+    if let Some(redirs) = st.get("Redirs").and_then(|r| r.as_array()) {
+        if redirs.iter().any(|r| {
+            r.get("Hdoc").map(|h| !h.is_null()).unwrap_or(false)
+                || matches!(r.get("Op").and_then(|o| o.as_str()), Some("<<" | "<<-"))
+        }) {
+            return true;
+        }
+    }
+    if let Some(cmd) = st.get("Cmd") {
+        if cmd.get("Type").and_then(|t| t.as_str()) == Some("BinaryCmd")
+            && (cmd.get("X").map(stmt_has_heredoc).unwrap_or(false)
+                || cmd.get("Y").map(stmt_has_heredoc).unwrap_or(false))
+        {
+            return true;
+        }
+    }
+    false
+}
+
 fn flatten_pipe<'a>(st: &'a Value, out: &mut Vec<&'a Value>) {
     if let Some(cmd) = st.get("Cmd") {
         if cmd.get("Type").and_then(|t| t.as_str()) == Some("BinaryCmd")
@@ -924,26 +1025,28 @@ fn flatten_pipe<'a>(st: &'a Value, out: &mut Vec<&'a Value>) {
     out.push(st);
 }
 
+fn redir_matches_var(r: &Value, op: &str, var_name: &str) -> bool {
+    // Check FD number: only allow default FD (None) or explicit "1" for `>` / "0" for `<`
+    let fd_ok = match r.get("N").and_then(|n| n.get("Value")).and_then(|v| v.as_str()) {
+        None => true,
+        Some("1") if op == ">" => true,
+        Some("0") if op == "<" => true,
+        _ => false,
+    };
+    fd_ok
+        && r.get("Op").and_then(|o| o.as_str()) == Some(op)
+        && r.get("Word").and_then(word_param_ref).as_deref() == Some(var_name)
+}
+
 fn find_matching_redir<'a>(st: &'a Value, op: &str, var_name: &str) -> Option<&'a Value> {
     if let Some(redirs) = st.get("Redirs").and_then(|r| r.as_array()) {
-        if let Some(r) = redirs.iter().find(|r| {
-            // Check FD number: only allow default FD (None) or explicit "1" for `>` / "0" for `<`
-            let fd_ok = match r.get("N").and_then(|n| n.get("Value")).and_then(|v| v.as_str()) {
-                None => true,
-                Some("1") if op == ">" => true,
-                Some("0") if op == "<" => true,
-                _ => false,
-            };
-            fd_ok
-                && r.get("Op").and_then(|o| o.as_str()) == Some(op)
-                && r.get("Word").and_then(word_param_ref).as_deref() == Some(var_name)
-        }) {
+        if let Some(r) = redirs.iter().find(|r| redir_matches_var(r, op, var_name)) {
             return Some(r);
         }
     }
     if let Some(cmd) = st.get("Cmd") {
         if cmd.get("Type").and_then(|t| t.as_str()) == Some("BinaryCmd")
-            && cmd.get("Op").and_then(|o| o.as_str()) == Some("|")
+            && matches!(cmd.get("Op").and_then(|o| o.as_str()), Some("|" | "&&" | "||"))
         {
             if op == ">" {
                 if let Some(y) = cmd.get("Y") {
@@ -963,39 +1066,57 @@ fn stmt_has_redir_to_var(st: &Value, op: &str, var_name: &str) -> bool {
     find_matching_redir(st, op, var_name).is_some()
 }
 
-fn strip_redir_span(src: &str, st: &Value, op: &str, var_name: &str) -> Option<String> {
-    let (st_s, st_e) = span_of(st)?;
-    let target_r = find_matching_redir(st, op, var_name)?;
-    let (rs, re) = span_of(target_r)?;
-    if rs < st_s
-        || re > st_e
-        || st_e > src.len()
-        || !src.is_char_boundary(st_s)
-        || !src.is_char_boundary(rs)
-        || !src.is_char_boundary(re)
-        || !src.is_char_boundary(st_e)
-    {
-        return None;
-    }
-    let before = src[st_s..rs].trim();
-    let after = src[re..st_e].trim();
-    let combined = format!("{before} {after}").trim().to_string();
-    // Unwrap `{ inner; }` group emitted for multi-stage fan-out branches
-    if st
-        .get("Cmd")
-        .and_then(|c| c.get("Type"))
-        .and_then(|t| t.as_str())
-        == Some("Block")
-    {
-        if let Some(inner) = combined.strip_prefix('{').and_then(|s| s.strip_suffix('}')) {
-            return Some(inner.trim().trim_end_matches(';').trim().to_string());
+/// Remove the matching `< "$_mN"` / `> "$_mN"` redirection directly from a cloned shfmt AST node
+/// (and unwrap `{ ...; }` `Block` groups) so fan-out subshells parse without forking `shfmt`!
+fn strip_redir_from_stmt_mut(st: &mut Value, op: &str, var_name: &str) -> bool {
+    if let Some(redirs) = st.get_mut("Redirs").and_then(|r| r.as_array_mut()) {
+        if let Some(idx) = redirs.iter().position(|r| redir_matches_var(r, op, var_name)) {
+            redirs.remove(idx);
+            return true;
         }
     }
-    Some(combined)
+    if let Some(cmd) = st.get_mut("Cmd") {
+        if cmd.get("Type").and_then(|t| t.as_str()) == Some("BinaryCmd")
+            && matches!(cmd.get("Op").and_then(|o| o.as_str()), Some("|" | "&&" | "||"))
+        {
+            if op == ">" {
+                if let Some(y) = cmd.get_mut("Y") {
+                    return strip_redir_from_stmt_mut(y, op, var_name);
+                }
+            } else if op == "<" {
+                if let Some(x) = cmd.get_mut("X") {
+                    return strip_redir_from_stmt_mut(x, op, var_name);
+                }
+            }
+        }
+    }
+    false
+}
+
+fn strip_redir_from_ast(st: &Value, op: &str, var_name: &str) -> Option<Vec<Value>> {
+    let mut cloned = st.clone();
+    if !strip_redir_from_stmt_mut(&mut cloned, op, var_name) {
+        return None;
+    }
+    let has_other_redirs = cloned
+        .get("Redirs")
+        .and_then(|r| r.as_array())
+        .map(|a| !a.is_empty())
+        .unwrap_or(false);
+    if !has_other_redirs
+        && cloned.get("Cmd").and_then(|c| c.get("Type")).and_then(|t| t.as_str()) == Some("Block")
+    {
+        if let Some(inner) = cloned.get("Cmd").and_then(|c| c.get("Stmts")).and_then(|s| s.as_array()) {
+            if !inner.is_empty() {
+                return Some(inner.clone());
+            }
+        }
+    }
+    Some(vec![cloned])
 }
 
 enum WiredArgSource {
-    CmdSubst(String),
+    CmdSubst(Vec<Value>),
     VarRef(String),
 }
 
@@ -1009,8 +1130,14 @@ struct MatchedCall {
 
 type MatchedItem = (HashMap<String, Value>, Vec<(String, WiredArgSource)>, i32, usize);
 
-fn format_path_token_for_list(tok: &str) -> String {
-    if tok.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"')) {
+fn has_glob_meta_chars(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']'))
+}
+
+fn format_path_token_for_list(tok: &str, was_quoted: bool) -> String {
+    if tok.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"'))
+        || (was_quoted && has_glob_meta_chars(tok))
+    {
         quote_arg(tok)
     } else {
         tok.to_string()
@@ -1018,7 +1145,7 @@ fn format_path_token_for_list(tok: &str) -> String {
 }
 
 fn try_match_item(
-    src: &str,
+    _src: &str,
     cmd_name: &str,
     args: &[Value],
     item: &crate::nodes::RegisteredNode,
@@ -1080,7 +1207,7 @@ fn try_match_item(
         let mut lits = Vec::new();
         for w in &positionals {
             let lit = word_literal(w)?;
-            lits.push(format_path_token_for_list(&lit));
+            lits.push(format_path_token_for_list(&lit, word_is_quoted(w)));
         }
         fields.insert("paths".into(), Value::String(lits.join(" ")));
     } else {
@@ -1091,11 +1218,11 @@ fn try_match_item(
                 .controls
                 .iter()
                 .any(|c| c.field == *fname && c.port);
-            if let Some(inner) = word_cmd_subst(src, pos_w) {
+            if let Some(cs_stmts) = word_cmd_subst_stmts(pos_w) {
                 if !has_port {
                     return None;
                 }
-                wired_fields.push((fname.clone(), WiredArgSource::CmdSubst(inner.to_string())));
+                wired_fields.push((fname.clone(), WiredArgSource::CmdSubst(cs_stmts.to_vec())));
                 fields.insert(fname.clone(), Value::String(String::new()));
             } else if let Some(vref) = word_param_ref(pos_w) {
                 if is_matrix_fanout_var(&vref) {
@@ -1105,13 +1232,23 @@ fn try_match_item(
                     wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
                     fields.insert(fname.clone(), Value::String(String::new()));
                 } else if fname == "paths" {
-                    fields.insert(fname.clone(), Value::String(format!("${vref}")));
+                    let expr = if vref.len() > 1 && vref.bytes().all(|b| b.is_ascii_digit()) {
+                        format!("${{{vref}}}")
+                    } else {
+                        format!("${vref}")
+                    };
+                    fields.insert(fname.clone(), Value::String(expr));
                 } else {
                     return None;
                 }
             } else {
                 let lit = word_literal(pos_w)?;
-                fields.insert(fname.clone(), Value::String(lit));
+                let stored = if fname == "paths" {
+                    format_path_token_for_list(&lit, word_is_quoted(pos_w))
+                } else {
+                    lit
+                };
+                fields.insert(fname.clone(), Value::String(stored));
             }
         }
     }
@@ -1252,7 +1389,7 @@ pub fn reparse_single_command_as(
     if !pos.is_empty() {
         if let Some(ref rd) = item.spec.read {
             if rd.positional.len() == 1 && rd.positional[0] == "paths" {
-                let joined = pos.iter().map(|p| format_path_token_for_list(p)).collect::<Vec<_>>().join(" ");
+                let joined = pos.iter().map(|p| format_path_token_for_list(p, false)).collect::<Vec<_>>().join(" ");
                 fields.insert("paths".into(), Value::String(joined));
             } else {
                 for (p, fname) in pos.iter().zip(rd.positional.iter()) {
@@ -1261,7 +1398,7 @@ pub fn reparse_single_command_as(
             }
         } else if let Some(first_txt) = item.spec.ui.controls.iter().find(|c| matches!(c.widget.as_str(), "glob" | "file" | "text")) {
             let joined = if first_txt.widget == "glob" {
-                pos.iter().map(|p| format_path_token_for_list(p)).collect::<Vec<_>>().join(" ")
+                pos.iter().map(|p| format_path_token_for_list(p, false)).collect::<Vec<_>>().join(" ")
             } else {
                 pos.join(" ")
             };
@@ -1276,7 +1413,7 @@ pub fn reparse_single_command_as(
 
 /// Match multi-stage custom nodes against a bash slice via template extraction.
 fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String, HashMap<String, Value>)> {
-    let norm = normalize_ws(slice);
+    let norm = normalize_ws_outside_quotes(slice);
     for item in reg.all() {
         if item.has_factory_default || item.spec.read.is_some() || item.spec.id == "script" || item.spec.id == "command" {
             continue;
@@ -1284,8 +1421,13 @@ fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String
         let Some(run) = &item.spec.bash.run else {
             continue;
         };
-        let norm_tpl = normalize_ws(run);
-        if let Some(extracted) = match_single_slot_template(&norm_tpl, &norm, &item.spec.ui.controls) {
+        let norm_tpl = normalize_ws_outside_quotes(run);
+        if let Some(extracted) = match_single_slot_template(
+            &norm_tpl,
+            &norm,
+            &item.spec.ui.controls,
+            item.spec.bash.end_of_options.as_deref(),
+        ) {
             let mut fields = reg.default_fields(&item.spec.id);
             for (k, v) in extracted {
                 fields.insert(k, v);
@@ -1296,20 +1438,67 @@ fn match_custom_pipeline_node(slice: &str, reg: &NodeRegistry) -> Option<(String
     None
 }
 
-fn normalize_ws(s: &str) -> String {
-    s.split_whitespace().collect::<Vec<_>>().join(" ")
+/// Collapse runs of ASCII whitespace ONLY outside single/double quotes so literal spaces inside
+/// strings (e.g. `grep 'a  b'`) are preserved faithfully.
+fn normalize_ws_outside_quotes(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut in_s = false;
+    let mut in_d = false;
+    let mut esc = false;
+    let mut prev_sp = false;
+    for ch in s.trim().chars() {
+        if esc {
+            out.push(ch);
+            esc = false;
+            prev_sp = false;
+            continue;
+        }
+        if ch == '\\' && !in_s {
+            out.push(ch);
+            esc = true;
+            prev_sp = false;
+            continue;
+        }
+        if ch == '\'' && !in_d {
+            in_s = !in_s;
+            out.push(ch);
+            prev_sp = false;
+            continue;
+        }
+        if ch == '"' && !in_s {
+            in_d = !in_d;
+            out.push(ch);
+            prev_sp = false;
+            continue;
+        }
+        if !in_s && !in_d && ch.is_whitespace() {
+            if !prev_sp && !out.is_empty() {
+                out.push(' ');
+            }
+            prev_sp = true;
+        } else {
+            out.push(ch);
+            prev_sp = false;
+        }
+    }
+    out.trim_end().to_string()
 }
 
 fn match_single_slot_template(
     tpl: &str,
     text: &str,
     controls: &[crate::nodes::ControlSpec],
+    end_of_options: Option<&str>,
 ) -> Option<HashMap<String, Value>> {
     let mut out = HashMap::new();
     // Collect exact `{field}` placeholders declared in `controls` (ignoring bash/awk braces like `{print $3}`).
     let mut found: Vec<(&crate::nodes::ControlSpec, usize, usize)> = Vec::new();
     for c in controls {
         let token = format!("{{{}}}", c.field);
+        let count = tpl.matches(&token).count();
+        if count > 1 {
+            return None;
+        }
         if let Some(pos) = tpl.find(&token) {
             found.push((c, pos, pos + token.len()));
         }
@@ -1323,19 +1512,38 @@ fn match_single_slot_template(
     let (ctrl, open, close) = found[0];
     let prefix = &tpl[..open];
     let suffix = &tpl[close..];
-    let middle = text.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    let raw_middle = text.strip_prefix(prefix)?.strip_suffix(suffix)?;
+    let middle = if let Some(eoo) = end_of_options {
+        let trimmed = raw_middle.trim();
+        trimmed
+            .strip_prefix(&format!("{eoo} "))
+            .unwrap_or(trimmed)
+    } else {
+        raw_middle.trim()
+    };
     match ctrl.widget.as_str() {
         "stepper" => {
-            let n: i64 = middle.trim().parse().ok()?;
+            let n: i64 = middle.parse().ok()?;
             out.insert(ctrl.field.clone(), Value::Number(n.into()));
             Some(out)
         }
+        "switch" => {
+            let flag = ctrl.flag.as_deref().unwrap_or("").trim();
+            if middle.is_empty() {
+                out.insert(ctrl.field.clone(), Value::Bool(false));
+                Some(out)
+            } else if !flag.is_empty() && middle == flag {
+                out.insert(ctrl.field.clone(), Value::Bool(true));
+                Some(out)
+            } else {
+                None
+            }
+        }
         _ => {
-            let trimmed = middle.trim();
-            let unq = if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            let unq = if let Some(inner) = middle.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
                 inner.replace("'\\''", "'")
             } else {
-                trimmed.to_string()
+                middle.to_string()
             };
             out.insert(ctrl.field.clone(), Value::String(unq));
             Some(out)

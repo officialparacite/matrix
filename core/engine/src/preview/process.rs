@@ -7,9 +7,11 @@ use crate::protocol::{FlagHint, RunResult};
 use crate::session::sessions_dir;
 use std::collections::HashSet;
 use std::io::{Read, Write};
+use std::os::unix::fs::MetadataExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 /// RAII process-group guard: guarantees `-pid` receives `SIGKILL` and `child` is reaped
@@ -33,8 +35,10 @@ impl ProcessGroupGuard {
 
     fn kill_group_and_reap(&mut self) {
         if self.pid > 0 {
+            let pgid = self.pid;
+            self.pid = 0;
             unsafe {
-                libc::kill(-self.pid, libc::SIGKILL);
+                libc::kill(-pgid, libc::SIGKILL);
             }
         }
         if !self.reaped {
@@ -78,15 +82,19 @@ fn run_command_bounded(
     };
     let mut guard = ProcessGroupGuard::new(child);
 
-    let stdin_handle = if let (Some(data), Some(mut s)) = (input, guard.child.stdin.take()) {
+    let stdin_rx = if let (Some(data), Some(mut s)) = (input, guard.child.stdin.take()) {
         let owned = data.to_vec();
-        Some(std::thread::spawn(move || {
+        let (tx, rx) = mpsc::channel();
+        std::thread::spawn(move || {
             let _ = s.write_all(&owned);
-        }))
+            let _ = tx.send(());
+        });
+        Some(rx)
     } else {
         None
     };
-    let stdout_handle = guard.child.stdout.take().map(|mut o| {
+    let stdout_rx = guard.child.stdout.take().map(|mut o| {
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut out = Vec::new();
             let mut limited = (&mut o).take((max_out + 1) as u64);
@@ -95,19 +103,31 @@ fn run_command_bounded(
             if truncated {
                 out.truncate(max_out);
             }
-            (out, truncated)
-        })
+            let _ = tx.send((out, truncated));
+        });
+        rx
     });
-    let stderr_handle = guard.child.stderr.take().map(|mut e| {
+    // Keep draining stderr past `max_err` until EOF so >32 KiB stderr warnings never trigger
+    // SIGPIPE and abort healthy commands that produce valid stdout!
+    let stderr_rx = guard.child.stderr.take().map(|mut e| {
+        let (tx, rx) = mpsc::channel();
         std::thread::spawn(move || {
             let mut err = Vec::new();
-            let mut limited = (&mut e).take((max_err + 1) as u64);
-            let _ = limited.read_to_end(&mut err);
-            if err.len() > max_err {
-                err.truncate(max_err);
+            let mut chunk = [0u8; 4096];
+            loop {
+                match e.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        if err.len() < max_err {
+                            let keep = (max_err - err.len()).min(n);
+                            err.extend_from_slice(&chunk[..keep]);
+                        }
+                    }
+                }
             }
-            err
-        })
+            let _ = tx.send(err);
+        });
+        rx
     });
 
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
@@ -120,14 +140,14 @@ fn run_command_bounded(
             Ok(None) => {
                 if Instant::now() >= deadline {
                     guard.kill_group_and_reap();
-                    if let Some(h) = stdin_handle {
-                        let _ = h.join();
+                    if let Some(rx) = stdin_rx {
+                        let _ = rx.recv_timeout(Duration::from_millis(100));
                     }
-                    if let Some(h) = stdout_handle {
-                        let _ = h.join();
+                    if let Some(rx) = stdout_rx {
+                        let _ = rx.recv_timeout(Duration::from_millis(100));
                     }
-                    if let Some(h) = stderr_handle {
-                        let _ = h.join();
+                    if let Some(rx) = stderr_rx {
+                        let _ = rx.recv_timeout(Duration::from_millis(100));
                     }
                     return Err((
                         124,
@@ -139,32 +159,38 @@ fn run_command_bounded(
             }
             Err(e) => {
                 guard.kill_group_and_reap();
-                if let Some(h) = stdin_handle {
-                    let _ = h.join();
+                if let Some(rx) = stdin_rx {
+                    let _ = rx.recv_timeout(Duration::from_millis(100));
                 }
-                if let Some(h) = stdout_handle {
-                    let _ = h.join();
+                if let Some(rx) = stdout_rx {
+                    let _ = rx.recv_timeout(Duration::from_millis(100));
                 }
-                if let Some(h) = stderr_handle {
-                    let _ = h.join();
+                if let Some(rx) = stderr_rx {
+                    let _ = rx.recv_timeout(Duration::from_millis(100));
                 }
                 return Err((1, t0.elapsed().as_millis() as u64, format!("wait error: {e}")));
             }
         }
     };
-    // Always terminate any lingering backgrounded grandchildren in the process group BEFORE joining pipe readers!
+    // Always terminate any lingering backgrounded grandchildren in the process group BEFORE reading pipes,
+    // and bound channel waits so detached `setsid` grandchildren inheriting fds can NEVER deadlock `matrix-core`!
     guard.kill_group_and_reap();
-    if let Some(h) = stdin_handle {
-        let _ = h.join();
+    if let Some(rx) = stdin_rx {
+        let _ = rx.recv_timeout(Duration::from_millis(120));
     }
-    let (out, stdout_truncated) = stdout_handle
-        .and_then(|h| h.join().ok())
+    let (out, stdout_truncated) = stdout_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(150)).ok())
         .unwrap_or_else(|| (Vec::new(), false));
-    let err = stderr_handle
-        .and_then(|h| h.join().ok())
+    let err = stderr_rx
+        .and_then(|rx| rx.recv_timeout(Duration::from_millis(150)).ok())
         .unwrap_or_default();
     let code = if let Some(c) = status.code() {
-        c
+        // Compound/piped `bash -c` turns inner SIGPIPE into normal exit 141 when stdout is capped at 1 MiB.
+        if c == 141 && stdout_truncated {
+            0
+        } else {
+            c
+        }
     } else if let Some(sig) = status.signal() {
         if sig == libc::SIGPIPE && stdout_truncated {
             0
@@ -295,30 +321,43 @@ pub fn read_bounded_spool(path: &str) -> Option<(Vec<u8>, usize)> {
     read_bounded_file(path, MAX_PREVIEW_BYTES)
 }
 
-/// Validate that a captured PTY output file is a regular non-symlink file inside Matrix's
-/// private runtime directories (`matrix-sessions`, `matrix-pty`) or legacy `/tmp/mx_pty_*`.
+/// Validate that a captured PTY output file is a regular non-symlink file owned by the current UID
+/// inside Matrix's private runtime directories (`matrix-sessions`, `matrix-pty`) or legacy `/tmp/mx_pty_*`.
 pub(super) fn is_allowed_capture_path(path: &str) -> bool {
     let p = Path::new(path);
     if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
         return false;
     }
-    if let Ok(meta) = std::fs::symlink_metadata(p) {
-        if meta.file_type().is_symlink() || !meta.is_file() {
-            return false;
-        }
+    let euid = unsafe { libc::geteuid() };
+    let Ok(meta) = std::fs::symlink_metadata(p) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() || meta.uid() != euid {
+        return false;
     }
+    let Ok(canon) = std::fs::canonicalize(p) else {
+        return false;
+    };
     let sdir = sessions_dir();
-    if p.starts_with(&sdir) {
-        return true;
+    if let Ok(cs) = std::fs::canonicalize(&sdir) {
+        if canon.starts_with(&cs) {
+            return true;
+        }
     }
     if let Some(pdir) = sdir.parent().map(|r| r.join("matrix-pty")) {
-        if p.starts_with(&pdir) {
-            return true;
+        if let Ok(cp) = std::fs::canonicalize(&pdir) {
+            if canon.starts_with(&cp) {
+                return true;
+            }
         }
     }
-    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
-        if p.parent() == Some(Path::new("/tmp")) && name.starts_with("mx_pty_") {
-            return true;
+    if let Ok(ctmp) = std::fs::canonicalize("/tmp") {
+        if canon.parent() == Some(ctmp.as_path()) {
+            if let Some(name) = canon.file_name().and_then(|s| s.to_str()) {
+                if name.starts_with("mx_pty_") {
+                    return true;
+                }
+            }
         }
     }
     false
@@ -379,10 +418,17 @@ pub fn strip_ansi_clean(bytes: &[u8]) -> String {
                         }
                     }
                     b'(' | b')' | b'*' | b'+' => {
-                        i = (i + 2).min(len);
+                        i += 1;
+                        if i < len && b[i] < 0x80 {
+                            i += 1;
+                        }
+                    }
+                    c if c < 0x80 => {
+                        i += 1;
                     }
                     _ => {
-                        i += 1;
+                        // ESC followed by multibyte UTF-8: advance by full char so `raw[i..]` never panics!
+                        i += raw[i..].chars().next().map(|ch| ch.len_utf8()).unwrap_or(1);
                     }
                 }
             }

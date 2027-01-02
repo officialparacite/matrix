@@ -10,7 +10,10 @@ export const ipcMethods = {
   // ---- Automated Visual-Test IPC (100% isolated, zero wtype) ----------------
 
   async handleIpc(raw, cx) {
-    const msg = safeJson(decodeB64UrlUtf8(raw)) || safeJson(raw);
+    const rawStr = String(raw || "");
+    const msg = rawStr.startsWith("{")
+      ? safeJson(rawStr)
+      : (safeJson(decodeB64UrlUtf8(rawStr)) || safeJson(rawStr));
     if (!msg) return;
     if (msg.action === "sync") {
       this.syncFromOpenShared(cx);
@@ -431,8 +434,8 @@ export const ipcMethods = {
           if (!this.pinnedWires?.has(wid)) this.pinWire(wid, cx, true);
           const st = this.pinnedWires?.get(wid);
           if (st) {
-            if (typeof po.w === "number") st.w = clamp(Math.round(po.w), 340, Math.max(1200, (this.canvasSize.w || 960) - 16));
-            if (typeof po.h === "number") st.h = clamp(Math.round(po.h), 210, Math.max(820, (this.canvasSize.h || 520) - 16));
+            if (typeof po.w === "number") st.w = clamp(Math.round(po.w), 340, Math.round(Math.max(1200, (this.canvasSize.w || 960) - 16)));
+            if (typeof po.h === "number") st.h = clamp(Math.round(po.h), 210, Math.round(Math.max(820, (this.canvasSize.h || 520) - 16)));
             if (typeof po.wx === "number") st.wx = Math.round(po.wx);
             if (typeof po.wy === "number") st.wy = Math.round(po.wy);
             if (typeof po.wrap === "boolean") st.wrap = po.wrap;

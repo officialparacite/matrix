@@ -34,10 +34,9 @@ pub fn sanitize_category_id(raw: &str) -> String {
     out.trim_matches('-').to_string()
 }
 
-/// Pick the first unlocked custom category from `categories.json`, or `"uncategorized"`
+/// Pick the first unlocked custom category from a preloaded `CategoriesStore`, or `"uncategorized"`
 /// (never resurrecting `"yours"` if the user renamed or deleted it).
-pub fn default_unlocked_category() -> String {
-    let store = load_categories_store();
+pub(crate) fn default_unlocked_category_in(store: &CategoriesStore) -> String {
     for c in &store.custom {
         let locked = store.locks.get(&c.id).copied().unwrap_or(false);
         if !locked && !c.id.is_empty() && !is_builtin_family(&c.id) {
@@ -47,7 +46,7 @@ pub fn default_unlocked_category() -> String {
     "uncategorized".to_string()
 }
 
-pub fn normalize_family(fam: &str) -> String {
+pub(crate) fn normalize_family_in(store: &CategoriesStore, fam: &str) -> String {
     let low = fam.trim().to_ascii_lowercase();
     match low.as_str() {
         "io" => "io".to_string(),
@@ -56,7 +55,7 @@ pub fn normalize_family(fam: &str) -> String {
         _ => {
             let clean = sanitize_category_id(&low);
             if clean.is_empty() || clean == "all" || clean == "blocks" {
-                default_unlocked_category()
+                default_unlocked_category_in(store)
             } else {
                 clean
             }
@@ -86,6 +85,7 @@ std::thread_local! {
 #[cfg(test)]
 pub(crate) struct TestConfigGuard {
     prev: Option<PathBuf>,
+    prev_runtime: Option<PathBuf>,
     dir: PathBuf,
 }
 
@@ -102,8 +102,11 @@ impl TestConfigGuard {
         ));
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::create_dir_all(&dir);
+        let runtime_dir = dir.join("runtime");
+        let _ = std::fs::create_dir_all(&runtime_dir);
         let prev = TEST_CONFIG_DIR.with(|c| c.borrow_mut().replace(dir.clone()));
-        Self { prev, dir }
+        let prev_runtime = crate::session::swap_test_runtime_dir(Some(runtime_dir));
+        Self { prev, prev_runtime, dir }
     }
 }
 
@@ -112,6 +115,8 @@ impl Drop for TestConfigGuard {
     fn drop(&mut self) {
         let prev = self.prev.take();
         TEST_CONFIG_DIR.with(|c| *c.borrow_mut() = prev);
+        let prev_rt = self.prev_runtime.take();
+        crate::session::swap_test_runtime_dir(prev_rt);
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }
@@ -211,7 +216,14 @@ pub fn load_categories_store() -> CategoriesStore {
     load_categories_store_result().unwrap_or_default()
 }
 
-pub fn save_categories_store(store: &CategoriesStore) -> Result<(), String> {
+fn lock_categories_store() -> Result<crate::session::SessionLock, String> {
+    let path = user_categories_path().ok_or("cannot locate ~/.config/matrix/categories.json")?;
+    let parent = path.parent().ok_or("invalid categories path")?;
+    std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
+    crate::session::acquire_flock_path(&parent.join(".categories.lock"))
+}
+
+pub(crate) fn save_categories_store(store: &CategoriesStore) -> Result<(), String> {
     let path = user_categories_path().ok_or("cannot locate ~/.config/matrix/categories.json")?;
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("mkdir failed: {e}"))?;
@@ -236,16 +248,12 @@ pub fn is_category_locked_in(store: &CategoriesStore, id: &str) -> bool {
     is_builtin_family(&cid)
 }
 
-pub fn is_category_locked(id: &str) -> bool {
-    let store = load_categories_store();
-    is_category_locked_in(&store, id)
-}
-
 pub fn toggle_category_lock(id: &str, locked: bool) -> Result<bool, String> {
     let cid = sanitize_category_id(id);
     if cid.is_empty() || cid == "all" || cid == "blocks" || cid == "shell" {
         return Err("Cannot change lock on virtual view categories".into());
     }
+    let _lock = lock_categories_store()?;
     let mut store = load_categories_store_result()?;
     store.locks.insert(cid, locked);
     save_categories_store(&store)?;
@@ -276,6 +284,7 @@ pub fn create_custom_category(name: &str) -> Result<CustomCategoryEntry, String>
     {
         return Err(format!("'{label}' is reserved for a built-in category"));
     }
+    let _lock = lock_categories_store()?;
     let mut store = load_categories_store_result()?;
     if store.custom.len() >= MAX_CUSTOM_CATEGORIES {
         return Err(format!("Maximum {MAX_CUSTOM_CATEGORIES} custom categories reached"));
@@ -301,6 +310,7 @@ pub fn rename_custom_category(id: &str, new_name: &str) -> Result<CustomCategory
     if label.is_empty() {
         return Err("Category name cannot be empty".into());
     }
+    let _lock = lock_categories_store()?;
     let mut store = load_categories_store_result()?;
     if let Some(existing) = store.custom.iter_mut().find(|c| c.id == cid) {
         existing.label = label.clone();
@@ -354,17 +364,17 @@ pub fn delete_custom_category(
     for fid in factory_members {
         if let Some((fkdl, _, _)) = factory_bundle_for(&fid) {
             if let Ok(fspec) = parse_kdl_node_spec(fkdl) {
-                let default_fam = normalize_family(&fspec.family);
+                let default_fam = normalize_family_in(&reg.categories, &fspec.family);
                 if let Some(item) = reg.get(&fid) {
                     if let Some(ref bdir) = item.bundle_dir {
-                        if let Ok(updated) = rewrite_kdl_family(&item.source, &default_fam) {
-                            let _ = write_atomic_file(bdir, "node.kdl", &updated, false);
-                        }
+                        let updated = rewrite_kdl_family(&item.source, &default_fam)?;
+                        write_atomic_file(bdir, "node.kdl", &updated, false)?;
                     }
                 }
             }
         }
     }
+    let _lock = lock_categories_store()?;
     let mut store = load_categories_store_result()?;
     store.custom.retain(|c| c.id != cid);
     store.locks.remove(&cid);

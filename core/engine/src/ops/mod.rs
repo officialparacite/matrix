@@ -11,7 +11,7 @@ pub use subgrid::fold_full_bash;
 pub use view::{build_view, sniff_stream_shape};
 
 use crate::graph::{GraphNode, GraphState, GraphWire};
-use crate::nodes::{materialize_node_bundle, NodeRegistry};
+use crate::nodes::{materialize_node_bundle_with_reg, NodeRegistry};
 use crate::protocol::*;
 use crate::quoting::sanitize_slug;
 use crate::session::{
@@ -36,7 +36,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
         MatrixCommand::OpenSession { session_id: sid, .. } => sid.as_str(),
         _ => session_id,
     };
-    let _lock = lock_session(lock_id)?;
+    let lock = lock_session(lock_id)?;
     match cmd {
         MatrixCommand::OpenSession {
             session_id: sid,
@@ -63,15 +63,25 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             || existing.origin_cmd == cmd);
                     if same_origin {
                         if let Some(sp) = spool_path {
-                            existing.spool_path = Some(sp);
-                            existing.view_cache = None;
+                            let changed = existing.spool_path.as_deref() != Some(sp.as_str());
+                            existing.spool_path = Some(sp.clone());
+                            for n in &mut existing.graph.nodes {
+                                if n.node_type == "container" {
+                                    n.fields.insert("spool_path".into(), Value::String(sp.clone()));
+                                }
+                            }
+                            if changed {
+                                existing.clear_debug();
+                                existing.data_rev = existing.data_rev.saturating_add(1);
+                                existing.view_cache = None;
+                            }
                         }
                         let bash = fold_full_bash(&existing, &reg);
                         if !bash.trim().is_empty() {
                             existing.scratch =
                                 write_scratch_script(&scratch_stem(&existing), &bash).ok();
                         }
-                        let view = build_view_and_cache(&mut existing, &reg, Vec::new());
+                        let view = build_view_and_cache(&mut existing, &reg, Vec::new(), Some(bash));
                         let _ = save_session(&existing);
                         return Ok(view);
                     }
@@ -318,42 +328,28 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 }
             }
 
-            let mut sess = SessionData {
-                session_id: sid.clone(),
-                mode,
-                title,
-                orig_cwd: cwd.clone(),
-                cwd,
-                origin_cmd,
-                file,
-                spool_path,
-                edited_stage,
-                pinned_node_id,
-                rev: 1,
-                data_rev: 1,
-                graph,
-                undo: Vec::new(),
-                redo: Vec::new(),
-                undo_pins: Vec::new(),
-                redo_pins: Vec::new(),
-                scratch: None,
-                last_run: None,
-                subgrid_stack: Vec::new(),
-                debug: None,
-                view_cache: None,
-            };
+            let mut sess = SessionData::new(sid.clone(), mode, title, cwd, graph);
+            sess.origin_cmd = origin_cmd;
+            sess.file = file;
+            sess.spool_path = spool_path;
+            sess.edited_stage = edited_stage;
+            sess.pinned_node_id = pinned_node_id;
             let bash = fold_full_bash(&sess, &reg);
             if !bash.trim().is_empty() {
                 sess.scratch = write_scratch_script(&scratch_stem(&sess), &bash).ok();
             }
-            let view = build_view_and_cache(&mut sess, &reg, problems);
+            let view = build_view_and_cache(&mut sess, &reg, problems, Some(bash));
             save_session(&sess)?;
             Ok(view)
         }
         MatrixCommand::CloseSession => {
-            if let Ok(sess) = load_session(session_id) {
-                delete_session(session_id);
-                Ok(GraphView {
+            let loaded = load_session(session_id);
+            // Always clean up session file + debug spools even when session JSON is corrupt,
+            // and unlink the lock inode while STILL holding `LOCK_EX` so `.lock` files never leak!
+            delete_session(session_id);
+            lock.unlink_if_orphan_and_unlock(lock_id);
+            match loaded {
+                Ok(sess) => Ok(GraphView {
                     rev: sess.rev,
                     data_rev: sess.data_rev,
                     session_id: sess.session_id,
@@ -384,9 +380,39 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     materialized_bundle: None,
                     can_undo: false,
                     can_redo: false,
-                })
-            } else {
-                Err(format!("session '{session_id}' not found"))
+                }),
+                Err(_) => Ok(GraphView {
+                    rev: 0,
+                    data_rev: 0,
+                    session_id: session_id.to_string(),
+                    mode: SessionMode::Scratch,
+                    title: String::new(),
+                    cwd: String::new(),
+                    orig_cwd: String::new(),
+                    bash: String::new(),
+                    palette: Vec::new(),
+                    nodes: Vec::new(),
+                    wires: Vec::new(),
+                    snap_rules: SnapRules { forbidden_pairs: Vec::new() },
+                    scopes: HashMap::new(),
+                    problems: Vec::new(),
+                    broken_bundles: Vec::new(),
+                    effects: Vec::new(),
+                    guard_rail: None,
+                    scratch: None,
+                    last_run: None,
+                    gate_node_id: None,
+                    has_interactive: false,
+                    has_breakpoints: false,
+                    debug: None,
+                    subgrid: None,
+                    starter_kdl: String::new(),
+                    starter_run_sh: String::new(),
+                    starter_readme_md: String::new(),
+                    materialized_bundle: None,
+                    can_undo: false,
+                    can_redo: false,
+                }),
             }
         }
         MatrixCommand::MaterializeNodeBundle {
@@ -396,23 +422,47 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             readme_md,
         } => {
             let mut sess = load_session(session_id)?;
-            let paths = materialize_node_bundle(
+            let reg = NodeRegistry::load(Some(&sess.cwd));
+            let paths = materialize_node_bundle_with_reg(
                 &node_type,
-                Some(&sess.cwd),
+                &reg,
                 kdl_source.as_deref(),
                 run_sh.as_deref(),
                 readme_md.as_deref(),
             )?;
-            let reg = NodeRegistry::load(Some(&sess.cwd));
-            let mut view = build_view_and_cache(&mut sess, &reg, Vec::new());
+            let mut view = build_view_and_cache(&mut sess, &reg, Vec::new(), None);
             view.materialized_bundle = Some(paths);
+            Ok(view)
+        }
+        MatrixCommand::GetView => {
+            // Strictly read-only fast path: zero `rev += 1`, only writes disk if view_cache was cold.
+            let mut sess = load_session(session_id)?;
+            let reg = NodeRegistry::load(Some(&sess.cwd));
+            let had_valid_cache = sess
+                .view_cache
+                .as_ref()
+                .map(|c| c.data_rev == sess.data_rev && c.cwd == sess.cwd)
+                .unwrap_or(false);
+            let view = build_view_and_cache(&mut sess, &reg, Vec::new(), None);
+            if !had_valid_cache {
+                let _ = save_session(&sess);
+            }
             Ok(view)
         }
         other => {
             let mut sess = load_session(session_id)?;
             let mut reg = NodeRegistry::load(Some(&sess.cwd));
             let mut problems = Vec::new();
-            let layout_only = matches!(
+            let is_move_cmd = matches!(
+                &other,
+                MatrixCommand::MoveNode { .. } | MatrixCommand::MoveNodes { .. }
+            );
+            let bash_before_move = if is_move_cmd {
+                Some(fold_full_bash(&sess, &reg))
+            } else {
+                None
+            };
+            let mut layout_only = matches!(
                 &other,
                 MatrixCommand::GetView
                     | MatrixCommand::MoveNode { .. }
@@ -440,16 +490,28 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 sess.clear_debug();
             }
             apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
+            // If `MoveNode`/`MoveNodes` changed statement/branch `(gy, gx)` order and altered emitted Bash,
+            // invalidate `data_rev`/`view_cache`/`scratch`/`debug` so nothing stays stale!
+            let mut folded_bash: Option<String> = None;
+            if let Some(prev_bash) = bash_before_move {
+                let next_bash = fold_full_bash(&sess, &reg);
+                if next_bash != prev_bash {
+                    layout_only = false;
+                    sess.clear_debug();
+                }
+                folded_bash = Some(next_bash);
+            }
             sess.rev += 1;
             if !layout_only {
                 sess.data_rev = sess.data_rev.saturating_add(1);
                 sess.view_cache = None;
-                let bash = fold_full_bash(&sess, &reg);
+                let bash = folded_bash.take().unwrap_or_else(|| fold_full_bash(&sess, &reg));
                 if !bash.trim().is_empty() {
                     sess.scratch = write_scratch_script(&scratch_stem(&sess), &bash).ok();
                 }
+                folded_bash = Some(bash);
             }
-            let view = build_view_and_cache(&mut sess, &reg, problems);
+            let view = build_view_and_cache(&mut sess, &reg, problems, folded_bash);
             save_session(&sess)?;
             Ok(view)
         }

@@ -130,6 +130,7 @@ export const runPtyMethods = {
 
   debugStep(cx) {
     if (this.runPtyLaunching || (this.runPty && !this.runPty.closed)) return;
+    if (this.textEdit) this.commitActiveTextEdit(cx, true);
     this.runHereConfirm = false;
     this.statusMsg = null;
     this.dispatchCmd({ op: "debug_step" }, cx, (_view, c) => {
@@ -195,7 +196,13 @@ export const runPtyMethods = {
     try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
     if (rp.prefix) {
       try {
-        exec("rm", ["-f", `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`, `${rp.prefix}.rc`, `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`], { timeout: 500 });
+        exec("rm", [
+          "-f",
+          `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`,
+          `${rp.prefix}.rc`, `${rp.prefix}.rc.tmp`,
+          `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`,
+          `${rp.prefix}.ofifo2`, `${rp.prefix}.efifo2`,
+        ], { timeout: 500 });
       } catch (_) {}
     }
   },
@@ -213,14 +220,23 @@ export const runPtyMethods = {
     try { setShared(MATRIX_RUN_PTY_KEY, null); } catch (_) {}
     if (rp.prefix) {
       try {
-        await exec("rm", ["-f", `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`, `${rp.prefix}.rc`, `${rp.prefix}.rc.tmp`, `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`], { timeout: 800 });
+        await exec("rm", [
+          "-f",
+          `${rp.prefix}.sh`, `${rp.prefix}.out`, `${rp.prefix}.err`,
+          `${rp.prefix}.rc`, `${rp.prefix}.rc.tmp`,
+          `${rp.prefix}.ofifo`, `${rp.prefix}.efifo`,
+          `${rp.prefix}.ofifo2`, `${rp.prefix}.efifo2`,
+        ], { timeout: 800 });
       } catch (_) {}
     }
     if (cx && this.alive) {
-      if (rp.isStep && rp.nodeId != null) {
+      if (rp.isStep && rp.nodeId != null && (!rp.sessionId || rp.sessionId === this.sessionId)) {
         await this.dispatchCmdAwait({ op: "debug_cancel_interactive" }, cx);
       }
-      this.focusSelf(cx);
+      const curTab = this.activeHerdrTabId();
+      if (!this.hasVisibleFloatingEditor() && (!rp.ownerTab || !curTab || curTab === rp.ownerTab)) {
+        this.focusSelf(cx);
+      }
       this.notifyAll(cx);
     }
   },
@@ -241,6 +257,7 @@ export const runPtyMethods = {
       return;
     }
     this.runPtyLaunching = true;
+    const launchSid = this.sessionId;
     const cwd = String(opts?.cwd || this.graph?.cwd || ".");
     const stamp = `${Date.now()}_${Math.floor(Math.random() * 100000)}`;
     let ptyDir = "/tmp";
@@ -259,6 +276,9 @@ export const runPtyMethods = {
     const rcFile = `${prefix}.rc`;
     const outFifo = `${prefix}.ofifo`;
     const errFifo = `${prefix}.efifo`;
+    const outFifo2 = `${prefix}.ofifo2`;
+    const errFifo2 = `${prefix}.efifo2`;
+    const allTmpFiles = [scriptFile, outFile, errFile, rcFile, `${rcFile}.tmp`, outFifo, errFifo, outFifo2, errFifo2];
     const stdinFile = String(opts?.stdinFile || "");
 
     const wr = await exec(
@@ -266,32 +286,36 @@ export const runPtyMethods = {
       ["-c", 'umask 077; printf "%s\\n" "$2" > "$1"', "--", scriptFile, cmd],
       { timeout: 2000 }
     );
-    if (!this.alive || wr?.code !== 0) {
+    if (!this.alive || this.sessionId !== launchSid || wr?.code !== 0) {
       this.runPtyLaunching = false;
-      if (this.alive) {
+      try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 500 }); } catch (_) {}
+      if (this.alive && this.sessionId === launchSid && wr?.code !== 0) {
         this.statusMsg = { err: true, text: "Failed to prepare interactive script" };
         this.notifyAll(cx);
       }
       return;
     }
 
-    // Hardened PTY wrapper: 0700 private dir, trap cleanup, 1 MiB / 32 KiB capture caps,
+    // Hardened PTY wrapper: 0700 private dir, trap cleanup, SIGPIPE-safe 1 MiB / 32 KiB
+    // capture caps (draining excess bytes via `cat >/dev/null` on explicit waited FIFOs),
     // atomic .rc publish, and command-position TUI detection BEFORE FIFO wrapping!
     const wrapper = [
-      'S="$1"; O="$2"; E="$3"; R="$4"; IN="$5"; OF="$6"; EF="$7"',
-      'umask 077; : > "$O"; : > "$E"; rc=130; t1=""; t2=""',
-      'cleanup() { [ -n "$t1" ] && kill "$t1" 2>/dev/null || true; [ -n "$t2" ] && kill "$t2" 2>/dev/null || true; rm -f "$OF" "$EF" "$R.tmp"; }',
+      'S="$1"; O="$2"; E="$3"; R="$4"; IN="$5"; OF="$6"; EF="$7"; OF2="$8"; EF2="$9"',
+      'umask 077; : > "$O"; : > "$E"; rc=130; t1=""; t2=""; c1=""; c2=""',
+      'cleanup() { [ -n "$t1" ] && kill "$t1" 2>/dev/null || true; [ -n "$t2" ] && kill "$t2" 2>/dev/null || true; [ -n "$c1" ] && kill "$c1" 2>/dev/null || true; [ -n "$c2" ] && kill "$c2" 2>/dev/null || true; rm -f "$OF" "$EF" "$OF2" "$EF2" "$R.tmp"; }',
       'trap cleanup EXIT INT TERM',
       'is_tui=0',
       'if grep -Eq \'(^[[:space:]]*|[;&|][[:space:]]*)(nvim|vim|vi|less|htop|btop|top|lazygit|ranger|yazi|mc)([[:space:]]|$)\' "$S"; then is_tui=1; fi',
       'if [ "$is_tui" -eq 1 ]; then',
       '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN"; rc=$?; else bash "$S"; rc=$?; fi',
       'else',
-      '  mkfifo "$OF" "$EF"',
-      '  tee >(head -c 1048576 > "$O") < "$OF" & t1=$!',
-      '  tee >(head -c 32768 > "$E") < "$EF" >&2 & t2=$!',
+      '  mkfifo "$OF" "$EF" "$OF2" "$EF2"',
+      '  ( head -c 1048576 > "$O"; cat >/dev/null ) < "$OF2" & c1=$!',
+      '  ( head -c 32768 > "$E"; cat >/dev/null ) < "$EF2" & c2=$!',
+      '  tee "$OF2" < "$OF" & t1=$!',
+      '  tee "$EF2" < "$EF" >&2 & t2=$!',
       '  if [ -n "$IN" ] && [ -f "$IN" ]; then bash "$S" < "$IN" > "$OF" 2> "$EF"; rc=$?; else bash "$S" > "$OF" 2> "$EF"; rc=$?; fi',
-      '  wait "$t1" "$t2" 2>/dev/null || true',
+      '  wait "$t1" "$t2" "$c1" "$c2" 2>/dev/null || true',
       'fi',
       'printf "%d" "$rc" > "$R.tmp" && mv -f "$R.tmp" "$R"',
     ].join("\n");
@@ -301,22 +325,22 @@ export const runPtyMethods = {
       const sp = await hc([
         "run", "--bg", "--no-parent", "--no-notify", "--rm", "--json",
         "--cwd", cwd, "--",
-        "bash", "-c", wrapper, "--", scriptFile, outFile, errFile, rcFile, stdinFile, outFifo, errFifo,
+        "bash", "-c", wrapper, "--", scriptFile, outFile, errFile, rcFile, stdinFile, outFifo, errFifo, outFifo2, errFifo2,
       ]);
       const parsed = safeJson(typeof sp === "string" ? sp : sp?.stdout);
       tid = (parsed?.address || parsed?.id) ? String(parsed.address || parsed.id) : null;
     } catch (_) {}
 
-    if (!this.alive) {
+    if (!this.alive || this.sessionId !== launchSid) {
       this.runPtyLaunching = false;
       if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
-      try { await exec("rm", ["-f", scriptFile, outFile, errFile, rcFile, `${rcFile}.tmp`, outFifo, errFifo], { timeout: 500 }); } catch (_) {}
+      try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 500 }); } catch (_) {}
       return;
     }
 
     if (!tid) {
       this.runPtyLaunching = false;
-      try { await exec("rm", ["-f", scriptFile, outFile, errFile, rcFile, `${rcFile}.tmp`, outFifo, errFifo], { timeout: 500 }); } catch (_) {}
+      try { await exec("rm", ["-f", ...allTmpFiles], { timeout: 500 }); } catch (_) {}
       this.statusMsg = { err: true, text: "Failed to launch interactive terminal" };
       this.notifyAll(cx);
       return;
@@ -325,13 +349,14 @@ export const runPtyMethods = {
     const rp = {
       tid,
       prefix,
+      sessionId: launchSid,
       cmd,
       cwd,
       title: String(opts?.title || "Interactive Run"),
       isStep: Boolean(opts?.isStep),
       nodeId: opts?.nodeId ?? null,
       continueAfter: Boolean(opts?.continueAfter),
-      ownerTab: this.activeHerdrTabId(),
+      ownerTab: String(this.openReq?.tab || this.activeHerdrTabId() || ""),
       overlayId: null,
       hiddenByTab: false,
       closed: false,
@@ -401,7 +426,7 @@ export const runPtyMethods = {
         try { await hc(["kill", tid]); } catch (_) {}
       }
 
-      if (this.alive && !wasStopped) {
+      if (this.alive && !wasStopped && this.sessionId === launchSid) {
         if (rp.isStep && rp.nodeId != null) {
           await this.dispatchCmdAwait({
             op: "record_debug_step_result",
@@ -420,26 +445,39 @@ export const runPtyMethods = {
             exit_code: exitCode,
             duration_ms: durMs,
           }, cx);
-          this.sel = { nodeIds: [], wireIds: [] };
-          this.inspectorOpen = true;
-          this.scrollInspectorTo(0);
-          this.liveOutScroll = 0;
+          if (this.alive && this.sessionId === launchSid) {
+            this.sel = { nodeIds: [], wireIds: [] };
+            this.inspectorOpen = true;
+            this.scrollInspectorTo(0);
+            this.liveOutScroll = 0;
+          }
         }
       }
 
       try {
-        await exec("rm", ["-f", scriptFile, outFile, errFile, rcFile, `${rcFile}.tmp`, outFifo, errFifo], { timeout: 800 });
+        await exec("rm", ["-f", ...allTmpFiles], { timeout: 800 });
       } catch (_) {}
 
-      if (this.alive) {
-        this.focusSelf(cx);
+      if (this.alive && this.sessionId === launchSid) {
+        const curTab = this.activeHerdrTabId();
+        if (!this.hasVisibleFloatingEditor() && (!rp.ownerTab || !curTab || curTab === rp.ownerTab)) {
+          this.focusSelf(cx);
+        }
         this.notifyAll(cx);
         // Seamless multi-prompt auto-resume when running with breakpoints / Continue!
         if (!wasStopped && rp.isStep && rp.continueAfter && exitCode === 0) {
           const dbg = this.graph?.debug;
           if (dbg?.active && dbg.next_node_id != null && !dbg.paused_at_breakpoint) {
             await this.dispatchCmdAwait({ op: "debug_continue", force: true }, cx);
+            if (!this.alive || this.sessionId !== launchSid) return;
             this.handlePendingInteractiveStep(cx, true);
+            if (!this.graph?.debug?.paused_at_breakpoint && !this.graph?.debug?.pending_interactive && this.graph?.last_run) {
+              this.sel = { nodeIds: [], wireIds: [] };
+              this.inspectorOpen = true;
+              this.scrollInspectorTo(0);
+              this.liveOutScroll = 0;
+              this.notifyAll(cx);
+            }
           }
         }
       }
@@ -447,10 +485,12 @@ export const runPtyMethods = {
   },
 
   runInMatrix(cx) {
+    if (this.runPtyLaunching) return;
     if (this.runPty && !this.runPty.closed) {
       cx.spawn(async c => { await this.stopRunPtyAwait(c); });
       return;
     }
+    if (this.textEdit) this.commitActiveTextEdit(cx, true);
 
     const hasMutating = this.graph?.gate_node_id == null && Boolean(this.graph?.guard_rail?.mutating_nodes?.length);
     if (hasMutating && !this.runHereConfirm) {

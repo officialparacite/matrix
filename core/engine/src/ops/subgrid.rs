@@ -2,7 +2,7 @@
 use crate::graph::{GraphNode, GraphState};
 use crate::nodes::NodeRegistry;
 use crate::protocol::{Diagnostic, MatrixCommand};
-use crate::session::{SessionData, SubGridFrame, MAX_PARENT_UNDO, MAX_SUBGRID_DEPTH};
+use crate::session::{SessionData, SubGridFrame, UndoSnapshot, MAX_PARENT_UNDO, MAX_SUBGRID_DEPTH};
 use crate::shfmt::parse_bash_to_graph;
 use serde_json::Value;
 
@@ -50,8 +50,6 @@ pub(super) fn apply_subgrid_cmd(
                 let excess = parent_redo.len() - MAX_PARENT_UNDO;
                 parent_redo.drain(0..excess);
             }
-            sess.undo_pins.clear();
-            sess.redo_pins.clear();
             sess.subgrid_stack.push(SubGridFrame {
                 parent_graph,
                 parent_undo,
@@ -74,7 +72,11 @@ pub(super) fn apply_subgrid_cmd(
                 let Some(mut frame) = sess.subgrid_stack.pop() else {
                     break;
                 };
-                let before_parent = frame.parent_graph.clone();
+                let before_parent = UndoSnapshot {
+                    graph: frame.parent_graph.clone(),
+                    pinned_node_id: sess.pinned_node_id,
+                    spool_path: sess.spool_path.clone(),
+                };
                 let changed = fold_into_parent(
                     &mut frame.parent_graph,
                     frame.parent_node_id,
@@ -84,8 +86,6 @@ pub(super) fn apply_subgrid_cmd(
                 sess.graph = frame.parent_graph;
                 sess.undo = frame.parent_undo;
                 sess.redo = frame.parent_redo;
-                sess.undo_pins.clear();
-                sess.redo_pins.clear();
                 if changed {
                     sess.undo.push(before_parent);
                     if sess.undo.len() > crate::session::MAX_UNDO {
@@ -204,12 +204,11 @@ pub fn fold_full_bash(sess: &SessionData, reg: &NodeRegistry) -> String {
     let orig = if sess.orig_cwd.is_empty() { &sess.cwd } else { &sess.orig_cwd };
     if sess.cwd != *orig && !sess.cwd.trim().is_empty() {
         let qcwd = crate::quoting::quote_arg(&sess.cwd);
-        if trimmed.contains('\n') {
-            if trimmed.contains("<<") {
-                format!("(\n  cd {qcwd} || exit 1\n{trimmed}\n)")
-            } else {
-                format!("(\n  cd {qcwd} || exit 1\n  {}\n)", trimmed.replace('\n', "\n  "))
-            }
+        // Keep clean 1-liner for simple commands without newlines or `# comments`;
+        // use newline-separated verbatim body whenever `\n` or `#` is present so
+        // comments, multiline strings, and heredocs are never corrupted!
+        if trimmed.contains('\n') || trimmed.contains('#') {
+            format!("(\n  cd {qcwd} || exit 1\n{trimmed}\n)")
         } else {
             format!("(cd {qcwd} || exit 1; {trimmed})")
         }

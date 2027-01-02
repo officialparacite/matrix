@@ -1,6 +1,7 @@
 //! Atomic KDL node bundle creation, AST rewrites, copying, import, materialization, and deletion.
 use super::categories::{
-    disambiguated_slug, is_category_locked, matrix_config_dir, normalize_family, user_nodes_dir,
+    disambiguated_slug, is_category_locked_in, load_categories_store, matrix_config_dir,
+    normalize_family_in, user_nodes_dir,
 };
 use super::codegen::{is_reserved_control_env, parse_run_sh, RunShParsed};
 use super::{
@@ -56,8 +57,51 @@ pub fn parse_and_validate_spec(raw: &str) -> Result<NodeFileSpec, String> {
                 c.widget, c.field
             ));
         }
+        if let (Some(lo), Some(hi)) = (c.min, c.max) {
+            if lo > hi {
+                return Err(format!(
+                    "control '{}' has min ({lo}) > max ({hi})",
+                    c.field
+                ));
+            }
+        }
+    }
+    if let Some(ref rd) = spec.read {
+        let declared: HashSet<&str> = spec.ui.controls.iter().map(|c| c.field.as_str()).collect();
+        for (fl, fname) in &rd.flags {
+            if !declared.contains(fname.as_str()) {
+                return Err(format!(
+                    "`read` flag '{fl}' references undeclared control field '{fname}'"
+                ));
+            }
+        }
+        for fname in &rd.positional {
+            if !declared.contains(fname.as_str()) {
+                return Err(format!(
+                    "`read` positional references undeclared control field '{fname}'"
+                ));
+            }
+        }
     }
     Ok(spec)
+}
+
+fn is_regular_file_no_symlink(p: &Path) -> bool {
+    std::fs::symlink_metadata(p)
+        .map(|m| m.file_type().is_file())
+        .unwrap_or(false)
+}
+
+fn read_regular_file_bounded(p: &Path, max_bytes: u64) -> Result<String, String> {
+    let meta = std::fs::symlink_metadata(p)
+        .map_err(|e| format!("stat {} failed: {e}", p.display()))?;
+    if !meta.file_type().is_file() {
+        return Err(format!("refusing non-regular file {}", p.display()));
+    }
+    if meta.len() > max_bytes {
+        return Err(format!("{} exceeds {} KiB limit", p.display(), max_bytes / 1024));
+    }
+    std::fs::read_to_string(p).map_err(|e| format!("read {} failed: {e}", p.display()))
 }
 
 pub(super) fn write_atomic_file(dir: &Path, name: &str, content: &str, executable: bool) -> Result<PathBuf, String> {
@@ -83,12 +127,49 @@ pub fn write_user_node_bundle(
         user_nodes_dir().ok_or("cannot locate ~/.config/matrix/nodes")?
     };
     let mut spec = parse_and_validate_spec(kdl_raw)?;
-    spec.family = normalize_family(&spec.family);
+    let store = load_categories_store();
+    spec.family = normalize_family_in(&store, &spec.family);
     if run_sh_raw.len() > 64 * 1024 || kdl_raw.len() > 64 * 1024 {
         return Err("node file exceeds 64 KiB limit".to_string());
     }
     if is_internal_node_id(&spec.id) {
         return Err(format!("'{}' is a reserved internal node name", spec.id));
+    }
+    // Enforce category locks: block saving new/custom nodes into locked categories
+    // (factory overrides of an existing built-in node staying in its factory category remain allowed).
+    let is_factory = is_factory_node_id(&spec.id);
+    if !is_factory && is_category_locked_in(&store, &spec.family) {
+        return Err(format!(
+            "Category '{}' is locked — unlock it before saving custom nodes there",
+            spec.family
+        ));
+    }
+
+    let bdir = root.join(&spec.id);
+    if let Ok(meta) = std::fs::symlink_metadata(&bdir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("refusing to overwrite unsafe path {}", bdir.display()));
+        }
+        let existing_kdl = bdir.join("node.kdl");
+        if is_regular_file_no_symlink(&existing_kdl) {
+            if let Ok(prev_raw) = read_regular_file_bounded(&existing_kdl, 64 * 1024) {
+                match parse_kdl_node_spec(&prev_raw) {
+                    Ok(prev_spec) if canonical_node_type(&prev_spec.id) != spec.id => {
+                        return Err(format!(
+                            "folder '{}' already contains a different node '{}'",
+                            spec.id, prev_spec.id
+                        ));
+                    }
+                    Err(_) => {
+                        return Err(format!(
+                            "folder '{}' contains an unparseable bundle — fix or delete it first",
+                            spec.id
+                        ));
+                    }
+                    _ => {}
+                }
+            }
+        }
     }
 
     let declared_fields: HashSet<String> =
@@ -124,7 +205,6 @@ pub fn write_user_node_bundle(
         }
     }
 
-    let bdir = root.join(&spec.id);
     std::fs::create_dir_all(&bdir).map_err(|e| format!("failed to create node folder: {e}"))?;
     write_atomic_file(&bdir, "node.kdl", kdl_raw, false)?;
     write_atomic_file(&bdir, "run.sh", run_sh_raw, true)?;
@@ -138,14 +218,7 @@ pub fn write_user_node_bundle(
     Ok((spec, bdir))
 }
 
-/// AST-based rewrite of `family="..."` (replacing any legacy `category="..."`) on the root `node`.
-pub(super) fn rewrite_kdl_family(kdl_raw: &str, new_family: &str) -> Result<String, String> {
-    let mut doc = parse_kdl_doc(kdl_raw)?;
-    let root = doc
-        .nodes_mut()
-        .iter_mut()
-        .find(|n| n.name().value() == "node")
-        .ok_or("KDL node file missing top-level `node` block")?;
+fn set_root_node_family(root: &mut kdl::KdlNode, new_family: &str) {
     root.entries_mut()
         .retain(|e| e.name().map(|k| k.value()) != Some("category"));
     if let Some(entry) = root
@@ -159,6 +232,29 @@ pub(super) fn rewrite_kdl_family(kdl_raw: &str, new_family: &str) -> Result<Stri
         root.entries_mut()
             .push(KdlEntry::new_prop("family", new_family.to_string()));
     }
+}
+
+fn set_root_node_name(root: &mut kdl::KdlNode, new_name: &str) {
+    root.entries_mut()
+        .retain(|e| !matches!(e.name().map(|k| k.value()), Some("name") | Some("id")));
+    if let Some(arg0) = root.entries_mut().iter_mut().find(|e| e.name().is_none()) {
+        arg0.set_value(KdlValue::String(new_name.to_string()));
+        arg0.clear_format();
+    } else {
+        root.entries_mut()
+            .insert(0, KdlEntry::new(new_name.to_string()));
+    }
+}
+
+/// AST-based rewrite of `family="..."` (replacing any legacy `category="..."`) on the root `node`.
+pub(super) fn rewrite_kdl_family(kdl_raw: &str, new_family: &str) -> Result<String, String> {
+    let mut doc = parse_kdl_doc(kdl_raw)?;
+    let root = doc
+        .nodes_mut()
+        .iter_mut()
+        .find(|n| n.name().value() == "node")
+        .ok_or("KDL node file missing top-level `node` block")?;
+    set_root_node_family(root, new_family);
     let out = doc.to_string();
     parse_and_validate_spec(&out)?;
     Ok(out)
@@ -172,15 +268,7 @@ pub(super) fn rewrite_kdl_node_name(kdl_raw: &str, new_name: &str) -> Result<Str
         .iter_mut()
         .find(|n| n.name().value() == "node")
         .ok_or("KDL node file missing top-level `node` block")?;
-    root.entries_mut()
-        .retain(|e| !matches!(e.name().map(|k| k.value()), Some("name") | Some("id")));
-    if let Some(arg0) = root.entries_mut().iter_mut().find(|e| e.name().is_none()) {
-        arg0.set_value(KdlValue::String(new_name.to_string()));
-        arg0.clear_format();
-    } else {
-        root.entries_mut()
-            .insert(0, KdlEntry::new(new_name.to_string()));
-    }
+    set_root_node_name(root, new_name);
     let out = doc.to_string();
     parse_and_validate_spec(&out)?;
     Ok(out)
@@ -249,25 +337,8 @@ pub(super) fn prepare_copied_node_kdl(
         .iter_mut()
         .find(|n| n.name().value() == "node")
         .ok_or("KDL node file missing top-level `node` block")?;
-    root.entries_mut()
-        .retain(|e| !matches!(e.name().map(|k| k.value()), Some("name") | Some("id") | Some("category")));
-    if let Some(arg0) = root.entries_mut().iter_mut().find(|e| e.name().is_none()) {
-        arg0.set_value(KdlValue::String(new_name.to_string()));
-        arg0.clear_format();
-    } else {
-        root.entries_mut().insert(0, KdlEntry::new(new_name.to_string()));
-    }
-    if let Some(fam_e) = root
-        .entries_mut()
-        .iter_mut()
-        .find(|e| e.name().map(|k| k.value()) == Some("family"))
-    {
-        fam_e.set_value(KdlValue::String(new_family.to_string()));
-        fam_e.clear_format();
-    } else {
-        root.entries_mut()
-            .push(KdlEntry::new_prop("family", new_family.to_string()));
-    }
+    set_root_node_name(root, new_name);
+    set_root_node_family(root, new_family);
     if let Some(children) = root.children_mut().as_mut() {
         // Strip built-in `read` block so copied user nodes never trigger Read rule conflicts
         children.nodes_mut().retain(|c| c.name().value() != "read");
@@ -298,7 +369,7 @@ pub fn move_node_to_category(
         return Err("Internal nodes cannot be moved across categories".into());
     }
     let src_cat = item.spec.family.as_str();
-    let dst_cat = normalize_family(target_category);
+    let dst_cat = normalize_family_in(&reg.categories, target_category);
     if dst_cat == "all" || dst_cat == "blocks" || dst_cat == "shell" {
         return Err("Drop onto a real category to move a node".into());
     }
@@ -332,6 +403,10 @@ pub fn move_node_to_category(
     if !bdir.join("README.md").is_file() {
         write_atomic_file(&bdir, "README.md", &item.readme_md, false)?;
     }
+    if !bdir.join(".matrix_env.sh").is_file() {
+        let env_stub = render_matrix_env_stub(&item.spec);
+        let _ = write_atomic_file(&bdir, ".matrix_env.sh", &env_stub, false);
+    }
     Ok(item.spec.id.clone())
 }
 
@@ -348,10 +423,10 @@ pub fn copy_node_to_category(
     let item = reg
         .get(canon)
         .ok_or_else(|| format!("node '{source_node_type}' not found"))?;
-    if is_internal_node_id(&item.spec.id) {
-        return Err("Use Save as Node in the Inspector to turn internal nodes into reusable bundles".into());
+    if is_internal_node_id(&item.spec.id) || matches!(item.spec.id.as_str(), "in" | "out" | "tap") {
+        return Err("Boundary and internal nodes cannot be copied into reusable bundles".into());
     }
-    let dst_cat = normalize_family(target_category);
+    let dst_cat = normalize_family_in(&reg.categories, target_category);
     if dst_cat == "all" || dst_cat == "blocks" || dst_cat == "shell" {
         return Err("Drop onto a real category to save a copy".into());
     }
@@ -380,16 +455,15 @@ pub fn copy_node_to_category(
     )
 }
 
-/// Copy-on-write materialize a node bundle on disk (generating `.matrix_env.sh` for LSP/shellcheck)
-/// so embedded Neovim can edit real files. Never overwrites a different existing node's folder!
-pub fn materialize_node_bundle(
+/// Copy-on-write materialize a node bundle on disk using an already-loaded `NodeRegistry`
+/// (avoiding redundant directory scans) so embedded Neovim can edit real files.
+pub fn materialize_node_bundle_with_reg(
     node_type: &str,
-    project_cwd: Option<&str>,
+    reg: &NodeRegistry,
     draft_kdl: Option<&str>,
     draft_sh: Option<&str>,
     draft_md: Option<&str>,
 ) -> Result<BundlePathsView, String> {
-    let reg = NodeRegistry::load(project_cwd);
     let item = reg.get(node_type);
     if let Some(it) = item {
         if is_internal_node_id(&it.spec.id) {
@@ -474,9 +548,7 @@ pub fn materialize_node_bundle(
         // without clobbering user's display capitalization ("My Cool Tool") if slug already matches!
         let parsed_cur_id = parse_kdl_node_spec(&kdl_text).ok().map(|sp| sp.id);
         if was_disambiguated || parsed_cur_id.as_deref() != Some(slug.as_str()) {
-            if let Ok(rewritten) = rewrite_kdl_node_name(&kdl_text, &slug) {
-                kdl_text = rewritten;
-            }
+            kdl_text = rewrite_kdl_node_name(&kdl_text, &slug)?;
         }
     }
     let sh_text = if has_nonempty_sh {
@@ -519,6 +591,18 @@ pub fn materialize_node_bundle(
     })
 }
 
+/// Convenience wrapper for callers without an already-loaded `NodeRegistry`.
+pub fn materialize_node_bundle(
+    node_type: &str,
+    project_cwd: Option<&str>,
+    draft_kdl: Option<&str>,
+    draft_sh: Option<&str>,
+    draft_md: Option<&str>,
+) -> Result<BundlePathsView, String> {
+    let reg = NodeRegistry::load(project_cwd);
+    materialize_node_bundle_with_reg(node_type, &reg, draft_kdl, draft_sh, draft_md)
+}
+
 /// Write/update `~/.config/matrix/nvim_embed.lua` for embedded chromeless Neovim.
 /// Explicit-save-only (`:w` to save and hot-reload Matrix; `set hidden` keeps unsaved buffers in memory).
 pub fn ensure_nvim_embed_lua() -> Result<PathBuf, String> {
@@ -533,9 +617,10 @@ pub fn ensure_nvim_embed_lua() -> Result<PathBuf, String> {
 }
 
 /// Import an external directory containing `node.kdl` + `run.sh` (optional `README.md`) into user nodes.
-pub fn import_node_folder(
+pub fn import_node_folder_with_reg(
     src_folder: &str,
     project_cwd: Option<&str>,
+    reg: &NodeRegistry,
 ) -> Result<(NodeFileSpec, PathBuf), String> {
     if has_control_chars(src_folder) || src_folder.trim().is_empty() {
         return Err("invalid folder path".to_string());
@@ -546,32 +631,44 @@ pub fn import_node_folder(
     }
     let kdl_p = src.join("node.kdl");
     let sh_p = src.join("run.sh");
-    if !kdl_p.is_file() || !sh_p.is_file() {
-        return Err("folder must contain both node.kdl and run.sh".to_string());
+    if !is_regular_file_no_symlink(&kdl_p) || !is_regular_file_no_symlink(&sh_p) {
+        return Err("folder must contain regular files node.kdl and run.sh".to_string());
     }
-    if std::fs::metadata(&kdl_p).map(|m| m.len() > 64 * 1024).unwrap_or(true) {
-        return Err("node.kdl exceeds 64 KiB limit".to_string());
+    let raw_kdl = read_regular_file_bounded(&kdl_p, 64 * 1024)?;
+    let raw_sh = read_regular_file_bounded(&sh_p, 64 * 1024)?;
+    let mut spec = parse_and_validate_spec(&raw_kdl)?;
+    spec.family = normalize_family_in(&reg.categories, &spec.family);
+    if reg.is_category_locked_cached(&spec.family) {
+        return Err(format!(
+            "Category '{}' is locked — unlock it before importing nodes into it",
+            spec.family
+        ));
     }
-    if std::fs::metadata(&sh_p).map(|m| m.len() > 64 * 1024).unwrap_or(true) {
-        return Err("run.sh exceeds 64 KiB limit".to_string());
-    }
-    let raw_kdl = std::fs::read_to_string(&kdl_p).map_err(|e| format!("read node.kdl: {e}"))?;
-    let raw_sh = std::fs::read_to_string(&sh_p).map_err(|e| format!("read run.sh: {e}"))?;
-    let spec = parse_and_validate_spec(&raw_kdl)?;
-    let reg = NodeRegistry::load(project_cwd);
-    if reg.get(&spec.id).is_some() {
+    if reg.get(&spec.id).is_some()
+        || user_nodes_dir()
+            .map(|r| r.join(&spec.id).exists())
+            .unwrap_or(false)
+    {
         return Err(format!(
             "node '{}' already exists — rename `node \"...\"` before importing",
             spec.id
         ));
     }
     let md_p = src.join("README.md");
-    let raw_md = if std::fs::metadata(&md_p).map(|m| m.len() <= 64 * 1024).unwrap_or(false) {
-        std::fs::read_to_string(&md_p).ok()
+    let raw_md = if is_regular_file_no_symlink(&md_p) {
+        read_regular_file_bounded(&md_p, 64 * 1024).ok()
     } else {
         None
     };
     write_user_node_bundle(&raw_kdl, &raw_sh, raw_md.as_deref(), project_cwd, false)
+}
+
+pub fn import_node_folder(
+    src_folder: &str,
+    project_cwd: Option<&str>,
+) -> Result<(NodeFileSpec, PathBuf), String> {
+    let reg = NodeRegistry::load(project_cwd);
+    import_node_folder_with_reg(src_folder, project_cwd, &reg)
 }
 
 /// Remove any user/project bundle directory override for a built-in factory node
@@ -635,7 +732,7 @@ pub fn delete_user_node(
         ));
     }
     if let Some(it) = reg.get(canon) {
-        if is_category_locked(&it.spec.family) {
+        if reg.is_category_locked_cached(&it.spec.family) {
             return Err(format!(
                 "Category '{}' is locked — unlock it first to delete nodes",
                 it.spec.family

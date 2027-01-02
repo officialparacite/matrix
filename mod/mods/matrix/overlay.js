@@ -6,7 +6,7 @@
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  BORDER, BORDER_SUBTLE, WHITE, CYAN, AMBER, FG, MUTED, DIM, RED,
+  WHITE, CYAN, AMBER, FG, DIM, RED,
   GRID_UNIT,
   sigColor, alpha, clamp, wireControlPoints, nodeScreenRect,
   bezierPointAndTangent, arrowTriangle, worldToScreen, marqueeHitTest, safeText, truncate,

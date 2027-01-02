@@ -56,7 +56,8 @@ node "my-node" family="yours" effect="pure" summary="Custom bash node" {
 /// Clean starter `run.sh` paired with `STARTER_KDL_TEMPLATE`.
 pub const STARTER_RUN_SH: &str = r#"#!/usr/bin/env bash
 # shellcheck source=.matrix_env.sh
-# Add `# matrix: inline` on the next line to compile single commands without a wrapper function.
+# Tip: For single-command templates (without `set -euo pipefail` or `${var:-default}`),
+# add `# matrix: inline` to emit a crisp 1-liner instead of a `_mx_*` helper function.
 # Controls declared in node.kdl are auto-injected as shell variables (see .matrix_env.sh).
 
 set -euo pipefail
@@ -360,14 +361,23 @@ pub fn parse_kdl_doc(raw: &str) -> Result<KdlDocument, String> {
         Ok(doc) => Ok(doc),
         Err(v2_err) => {
             let norm = normalize_bare_kdl_keywords(raw);
-            if norm != raw {
-                if let Ok(doc) = KdlDocument::parse(&norm) {
-                    return Ok(doc);
+            let norm_err = if norm != raw {
+                match KdlDocument::parse(&norm) {
+                    Ok(doc) => return Ok(doc),
+                    Err(e) => Some(e),
                 }
-            }
+            } else {
+                None
+            };
             match KdlDocument::parse_v1(raw) {
                 Ok(doc) => Ok(doc),
-                Err(_) => Err(format_kdl_error(raw, &v2_err)),
+                Err(_) => {
+                    if let Some(ne) = norm_err {
+                        Err(format_kdl_error(&norm, &ne))
+                    } else {
+                        Err(format_kdl_error(raw, &v2_err))
+                    }
+                }
             }
         }
     }
@@ -476,10 +486,11 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
     }
     // Optional `name="..."` still honored if explicitly present; otherwise single-name `raw_label` is used.
     let name = prop_str(root, "name").unwrap_or(raw_label).to_string();
+    // Keep KDL parsing pure (zero disk I/O): omit family stays empty and is normalized against CategoriesStore by NodeRegistry.
     let family = prop_str(root, "family")
         .or_else(|| prop_str(root, "category"))
         .map(|s| s.to_string())
-        .unwrap_or_else(crate::nodes::default_unlocked_category);
+        .unwrap_or_default();
     let mut effect = parse_effect(prop_str(root, "effect").unwrap_or("pure"))?;
     let mut summary = prop_str(root, "summary")
         .or_else(|| prop_str(root, "description"))
@@ -525,13 +536,13 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                     }
                 }
                 "width" => {
-                    if let Some(w) = arg_i64(child, 0) {
-                        ui.gw = Some(w as i32);
+                    if let Some(w) = arg_i64(child, 0).and_then(|n| i32::try_from(n).ok()) {
+                        ui.gw = Some(w);
                     }
                 }
                 "height" => {
-                    if let Some(h) = arg_i64(child, 0) {
-                        ui.gh = Some(h as i32);
+                    if let Some(h) = arg_i64(child, 0).and_then(|n| i32::try_from(n).ok()) {
+                        ui.gh = Some(h);
                     }
                 }
                 "requires" => {

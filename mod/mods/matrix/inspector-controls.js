@@ -378,10 +378,7 @@ export const inspectorControlMethods = {
     const bumpScroll = (delta, cx) => {
       const next = clamp(curS + delta, 0, maxS);
       if (next !== curS) {
-        if (scrollKey === "stdin") h.stdinScroll = next;
-        else if (scrollKey === "stderr") h.stderrScroll = next;
-        else h.liveOutScroll = next;
-        cx.notify();
+        h.setInspectorScroll(scrollKey, next, cx);
         return true;
       }
       return false;
@@ -437,8 +434,7 @@ export const inspectorControlMethods = {
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
                     cx.stop_propagation();
-                    h.inspOutWrap = !h.inspOutWrap;
-                    cx.notify();
+                    h.toggleInspOutWrap(cx);
                   })
                   .child("Wrap")
               )
@@ -457,7 +453,7 @@ export const inspectorControlMethods = {
                   .cursor_pointer()
                   .on_mouse_down("left", (_e, cx) => {
                     cx.stop_propagation();
-                    h.copyLinesToClipboard(lines, stamp => { h.inspOutCopiedAt = stamp; }, cx);
+                    h.copyLinesToClipboard(lines, stamp => h.setInspOutCopiedAt(stamp), cx, `insp:${scrollKey}`);
                   })
                   .child(copiedFresh ? "✓" : "Copy")
               )
@@ -539,11 +535,7 @@ export const inspectorControlMethods = {
         .rounded_full()
         .bg(isSbHot ? alpha(CYAN, 0.16) : alpha(WHITE, 0.06))
         .on_hover((entering, cx) => {
-          const next = entering ? sbKey : (h.hoveredScrollbar === sbKey ? null : h.hoveredScrollbar);
-          if (next !== h.hoveredScrollbar) {
-            h.hoveredScrollbar = next;
-            cx.notify();
-          }
+          h.setHoveredScrollbar(sbKey, entering, cx);
         })
         .on_mouse_down("left", (ev, cx) => {
           cx.stop_propagation();

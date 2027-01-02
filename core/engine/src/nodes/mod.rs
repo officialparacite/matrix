@@ -10,16 +10,19 @@ mod layout;
 
 pub use bundle_io::{
     copy_node_to_category, delete_broken_bundle, delete_user_node, ensure_nvim_embed_lua,
-    import_node_folder, materialize_node_bundle, move_node_to_category,
-    parse_and_validate_spec, reset_factory_node, write_user_node_bundle,
+    import_node_folder, import_node_folder_with_reg, materialize_node_bundle,
+    materialize_node_bundle_with_reg, move_node_to_category, parse_and_validate_spec,
+    reset_factory_node, write_user_node_bundle,
 };
 pub use categories::{
-    create_custom_category, default_unlocked_category, delete_custom_category,
-    is_builtin_family, is_category_locked, is_category_locked_in, load_categories_store,
-    matrix_config_dir, normalize_family, rename_custom_category, sanitize_category_id,
-    save_categories_store, title_case_slug, toggle_category_lock, user_categories_path,
-    user_nodes_dir, CategoriesStore, CustomCategoryEntry, BUILTIN_CATEGORIES,
+    create_custom_category, delete_custom_category, is_category_locked_in,
+    load_categories_store, rename_custom_category, toggle_category_lock, CategoriesStore,
+    CustomCategoryEntry,
 };
+pub(crate) use categories::{
+    is_builtin_family, normalize_family_in, title_case_slug, user_nodes_dir, BUILTIN_CATEGORIES,
+};
+use categories::load_categories_store_result;
 #[cfg(test)]
 pub(crate) use categories::TestConfigGuard;
 pub use codegen::{parse_run_sh, RunShParsed};
@@ -38,9 +41,9 @@ use crate::protocol::{
 use crate::quoting::{needs_end_of_options, quote_arg, split_extra_flags};
 use serde_json::Value;
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 pub const MAX_REGISTRY_NODES: usize = 256;
 pub(super) const MAX_CUSTOM_CATEGORIES: usize = 64;
@@ -228,14 +231,24 @@ pub struct NodeFileSpec {
 }
 
 impl NodeFileSpec {
-    /// Look up the declared `exit` spec for `code`, matching exact codes (`"1"`) first
-    /// and inclusive ranges (`"2..255"`, `"2..=255"`) second.
+    /// Look up the declared `exit` spec for `code`, matching exact codes (`"1"`) first,
+    /// inclusive ranges (`"2..255"`, `"2..=255"`, `"2-255"`) second, and wildcards (`"*"`/`"default"`) last.
     pub fn exit_info(&self, code: i32) -> Option<&ExitSpec> {
         if let Some(exact) = self.exit.get(&code.to_string()) {
             return Some(exact);
         }
+        let mut fallback: Option<&ExitSpec> = None;
         for (k, spec) in &self.exit {
-            if let Some((lo_s, hi_s)) = k.split_once("..=").or_else(|| k.split_once("..")) {
+            let t = k.trim();
+            if t == "*" || t.eq_ignore_ascii_case("default") {
+                fallback = Some(spec);
+                continue;
+            }
+            if let Some((lo_s, hi_s)) = t
+                .split_once("..=")
+                .or_else(|| t.split_once(".."))
+                .or_else(|| t.split_once('-'))
+            {
                 if let (Ok(lo), Ok(hi)) = (lo_s.trim().parse::<i32>(), hi_s.trim().parse::<i32>()) {
                     if code >= lo && code <= hi {
                         return Some(spec);
@@ -243,7 +256,7 @@ impl NodeFileSpec {
                 }
             }
         }
-        None
+        fallback
     }
 
     /// Data-driven failure predicate: uses `node.kdl`'s `exit ... failed=#false/#true` when declared,
@@ -287,10 +300,11 @@ pub struct NodeRegistry {
 fn factory_registered_nodes() -> &'static Vec<RegisteredNode> {
     static CACHE: OnceLock<Vec<RegisteredNode>> = OnceLock::new();
     CACHE.get_or_init(|| {
+        let empty_store = CategoriesStore::default();
         let mut list = Vec::with_capacity(FACTORY_BUNDLES.len());
         for &(_id, raw_kdl, raw_sh, raw_md) in FACTORY_BUNDLES {
             if let Ok(mut spec) = parse_kdl_node_spec(raw_kdl) {
-                spec.family = normalize_family(&spec.family);
+                spec.family = normalize_family_in(&empty_store, &spec.family);
                 let fields: HashSet<String> = spec.ui.controls.iter().map(|c| c.field.clone()).collect();
                 let parsed_sh = parse_run_sh(&spec.id, raw_sh, &fields);
                 if let RunShParsed::Inline { ref template, ref end_of_options } = parsed_sh {
@@ -336,11 +350,24 @@ impl NodeRegistry {
     }
 
     pub fn load(project_cwd: Option<&str>) -> Self {
+        let mut load_problems = Vec::new();
+        let categories = match load_categories_store_result() {
+            Ok(s) => s,
+            Err(err) => {
+                load_problems.push(Diagnostic {
+                    severity: "warn".into(),
+                    message: format!("Categories config could not be loaded: {err}"),
+                    node_id: None,
+                    help: Some("Fix or remove ~/.config/matrix/categories.json".into()),
+                });
+                CategoriesStore::default()
+            }
+        };
         let mut reg = Self {
             nodes: BTreeMap::new(),
             order: Vec::new(),
-            categories: load_categories_store(),
-            load_problems: Vec::new(),
+            categories,
+            load_problems,
             broken_bundles: Vec::new(),
         };
         for item in factory_registered_nodes() {
@@ -360,7 +387,7 @@ impl NodeRegistry {
     }
 
     fn detect_read_conflicts(&mut self) {
-        let mut read_groups: BTreeMap<(String, i32, Vec<String>), Vec<String>> = BTreeMap::new();
+        let mut read_groups: BTreeMap<(String, i32, Vec<String>, usize), Vec<String>> = BTreeMap::new();
         for item in self.all() {
             if !item.spec.visible || is_internal_node_id(&item.spec.id) {
                 continue;
@@ -372,12 +399,12 @@ impl NodeRegistry {
                 let mut req = rs.required_flags.clone();
                 req.sort();
                 read_groups
-                    .entry((rs.command.clone(), rs.priority, req))
+                    .entry((rs.command.clone(), rs.priority, req, rs.positional.len()))
                     .or_default()
                     .push(item.spec.id.clone());
             }
         }
-        for ((cmd, prio, _req), mut matched_ids) in read_groups {
+        for ((cmd, prio, _req, _pos_len), mut matched_ids) in read_groups {
             if matched_ids.len() >= 2 {
                 matched_ids.sort();
                 self.load_problems.push(Diagnostic {
@@ -397,6 +424,15 @@ impl NodeRegistry {
 
     pub(super) fn insert(&mut self, item: RegisteredNode) {
         if self.nodes.len() >= MAX_REGISTRY_NODES && !self.nodes.contains_key(&item.spec.id) {
+            self.load_problems.push(Diagnostic {
+                severity: "warn".into(),
+                message: format!(
+                    "Node registry cap ({MAX_REGISTRY_NODES}) reached; skipping '{}'",
+                    item.spec.id
+                ),
+                node_id: None,
+                help: None,
+            });
             return;
         }
         let id = item.spec.id.clone();
@@ -420,11 +456,29 @@ impl NodeRegistry {
             {
                 continue;
             }
-            if p.is_dir() && p.join("node.kdl").is_file() {
+            let is_dir = std::fs::symlink_metadata(&p)
+                .map(|m| m.file_type().is_dir())
+                .unwrap_or(false);
+            let kdl_ok = std::fs::symlink_metadata(p.join("node.kdl"))
+                .map(|m| m.file_type().is_file())
+                .unwrap_or(false);
+            if is_dir && kdl_ok {
                 bundle_dirs.push(p);
             }
         }
         bundle_dirs.sort();
+        if bundle_dirs.len() > MAX_REGISTRY_NODES {
+            self.load_problems.push(Diagnostic {
+                severity: "warn".into(),
+                message: format!(
+                    "Found {} node bundles in {}; only loading the first {MAX_REGISTRY_NODES}",
+                    bundle_dirs.len(),
+                    dir.display()
+                ),
+                node_id: None,
+                help: None,
+            });
+        }
 
         let user_root = user_nodes_dir();
         for bdir in bundle_dirs.into_iter().take(MAX_REGISTRY_NODES) {
@@ -449,8 +503,11 @@ impl NodeRegistry {
                 error: err_msg,
                 deletable: is_user_deletable,
             };
-            if std::fs::metadata(&kdl_path).map(|m| m.len() > 64 * 1024).unwrap_or(false) {
-                let msg = format!("{folder_name}/node.kdl exceeds 64 KiB limit");
+            if std::fs::symlink_metadata(&kdl_path)
+                .map(|m| !m.file_type().is_file() || m.len() > 64 * 1024)
+                .unwrap_or(true)
+            {
+                let msg = format!("{folder_name}/node.kdl is not a regular file or exceeds 64 KiB limit");
                 self.broken_bundles.push(make_broken(msg.clone()));
                 self.load_problems.push(Diagnostic {
                     severity: "error".into(),
@@ -477,23 +534,29 @@ impl NodeRegistry {
                     continue;
                 }
             };
-            spec.family = normalize_family(&spec.family);
+            spec.family = normalize_family_in(&self.categories, &spec.family);
 
-            if std::fs::metadata(&sh_path).map(|m| m.len() > 64 * 1024).unwrap_or(false) {
-                let msg = format!("{folder_name}/run.sh exceeds 64 KiB limit");
-                self.broken_bundles.push(make_broken(msg.clone()));
-                self.load_problems.push(Diagnostic {
-                    severity: "error".into(),
-                    message: msg,
-                    node_id: None,
-                    help: Some(sh_path.to_string_lossy().to_string()),
-                });
-                continue;
-            }
-            let run_sh = std::fs::read_to_string(&sh_path).unwrap_or_else(|_| {
-                "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"
-                    .to_string()
-            });
+            let run_sh = match std::fs::symlink_metadata(&sh_path) {
+                Ok(m) if !m.file_type().is_file() || m.len() > 64 * 1024 => {
+                    let msg = format!("{folder_name}/run.sh is not a regular file or exceeds 64 KiB limit");
+                    self.broken_bundles.push(make_broken(msg.clone()));
+                    self.load_problems.push(Diagnostic {
+                        severity: "error".into(),
+                        message: msg,
+                        node_id: None,
+                        help: Some(sh_path.to_string_lossy().to_string()),
+                    });
+                    continue;
+                }
+                Ok(_) => std::fs::read_to_string(&sh_path).unwrap_or_else(|_| {
+                    "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"
+                        .to_string()
+                }),
+                Err(_) => {
+                    "#!/usr/bin/env bash\n# shellcheck source=.matrix_env.sh\nset -euo pipefail\ncat\n"
+                        .to_string()
+                }
+            };
 
             // Canonicalize legacy pre-rename built-in IDs (`read-file` -> `cat`, etc.) so old
             // materialized folders never create duplicate cards in I/O or Text!
@@ -571,8 +634,8 @@ impl NodeRegistry {
                 spec.bash.run = Some(template.clone());
                 spec.bash.end_of_options = end_of_options.clone();
             }
-            let custom_md = if std::fs::metadata(bdir.join("README.md"))
-                .map(|m| m.len() <= 64 * 1024)
+            let custom_md = if std::fs::symlink_metadata(bdir.join("README.md"))
+                .map(|m| m.file_type().is_file() && m.len() <= 64 * 1024)
                 .unwrap_or(false)
             {
                 std::fs::read_to_string(bdir.join("README.md"))
@@ -584,8 +647,10 @@ impl NodeRegistry {
             let has_custom_readme = custom_md.is_some();
             let readme_md = custom_md.unwrap_or_else(|| generate_fallback_readme(&spec));
             let is_fac = is_factory_node_id(&spec.id);
-            let is_override = if let Some((fkdl, fsh, _)) = factory_bundle_for(&spec.id) {
-                raw_kdl.trim() != fkdl.trim() || run_sh.trim() != fsh.trim()
+            let is_override = if let Some((fkdl, fsh, fmd)) = factory_bundle_for(&spec.id) {
+                raw_kdl.trim() != fkdl.trim()
+                    || run_sh.trim() != fsh.trim()
+                    || (has_custom_readme && readme_md.trim() != fmd.trim())
             } else {
                 false
             };
@@ -613,8 +678,13 @@ impl NodeRegistry {
         self.order.iter().filter_map(|id| self.nodes.get(id))
     }
 
-    /// Refresh `.matrix_env.sh` & validate `run.sh` syntax via `shfmt` for all loaded disk bundles.
+    /// Refresh `.matrix_env.sh` & validate `run.sh` syntax via `shfmt` for all loaded disk bundles,
+    /// caching `shfmt` syntax results by `(path, len, mtime)` so unmodified bundles skip subprocess forks.
     pub fn validate_and_refresh_bundles(&mut self) {
+        type ShfmtKey = (PathBuf, u64, i64, i64);
+        static SHFMT_CACHE: OnceLock<Mutex<HashMap<ShfmtKey, Result<(), String>>>> = OnceLock::new();
+        let cache = SHFMT_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+
         let ids: Vec<String> = self.order.clone();
         for id in ids {
             let Some(item) = self.nodes.get(&id).cloned() else {
@@ -634,21 +704,49 @@ impl NodeRegistry {
             if std::fs::read_to_string(&env_path).ok().as_deref() != Some(env_stub.as_str()) {
                 let _ = write_atomic_file(bdir, ".matrix_env.sh", &env_stub, false);
             }
-            // Validate `run.sh` syntax via `shfmt` so broken Bash reports immediately!
-            let check_res = match &item.run_parsed {
-                Some(RunShParsed::Inline { .. }) => {
-                    let defs = self.default_fields(&id);
-                    let sample = self.render_bash(&id, &defs, &HashMap::new());
-                    crate::shfmt::check_bash_syntax(&sample)
+            // Key validation cache on run.sh (plus node.kdl for inline templates)
+            let sh_path = bdir.join("run.sh");
+            let kdl_path = bdir.join("node.kdl");
+            let cache_key = std::fs::symlink_metadata(&sh_path).ok().map(|sm| {
+                let km_ns = if matches!(item.run_parsed, Some(RunShParsed::Inline { .. })) {
+                    std::fs::symlink_metadata(&kdl_path)
+                        .map(|km| km.mtime_nsec())
+                        .unwrap_or(0)
+                } else {
+                    0
+                };
+                (sh_path.clone(), sm.len(), sm.mtime(), sm.mtime_nsec() ^ km_ns)
+            });
+            let cached = cache_key.as_ref().and_then(|k| {
+                cache.lock().ok().and_then(|g| g.get(k).cloned())
+            });
+            let check_res = if let Some(res) = cached {
+                res
+            } else {
+                let res = match &item.run_parsed {
+                    Some(RunShParsed::Inline { .. }) => {
+                        let defs = self.default_fields(&id);
+                        let sample = self.render_bash(&id, &defs, &HashMap::new());
+                        crate::shfmt::check_bash_syntax(&sample)
+                    }
+                    _ => crate::shfmt::check_bash_syntax(&item.run_sh),
+                };
+                if let Some(k) = cache_key {
+                    if let Ok(mut g) = cache.lock() {
+                        if g.len() >= 512 {
+                            g.clear();
+                        }
+                        g.insert(k, res.clone());
+                    }
                 }
-                _ => crate::shfmt::check_bash_syntax(&item.run_sh),
+                res
             };
             if let Err(err) = check_res {
                 self.load_problems.push(Diagnostic {
                     severity: "error".into(),
                     message: format!("{folder_name}/run.sh syntax error: {err}"),
                     node_id: None,
-                    help: Some(bdir.join("run.sh").to_string_lossy().to_string()),
+                    help: Some(sh_path.to_string_lossy().to_string()),
                 });
             }
         }
@@ -744,13 +842,21 @@ impl NodeRegistry {
         let mut map = HashMap::new();
         if let Some(reg) = self.get(node_type) {
             for c in &reg.spec.ui.controls {
-                let v = match &c.default {
-                    Some(v) => v.clone(),
-                    None => match c.widget.as_str() {
-                        "switch" => Value::Bool(false),
-                        "stepper" => Value::Number(1.into()),
-                        _ => Value::String(String::new()),
-                    },
+                let v = if c.widget == "select" && !c.options.is_empty() {
+                    let def_str = c.default.as_ref().and_then(|v| v.as_str());
+                    match def_str {
+                        Some(s) if c.options.iter().any(|o| o == s) => Value::String(s.to_string()),
+                        _ => Value::String(c.options[0].clone()),
+                    }
+                } else {
+                    match &c.default {
+                        Some(v) => v.clone(),
+                        None => match c.widget.as_str() {
+                            "switch" => Value::Bool(false),
+                            "stepper" => Value::Number(1.into()),
+                            _ => Value::String(String::new()),
+                        },
+                    }
                 };
                 map.insert(c.field.clone(), v);
             }
@@ -904,17 +1010,16 @@ impl NodeRegistry {
                         "stepper" => {
                             let def = c.default.as_ref().and_then(|v| v.as_i64()).unwrap_or(1);
                             let n = fields.get(&c.field).and_then(|v| v.as_i64()).unwrap_or(def);
-                            let n = n.clamp(c.min.unwrap_or(i64::MIN), c.max.unwrap_or(i64::MAX));
+                            let lo = c.min.unwrap_or(i64::MIN);
+                            let hi = c.max.unwrap_or(i64::MAX);
+                            let n = n.clamp(lo.min(hi), lo.max(hi));
                             n.to_string()
                         }
                         "glob" => {
                             let s = fields.get(&c.field).and_then(|v| v.as_str()).unwrap_or("");
-                            let q = quote_glob_list(s);
+                            let (q, any_starts_dash) = quote_glob_list(s);
                             if let Some(eoo) = &spec.bash.end_of_options {
-                                let starts_dash = s.trim_start().starts_with('-')
-                                    || q.starts_with('-')
-                                    || q.starts_with("'-");
-                                if !inserted_eoo && starts_dash {
+                                if !inserted_eoo && any_starts_dash {
                                     inserted_eoo = true;
                                     format!("{eoo} {q}")
                                 } else {
@@ -1191,12 +1296,6 @@ pub fn find_missing_bins_cached(requires: &[String], cache: &mut HashMap<String,
     missing
 }
 
-/// Check `requires "jq" "rg"` binaries against `PATH` with zero subprocesses.
-pub fn find_missing_bins(requires: &[String]) -> Vec<String> {
-    let mut cache = HashMap::new();
-    find_missing_bins_cached(requires, &mut cache)
-}
-
 
 #[cfg(test)]
 mod tests {
@@ -1364,7 +1463,8 @@ node "rg-demo" category="text" effect="pure" {
         assert_eq!(spec.ui.controls[3].options, vec!["lines", "count"]);
         assert_eq!(spec.ui.controls[4].visible_when.as_deref(), Some("mode != 'count'"));
 
-        let missing = find_missing_bins(&spec.requires);
+        let mut bin_cache = HashMap::new();
+        let missing = find_missing_bins_cached(&spec.requires, &mut bin_cache);
         assert_eq!(missing, vec!["definitely_missing_matrix_bin_xyz_999"]);
 
         let (gw, gh) = compute_default_grid_size(&spec);

@@ -5,7 +5,7 @@
 //   - Uses ONE shared `renderUnifiedNodeCard` from `./nodecard.js` (100% WYSIWYG parity with Mods Browser!)
 //   - Complete unified Cursor State Matrix across every target & gesture
 import { View, div, PathBuilder } from "gpui-kit";
-import { h_flex, v_flex } from "gpui-base";
+import { v_flex } from "gpui-base";
 import {
   CANVAS_BG, BORDER, GRID_FINE, GRID_MINOR, GRID_MAJOR, MUTE_ACCENT,
   MUTED, DIM, WHITE, CYAN, AMBER, RED, GRID_UNIT,
@@ -23,6 +23,9 @@ export class CanvasView extends View {
   init(p) {
     this.host = p.host;
     this._gridCache = null;
+    this.host?.registerChildCleanup?.(() => {
+      this._gridCache = null;
+    });
   }
 
   close() {
@@ -43,6 +46,8 @@ export class CanvasView extends View {
     const panCursor = isPanning || h.panReady;
     const livePos = h.drag?.livePositions || null;
     const spotlight = computeSpotlightState(g, h.hoverTarget, h.sel, h.altDown);
+    const selNodeSet = new Set(h.sel.nodeIds || []);
+    const portMetrics = cardPortMetrics(cam);
 
     // Build effective node view with LIVE grid-quantized drag, resize & auto-push positions
     const effNodes = [];
@@ -74,14 +79,14 @@ export class CanvasView extends View {
         continue;
       }
       const dragRole = livePos ? (livePos.get(n.id)?.role || null) : null;
-      const card = this.renderNodeCard(n, r, cam, dragRole, spotlight);
+      const card = this.renderNodeCard(n, r, cam, dragRole, spotlight, selNodeSet, portMetrics);
       if (dragRole === "drag" || dragRole === "resize") liftedCards.push(card);
       else layers.push(card);
     }
     for (let i = 0; i < liftedCards.length; i++) layers.push(liftedCards[i]);
 
     // 3. Patch cords rendered ABOVE module bodies (Bitwig Z-Order, 100% click-through GPU paths!)
-    const wireEls = this.buildWireLayers(wires, nodeMap, w, hPx, cam, h, spotlight);
+    const wireEls = this.buildWireLayers(wires, nodeMap, w, hPx, cam, h, spotlight, portMetrics);
     for (let i = 0; i < wireEls.length; i++) layers.push(wireEls[i]);
 
     // 4. Empty-canvas welcome
@@ -119,7 +124,7 @@ export class CanvasView extends View {
 
     // 5. Floating live interactive Viewport Minimap (bottom-right)
     if (w >= 340 && hPx >= 200) {
-      layers.push(this.renderMinimap(effNodes, cam, w, hPx));
+      layers.push(this.renderMinimap(effNodes, cam, w, hPx, selNodeSet));
     }
 
     // 6. Subtle Hand-Pan / Alt-Trace indicator pill
@@ -208,14 +213,14 @@ export class CanvasView extends View {
     return out;
   }
 
-  buildWireLayers(wires, nodeMap, w, hPx, cam, h, spotlight) {
+  buildWireLayers(wires, nodeMap, w, hPx, cam, h, spotlight, portMetrics = null) {
     const out = [];
     const z = cam.zoom;
     const unpluggedId = h.drag?.kind === "unplug" ? h.drag.wireId : null;
     const insertWireId = h.drag?.wireTarget?.wire?.id ?? null;
-    const knifeHitIds = h.drag?.kind === "knife" ? (h.drag.hitWireIds || []) : [];
+    const knifeHitSet = h.drag?.kind === "knife" ? new Set(h.drag.hitWireIds || []) : null;
     const hoveredWireId = h.hoverTarget?.kind === "wire" ? h.hoverTarget.wire?.id : null;
-    const selWires = h.sel.wireIds;
+    const selWireSet = new Set(h.sel.wireIds || []);
     const pulseT = h.pulsePhase || 0;
 
     const baseStrokeW = Math.max(1.1, 2.8 * z);
@@ -255,10 +260,10 @@ export class CanvasView extends View {
       const maxY = (ctrl ? Math.max(p0.y, p1.y, ctrl.c1y, ctrl.c2y) : Math.max(p0.y, p1.y)) + 48;
       if (maxX < 0 || minX > w || maxY < 0 || minY > hPx) continue;
 
-      const isKnifeCut = knifeHitIds.includes(wire.id);
+      const isKnifeCut = Boolean(knifeHitSet && knifeHitSet.has(wire.id));
       const isInsertTarget = wire.id === insertWireId;
       const isHovered = wire.id === hoveredWireId;
-      const selected = selWires.includes(wire.id);
+      const selected = selWireSet.has(wire.id);
       const isSpot = spotlight.active && spotlight.wireIds.has(wire.id);
       const isDimmed = spotlight.active && !isSpot && !isKnifeCut && !isInsertTarget && !selected && !isHovered;
 
@@ -458,7 +463,7 @@ export class CanvasView extends View {
     for (let i = 0; i < adapterPills.length; i++) out.push(adapterPills[i]);
 
     if (spotlight.portKeys && spotlight.portKeys.size > 0) {
-      const { dotSize } = cardPortMetrics(cam);
+      const { dotSize } = portMetrics || cardPortMetrics(cam);
       const ringSz = Math.max(dotSize + 6, Math.round((22 * z) / 2) * 2);
       const ringBorder = Math.max(1, Math.round(2 * z));
       for (const pk of spotlight.portKeys) {
@@ -508,7 +513,7 @@ export class CanvasView extends View {
     return "normal";
   }
 
-  renderNodeCard(node, rect, cam, dragRole = null, spotlight = null) {
+  renderNodeCard(node, rect, cam, dragRole = null, spotlight = null, selNodeSet = null, portMetrics = null) {
     return renderUnifiedNodeCard({
       host: this.host,
       node,
@@ -517,11 +522,13 @@ export class CanvasView extends View {
       cam,
       dragRole,
       spotlight,
+      selNodeSet,
+      portMetrics,
       portWireStateFn: (n, p, side, spot) => this.portWireState(n, p, side, spot),
     });
   }
 
-  renderMinimap(nodes, cam, canvasW, canvasH) {
+  renderMinimap(nodes, cam, canvasW, canvasH, selNodeSet = null) {
     const h = this.host;
     const mm = minimapGeometry({ nodes }, cam, { w: canvasW, h: canvasH }, MM_W, MM_H);
     const items = [];
@@ -531,7 +538,7 @@ export class CanvasView extends View {
       const wr = nodeWorldRect(n);
       const p0 = mm.toMm(wr.x, wr.y);
       const p1 = mm.toMm(wr.x + wr.w, wr.y + wr.h);
-      const sel = h.sel.nodeIds.includes(n.id);
+      const sel = selNodeSet ? selNodeSet.has(n.id) : h.sel.nodeIds.includes(n.id);
       const col = n.bypassed ? MUTE_ACCENT : familyColor(n.family);
       items.push(
         div()

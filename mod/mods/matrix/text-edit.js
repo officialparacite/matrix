@@ -10,14 +10,7 @@ export const textEditMethods = {
     ed.done = true;
     const st = ed.state;
     ed.state = null;
-    if (!st) return;
-    if (cx?.timer?.after) {
-      cx.timer.after(0, () => {
-        try { st.release(); } catch (_) {}
-      });
-    } else {
-      try { st.release(); } catch (_) {}
-    }
+    if (st) this.retireEditorState(st, cx);
   },
 
   beginInCwdEdit(node, inline, cx) {
@@ -300,19 +293,23 @@ export const textEditMethods = {
         this.notifyOverlayOnly(cx);
         return;
       }
-      if (key === "backspace") {
-        qa.query = (qa.query || "").slice(0, -1);
-        qa.selectedIdx = 0;
-        this.notifyOverlayOnly(cx);
-        return;
-      }
-      const ch = typeof ev?.key_char === "string" && ev.key_char.length > 0
-        ? ev.key_char
-        : (key === "space" ? " " : key.length === 1 ? key : "");
-      if (ch && !ctrl && !mod.alt && !mod.platform) {
-        qa.query = (qa.query || "") + ch;
-        qa.selectedIdx = 0;
-        this.notifyOverlayOnly(cx);
+      // Native GPUI InputState already edits `qa.query` via its "change" event;
+      // only run manual key fallback when InputState failed to mount.
+      if (!qa.inputState) {
+        if (key === "backspace") {
+          qa.query = (qa.query || "").slice(0, -1);
+          qa.selectedIdx = 0;
+          this.notifyOverlayOnly(cx);
+          return;
+        }
+        const ch = typeof ev?.key_char === "string" && ev.key_char.length > 0
+          ? ev.key_char
+          : (key === "space" ? " " : key.length === 1 ? key : "");
+        if (ch && !ctrl && !mod.alt && !mod.platform) {
+          qa.query = (qa.query || "") + ch;
+          qa.selectedIdx = 0;
+          this.notifyOverlayOnly(cx);
+        }
       }
       return;
     }
@@ -357,7 +354,7 @@ export const textEditMethods = {
 
     if (!ctrl && !mod.alt) {
       if (key === "/" || ev?.key_char === "/") {
-        this.paletteOpen = true;
+        if (!this.paletteOpen) this.togglePalette(cx);
         this.beginTextEdit({
           kind: "palette_search",
           value: this.paletteQuery || "",
@@ -366,12 +363,15 @@ export const textEditMethods = {
         return;
       }
       if (key === "a") {
-        this.bashBarOpen = true;
-        this.beginTextEdit({
-          kind: "bash",
-          value: this.graph?.bash || "",
-          multiLine: false,
-        }, cx);
+        if (!this.bashBarOpen) {
+          this.toggleBashBar(cx);
+        } else {
+          this.beginTextEdit({
+            kind: "bash",
+            value: this.graph?.bash || "",
+            multiLine: false,
+          }, cx);
+        }
         return;
       }
       if (key === "e" && this.sel.nodeIds.length === 1) {

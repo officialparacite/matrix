@@ -5,8 +5,8 @@ use crate::graph::{GraphNode, GraphState};
 use crate::kdl_nodes::render_saved_bundle;
 use crate::nodes::{
     canonical_node_type, copy_node_to_category, create_custom_category, delete_broken_bundle,
-    delete_custom_category, delete_user_node, import_node_folder, is_factory_node_id,
-    move_node_to_category, normalize_family, rename_custom_category, reset_factory_node,
+    delete_custom_category, delete_user_node, import_node_folder_with_reg, is_factory_node_id,
+    move_node_to_category, normalize_family_in, rename_custom_category, reset_factory_node,
     toggle_category_lock, write_user_node_bundle, NodeRegistry,
 };
 use crate::protocol::{Diagnostic, MatrixCommand, NodeEffect, PortKind, WireRole};
@@ -32,8 +32,9 @@ pub(super) fn apply_bundle_cmd(
             if is_factory_node_id(&slug) {
                 return Err(format!("'{slug}' is a built-in node name — choose another name"));
             }
-            let fam = normalize_family(
-                &family.unwrap_or_else(crate::nodes::default_unlocked_category),
+            let fam = normalize_family_in(
+                &reg.categories,
+                family.as_deref().unwrap_or(""),
             );
             if reg.is_category_locked_cached(&fam) {
                 return Err(format!("Category '{fam}' is locked — unlock it or choose another category"));
@@ -151,7 +152,6 @@ pub(super) fn apply_bundle_cmd(
         }
 
         MatrixCommand::ReloadNodeBundles => {
-            *reg = NodeRegistry::load(Some(&sess.cwd));
             reg.validate_and_refresh_bundles();
             for n in &mut sess.graph.nodes {
                 let defs = reg.default_fields(&n.node_type);
@@ -165,7 +165,7 @@ pub(super) fn apply_bundle_cmd(
             folder_path,
             gx,
             gy,
-        } => match import_node_folder(&folder_path, Some(&sess.cwd)) {
+        } => match import_node_folder_with_reg(&folder_path, Some(&sess.cwd), reg) {
             Ok((spec, _dir)) => {
                 *reg = NodeRegistry::load(Some(&sess.cwd));
                 sess.push_undo();
@@ -348,7 +348,14 @@ pub(super) fn apply_bundle_cmd(
 
         MatrixCommand::SwapMatchedNode { node_id, target_type } => {
             let target_canon = canonical_node_type(&target_type).to_string();
-            if reg.get(&target_canon).is_none() {
+            if matches!(target_canon.as_str(), "in" | "out" | "container") {
+                problems.push(Diagnostic {
+                    severity: "error".into(),
+                    message: format!("Cannot swap into protected node type '{target_canon}'"),
+                    node_id: Some(node_id),
+                    help: None,
+                });
+            } else if reg.get(&target_canon).is_none() {
                 problems.push(Diagnostic {
                     severity: "error".into(),
                     message: format!("Unknown target node type '{target_type}'"),

@@ -6,7 +6,7 @@
 //     and centered modal confirmation dialog for deleting custom nodes.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex, InputState, Input } from "gpui-base";
-import { shared, setShared, exec, nextCommand, checking } from "herdr";
+import { shared, setShared, exec, nextCommand, checking, spaces } from "herdr";
 import {
   BG, HEADER_BG, PANEL_BG, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET,
@@ -119,6 +119,10 @@ export default class MatrixView extends View {
     this.flagHints = null;
     this.flagHintGen = 0;
     this.flagHintCache = new Map();
+    this._childCleanups = [];
+    this._copyFlashTokens = new Map();
+    this._lastObservedTab = "";
+    this._drainingChromeReq = false;
 
     // Capture MatrixView's own root Task cx (via 0ms timer in init):
     // a Task cx's bare notify() redraws MatrixView even when invoked from child views
@@ -145,23 +149,46 @@ export default class MatrixView extends View {
     if (!checking()) {
       this.startCommandLoop(cx);
       this.syncFromOpenShared(cx);
+      this._lastObservedTab = this.activeHerdrTabId();
       cx.timer.every(120, c => {
         if (!this.alive) return;
         this.syncHintBar();
         const vs = Number(shared("matrix.vis.sync") || 0);
-        if (vs > (this._lastVisSync || 0)) {
+        const curTab = this.activeHerdrTabId();
+        const tabChanged = curTab !== this._lastObservedTab;
+        if (tabChanged) this._lastObservedTab = curTab;
+        if (vs !== (this._lastVisSync || 0) || (tabChanged && (this.hasActiveFloatingEditor() || (this.runPty && !this.runPty.closed)))) {
           this._lastVisSync = vs;
           this.syncNvimTabVisibility(c);
           this.syncRunPtyTabVisibility(c);
         }
         const creq = shared("matrix.chrome.req");
-        if (creq && typeof creq === "object" && creq.payload) {
+        if (creq && !this._drainingChromeReq) {
+          const now = Date.now();
+          const batch = Array.isArray(creq)
+            ? creq.filter(x => x && x.payload && (now - Number(x.at || 0)) < 5000)
+            : (typeof creq === "object" && creq.payload && (now - Number(creq.at || 0)) < 5000 ? [creq] : []);
           try { setShared("matrix.chrome.req", null); } catch (_) {}
-          c.spawn(async c2 => {
-            await this.handleIpc(JSON.stringify(creq.payload), c2);
-          });
+          if (batch.length > 0) {
+            this._drainingChromeReq = true;
+            c.spawn(async c2 => {
+              try {
+                for (let i = 0; i < batch.length && this.alive; i++) {
+                  await this.handleIpc(JSON.stringify(batch[i].payload), c2);
+                }
+              } finally {
+                this._drainingChromeReq = false;
+              }
+            });
+          }
         }
       });
+    }
+  }
+
+  registerChildCleanup(fn) {
+    if (typeof fn === "function" && Array.isArray(this._childCleanups)) {
+      this._childCleanups.push(fn);
     }
   }
 
@@ -169,6 +196,7 @@ export default class MatrixView extends View {
     this.alive = false;
     this.clearGlobalHints();
     try { setShared(MATRIX_BAR_KEY, null); } catch (_) {}
+    try { setShared("matrix.chrome.req", null); } catch (_) {}
     try { this.handle?.release?.(); } catch (_) {}
     try { this.textEdit?.state?.release?.(); } catch (_) {}
     try { this.quickAdd?.inputState?.release?.(); } catch (_) {}
@@ -204,18 +232,131 @@ export default class MatrixView extends View {
     this.textEdit = null;
     this.openReq = null;
     this.scopeScroll = {};
+    for (let i = 0; i < (this.cmdQueue || []).length; i++) {
+      try { this.cmdQueue[i]?.resolve?.(null); } catch (_) {}
+    }
     this.cmdQueue = [];
+    try { this._copyFlashTokens?.clear?.(); } catch (_) {}
+    this._copyFlashTokens = null;
     try { this.flagHintCache?.clear?.(); } catch (_) {}
     this.flagHintCache = null;
     this.flagHints = null;
     this.showFlagHints = false;
-    try { this.palette?.close?.(); } catch (_) {}
-    try { this.canvas?.close?.(); } catch (_) {}
-    try { this.inspector?.close?.(); } catch (_) {}
+    for (let i = 0; i < (this._childCleanups || []).length; i++) {
+      try { this._childCleanups[i](); } catch (_) {}
+    }
+    this._childCleanups = [];
+    try { this.palette?.release?.(); } catch (_) {}
+    try { this.canvas?.release?.(); } catch (_) {}
+    try { this.overlay?.release?.(); } catch (_) {}
+    try { this.inspector?.release?.(); } catch (_) {}
     this.palette = null;
     this.canvas = null;
     this.overlay = null;
     this.inspector = null;
+  }
+
+  // ---- Shared Matrix-wide host helpers (kept off nvim-editors mixin) --------
+
+  hasWorldOverlays() {
+    return (this.pinnedWires?.size > 0) || Boolean(this.textEdit?.inline);
+  }
+
+  toggleCardSection(secKey, cx) {
+    if (!this.expandedSections) this.expandedSections = new Set();
+    if (this.expandedSections.has(secKey)) {
+      this.expandedSections.delete(secKey);
+    } else {
+      if (this.expandedSections.size >= 64) {
+        const first = this.expandedSections.values().next().value;
+        if (first !== undefined) this.expandedSections.delete(first);
+      }
+      this.expandedSections.add(secKey);
+    }
+    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+  }
+
+  activePinnedWireSearch() {
+    if (!this.pinnedWires) return null;
+    for (const [wid, st] of this.pinnedWires.entries()) {
+      if (st?.searchFocused) return { wid, st };
+    }
+    return null;
+  }
+
+  isTextEditing() {
+    return Boolean(this.textEdit || this.quickAdd || this.catEdit || this.activePinnedWireSearch());
+  }
+
+  retireEditorState(st, cx = null) {
+    if (!st) return;
+    if (cx?.timer?.after) {
+      cx.timer.after(0, () => {
+        try { st.release(); } catch (_) {}
+      });
+    } else {
+      try { st.release(); } catch (_) {}
+    }
+  }
+
+  activeHerdrTabId() {
+    try {
+      const sp = (spaces() || []).find(s => s.active);
+      const tb = (sp?.tabs || []).find(t => t.active);
+      return tb?.id ? String(tb.id) : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  herdrTabExists(tabId) {
+    if (!tabId) return true;
+    try {
+      const spList = spaces() || [];
+      if (spList.length === 0) return true;
+      return spList.some(sp => (sp?.tabs || []).some(t => String(t.id) === String(tabId)));
+    } catch (_) {
+      return true;
+    }
+  }
+
+  setLiveOutTab(tab, cx) {
+    this.liveOutTab = tab;
+    this.liveOutScroll = 0;
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+  }
+
+  setInspectorScroll(scrollKey, val, cx) {
+    if (scrollKey === "stdin") this.stdinScroll = val;
+    else if (scrollKey === "stderr") this.stderrScroll = val;
+    else this.liveOutScroll = val;
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+  }
+
+  toggleInspOutWrap(cx) {
+    this.inspOutWrap = !this.inspOutWrap;
+    try { if (this.inspector) cx.notify(this.inspector); } catch (_) {}
+  }
+
+  setInspOutCopiedAt(stamp) {
+    this.inspOutCopiedAt = stamp;
+  }
+
+  setHoveredScrollbar(sbKey, entering, cx) {
+    const next = entering ? sbKey : (this.hoveredScrollbar === sbKey ? null : this.hoveredScrollbar);
+    if (next !== this.hoveredScrollbar) {
+      this.hoveredScrollbar = next;
+      cx?.notify?.();
+    }
+  }
+
+  setPaletteScrollX(nextX, cx = null) {
+    if (this.paletteScrollX !== nextX) {
+      this.paletteScrollX = nextX;
+      if (cx) {
+        try { if (this.palette) cx.notify(this.palette); } catch (_) {}
+      }
+    }
   }
 
   setGlobalHint(id, text, key, on) {
@@ -253,6 +394,7 @@ export default class MatrixView extends View {
         if (cmd === "focus") {
           this.syncFromOpenShared(c);
           this.syncNvimTabVisibility(c);
+          this.syncRunPtyTabVisibility(c);
           // Don't steal focus away from a visible live embedded Neovim floating window!
           if (!this.hasVisibleFloatingEditor()) {
             this.focusSelf(c);
@@ -422,7 +564,9 @@ export default class MatrixView extends View {
 
   closeKeepSession(cx) {
     this.closeModal = null;
-    this.closeAllFloatingEditors(cx, true);
+    // Close floating Neovim overlays & processes synchronously BEFORE clearing MATRIX_OPEN_KEY
+    // so MatrixView teardown can never leave orphaned overlays or nvim processes behind!
+    this.closeAllFloatingEditors(null, true);
     this.stopRunPtySync();
     this.clearGlobalHints();
     this.cancelActiveTextEdit(cx, true);
@@ -441,6 +585,7 @@ export default class MatrixView extends View {
     }
     // Explicit Discard deletes the saved session BEFORE closing so re-opening starts fresh with zero race!
     cx.spawn(async c => {
+      await this.closeAllFloatingEditorsAwait(c, true);
       try {
         await exec(matrixBin(), ["cmd", "--session", sid, "--json", JSON.stringify({ op: "close_session" })]);
       } catch (_) {}
@@ -449,15 +594,30 @@ export default class MatrixView extends View {
   }
 
   finishAndClose(runNow, cx) {
-    const dirtyEd = this.firstDirtyFloatingEditor();
-    if (dirtyEd) {
-      dirtyEd.confirmClose = true;
-      this.syncNvimState();
-      this.statusMsg = { err: false, text: `Unsaved edits in ${dirtyEd.name || dirtyEd.nodeType} — save (:w) or discard first.` };
-      this.notifyAll(cx);
+    // Refresh live Neovim dirty state asynchronously before finishing (matches requestClose)
+    if (this.hasActiveFloatingEditor()) {
+      cx.spawn(async c => {
+        for (const ed of [...(this.nvimEditors?.values() || [])]) {
+          if (ed.closed) continue;
+          const isDirty = await this.refreshNvimDirtyStateAwait(ed);
+          if (isDirty) {
+            ed.confirmClose = true;
+            this.syncNvimState();
+            this.statusMsg = { err: false, text: `Unsaved edits in ${ed.name || ed.nodeType} — save (:w) or discard first.` };
+            this.notifyAll(c);
+            return;
+          }
+        }
+        if (!this.alive) return;
+        await this.finishAndCloseConfirmedAwait(runNow, c);
+      });
       return;
     }
+    this.finishAndCloseConfirmed(runNow, cx);
+  }
 
+  async finishAndCloseConfirmedAwait(runNow, cx) {
+    if (!this.alive) return;
     const req = this.openReq || shared(MATRIX_OPEN_KEY);
     const bash = (this.graph?.bash || "").trim();
 
@@ -472,10 +632,34 @@ export default class MatrixView extends View {
     }
 
     this.closeModal = null;
-    this.closeAllFloatingEditors(cx, true);
+    await this.closeAllFloatingEditorsAwait(cx, true);
     this.stopRunPtySync();
     this.clearGlobalHints();
+    this.emitFinishAndClose(req, bash, runNow, cx);
+  }
 
+  finishAndCloseConfirmed(runNow, cx) {
+    const req = this.openReq || shared(MATRIX_OPEN_KEY);
+    const bash = (this.graph?.bash || "").trim();
+
+    if (runNow && this.graph?.guard_rail?.mutating_nodes?.length && !this.guardConfirm) {
+      this.guardConfirm = true;
+      this.statusMsg = {
+        err: false,
+        text: `Modifies files (${this.graph.guard_rail.mutating_nodes.join(", ")}). Press ^Enter again to run.`,
+      };
+      this.notifyAll(cx);
+      return;
+    }
+
+    this.closeModal = null;
+    this.closeAllFloatingEditors(null, true);
+    this.stopRunPtySync();
+    this.clearGlobalHints();
+    this.emitFinishAndClose(req, bash, runNow, cx);
+  }
+
+  emitFinishAndClose(req, bash, runNow, cx) {
     if (req?.mode === "container") {
       try {
         setShared(MATRIX_DONE_KEY, {
@@ -1296,9 +1480,13 @@ export default class MatrixView extends View {
       .on_size_change((sz, cx) => {
         if (sz?.width && sz?.height) {
           const z = uiZoom();
-          this.canvasSize = { w: sz.width / z, h: sz.height / z };
-          try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-          try { if (this.overlay) cx.notify(this.overlay); } catch (_) {}
+          const nw = sz.width / z;
+          const nh = sz.height / z;
+          if (Math.abs(nw - this.canvasSize.w) > 0.5 || Math.abs(nh - this.canvasSize.h) > 0.5) {
+            this.canvasSize = { w: nw, h: nh };
+            try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
+            try { if (this.overlay) cx.notify(this.overlay); } catch (_) {}
+          }
         }
       })
       .on_mouse_move((ev, cx) => this.onStageHoverMove(ev, cx))
@@ -1695,11 +1883,11 @@ export default class MatrixView extends View {
           this.clearOrBlurPinnedWireSearch(activeSearch.wid, cx);
         } else if (this.textEdit) {
           this.cancelActiveTextEdit(cx);
-        } else if (this.hasActiveFloatingEditor()) {
+        } else if (this.hasVisibleFloatingEditor()) {
           // Route through dirty-aware close rather than silently force-killing `:qa!`!
           cx.spawn(async c => {
             const topEd = this.resolveNvimEditor(null);
-            if (topEd) await this.requestCloseNvimEditorAwait(c, topEd.editorId);
+            if (topEd && !topEd.hiddenByTab) await this.requestCloseNvimEditorAwait(c, topEd.editorId);
           });
         } else if (this.graph?.subgrid) {
           this.exitSubGrid(null, cx);

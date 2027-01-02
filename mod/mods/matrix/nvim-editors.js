@@ -1,14 +1,10 @@
 // Multi-instance embedded Neovim floating editor lifecycle, tab scoping, and explicit-save polling.
-import { shared, setShared, exec, hc, openOverlay, closeOverlay, terminals, home, spaces, readTextFile } from "herdr";
+import { shared, setShared, exec, hc, openOverlay, closeOverlay, terminals, home, readTextFile } from "herdr";
 import { MATRIX_OPEN_KEY, MATRIX_NVIM_STATE_KEY, familyColor, clamp, safeJson } from "./theme.js";
 
 const MAX_NVIM_EDITORS = 4;
 
 export const nvimEditorMethods = {
-  hasWorldOverlays() {
-    return (this.pinnedWires?.size > 0) || Boolean(this.textEdit?.inline);
-  },
-
   hasActiveFloatingEditor() {
     if (!this.nvimEditors || this.nvimEditors.size === 0) return false;
     for (const ed of this.nvimEditors.values()) {
@@ -64,20 +60,6 @@ export const nvimEditorMethods = {
     return 0;
   },
 
-  toggleCardSection(secKey, cx) {
-    if (!this.expandedSections) this.expandedSections = new Set();
-    if (this.expandedSections.has(secKey)) {
-      this.expandedSections.delete(secKey);
-    } else {
-      if (this.expandedSections.size >= 64) {
-        const first = this.expandedSections.values().next().value;
-        if (first !== undefined) this.expandedSections.delete(first);
-      }
-      this.expandedSections.add(secKey);
-    }
-    try { if (this.canvas) cx.notify(this.canvas); } catch (_) {}
-  },
-
   openFloatingEditorForPaletteNode(palNode, cx) {
     if (!palNode) return;
     const liveMatch = (this.graph?.nodes || []).find(n => n.node_type === palNode.node_type);
@@ -97,29 +79,6 @@ export const nvimEditorMethods = {
     }, { tab: "bash" }, cx);
   },
 
-  activePinnedWireSearch() {
-    if (!this.pinnedWires) return null;
-    for (const [wid, st] of this.pinnedWires.entries()) {
-      if (st?.searchFocused) return { wid, st };
-    }
-    return null;
-  },
-
-  isTextEditing() {
-    return Boolean(this.textEdit || this.quickAdd || this.catEdit || this.activePinnedWireSearch());
-  },
-
-  retireEditorState(st, cx = null) {
-    if (!st) return;
-    if (cx?.timer?.after) {
-      cx.timer.after(0, () => {
-        try { st.release(); } catch (_) {}
-      });
-    } else {
-      try { st.release(); } catch (_) {}
-    }
-  },
-
   pickUniqueNewNodeSlug() {
     const used = new Set();
     for (const cat of (this.graph?.palette || [])) {
@@ -133,16 +92,6 @@ export const nvimEditorMethods = {
     return `my-node-${Date.now() % 10000}`;
   },
 
-  activeHerdrTabId() {
-    try {
-      const sp = (spaces() || []).find(s => s.active);
-      const tb = (sp?.tabs || []).find(t => t.active);
-      return tb?.id ? String(tb.id) : "";
-    } catch (_) {
-      return "";
-    }
-  },
-
   openNvimOverlayWindow(ed) {
     const isFull = Boolean(ed.fullscreen);
     const isSplit = Boolean(ed.split);
@@ -150,7 +99,7 @@ export const nvimEditorMethods = {
     const w = clamp(Math.round(Number(ed.width) || (isSplit ? 1040 : 740)), 460, 1680);
     const h = clamp(Math.round(Number(ed.height) || (isSplit ? 620 : 490)), 300, 980);
     const key = isFull
-      ? "matrix-nvim-full"
+      ? (slot === 0 ? "matrix-nvim-full" : `matrix-nvim-full-${slot}`)
       : isSplit
         ? (slot === 0 ? "matrix-nvim-split" : `matrix-nvim-split-${slot}`)
         : (slot === 0 ? "matrix-nvim-float" : `matrix-nvim-float-${slot}`);
@@ -315,7 +264,17 @@ export const nvimEditorMethods = {
         if (!existing.closed && existing.nodeType === node.node_type) {
           this.activeNvimId = existing.editorId;
           if (opts.error) existing.error = opts.error;
-          await this.switchNvimTabAwait(tab, cx, existing.editorId);
+          // Preserve split view when re-clicking Edit (`run.sh` / `node.kdl` are both already open in split)
+          if (existing.split && tab !== "help" && !opts.forceSingleTab) {
+            existing.tab = tab;
+            if (existing.hiddenByTab) {
+              existing.hiddenByTab = false;
+              try { existing.overlayId = this.openNvimOverlayWindow(existing); } catch (_) {}
+            }
+            this.syncNvimState();
+          } else {
+            await this.switchNvimTabAwait(tab, cx, existing.editorId);
+          }
           return existing;
         }
       }
@@ -358,8 +317,13 @@ export const nvimEditorMethods = {
         run_sh: draftSh,
         readme_md: draftMd,
       }, cx);
-      if (!this.alive) return null;
       const paths = view?.materialized_bundle;
+      if (!this.alive) {
+        if (isNew && paths?.dir) {
+          await this.cleanupUnsavedDraftDir({ isNew: true, everSaved: false, paths }, true);
+        }
+        return null;
+      }
       if (!paths || !paths.dir) {
         this.statusMsg = { err: true, text: "Could not materialize node bundle for Neovim" };
         this.notifyAll(cx);
@@ -392,10 +356,17 @@ export const nvimEditorMethods = {
       } catch (_) {
         hcRes = null;
       }
-      if (!this.alive) return null;
       const spawned = safeJson(hcRes?.stdout);
       const tid = spawned?.address ? String(spawned.address) : null;
+      if (!this.alive) {
+        if (tid) { try { await hc(["kill", tid]); } catch (_) {} }
+        try { await exec("rm", ["-f", sock, stateFile], { timeout: 400 }); } catch (_) {}
+        if (isNew) await this.cleanupUnsavedDraftDir({ isNew: true, everSaved: false, paths }, true);
+        return null;
+      }
       if (!tid) {
+        try { await exec("rm", ["-f", sock, stateFile], { timeout: 400 }); } catch (_) {}
+        if (isNew) await this.cleanupUnsavedDraftDir({ isNew: true, everSaved: false, paths }, true);
         this.statusMsg = { err: true, text: "Failed to launch embedded Neovim (is nvim installed?)" };
         this.notifyAll(cx);
         return null;
@@ -448,7 +419,7 @@ export const nvimEditorMethods = {
 
   async switchNvimTabAwait(tab, cx, editorId = null) {
     const ed = this.resolveNvimEditor(editorId);
-    if (!ed || ed.closed) return;
+    if (!ed || ed.closed || ed.isTogglingFullscreen) return;
     this.activeNvimId = ed.editorId;
     const nextTab = tab === "kdl" ? "kdl" : tab === "help" ? "help" : "bash";
     const targetFile = nextTab === "kdl"
@@ -520,11 +491,14 @@ export const nvimEditorMethods = {
 
   async resizeNvimOverlayAwait(width, height, done, cx, editorId = null, reset = false) {
     const ed = this.resolveNvimEditor(editorId);
-    if (!ed || ed.closed || ed.hiddenByTab || !Number.isFinite(width) || !Number.isFinite(height)) return;
+    if (!ed || ed.closed || ed.hiddenByTab || ed.isTogglingFullscreen || !Number.isFinite(width) || !Number.isFinite(height)) return;
     this.activeNvimId = ed.editorId;
     const nextW = clamp(Math.round(width), 460, 1680);
     const nextH = clamp(Math.round(height), 300, 980);
-    if (nextW === ed.width && nextH === ed.height && !done && !reset) return;
+    if (nextW === ed.width && nextH === ed.height && !ed.fullscreen) {
+      if (reset) ed.userResized = false;
+      return;
+    }
     ed.width = nextW;
     ed.height = nextH;
     ed.fullscreen = false;
@@ -554,19 +528,7 @@ export const nvimEditorMethods = {
     });
   },
 
-  herdrTabExists(tabId) {
-    if (!tabId) return true;
-    try {
-      const spList = spaces() || [];
-      if (spList.length === 0) return true;
-      return spList.some(sp => (sp?.tabs || []).some(t => String(t.id) === String(tabId)));
-    } catch (_) {
-      return true;
-    }
-  },
-
   syncNvimTabVisibility(cx = null) {
-    this.syncRunPtyTabVisibility();
     if (!this.nvimEditors || this.nvimEditors.size === 0) return;
     const curTab = this.activeHerdrTabId();
     const mOpen = shared(MATRIX_OPEN_KEY);
@@ -674,9 +636,16 @@ export const nvimEditorMethods = {
     const targetId = typeof opts === "object" ? (opts.editorId || null) : null;
     const ed = this.resolveNvimEditor(targetId);
     if (!ed || ed.closed) return;
+    // Mark `everSaved` synchronously BEFORE any await so concurrent poll loops can never delete a saved new-node folder!
+    if (save) ed.everSaved = true;
     ed.closed = true;
     this.nvimEditors?.delete(ed.editorId);
     if (this.activeNvimId === ed.editorId) this.activeNvimId = null;
+    if (!save && ed.overlayId) {
+      const ov = ed.overlayId;
+      ed.overlayId = null;
+      try { closeOverlay(ov); } catch (_) {}
+    }
     this.syncNvimState();
 
     // Explicit-save-only: ONLY write (`:wa`) when user explicitly chose "Save & Close"!
@@ -685,7 +654,11 @@ export const nvimEditorMethods = {
       await exec("nvim", ["--server", ed.sock, "--remote-send", quitCmd], { timeout: 900 });
     } catch (_) {}
     if (cx?.sleep) await cx.sleep(save ? 140 : 80);
-    try { if (ed.overlayId) closeOverlay(ed.overlayId); } catch (_) {}
+    if (ed.overlayId) {
+      const ov = ed.overlayId;
+      ed.overlayId = null;
+      try { closeOverlay(ov); } catch (_) {}
+    }
     try { await hc(["kill", ed.tid]); } catch (_) {}
     try { await exec("rm", ["-f", ed.sock, ed.stateFile || ""], { timeout: 500 }); } catch (_) {}
 
@@ -714,11 +687,7 @@ export const nvimEditorMethods = {
         while (this.alive && this.nvimEditors?.get(ed.editorId) === ed && !ed.closed) {
           ticks += 1;
 
-          // 1. Tab-scoped visibility across all open editors
-          this.syncNvimTabVisibility(c);
-          if (!this.alive || this.nvimEditors?.get(ed.editorId) !== ed || ed.closed) break;
-
-          // 2. Check if user exited Neovim directly via `:q` / `:wq`
+          // 1. Check if user exited Neovim directly via `:q` / `:wq`
           if (!ed.isTogglingFullscreen) {
             const liveTerms = terminals() || [];
             const inTerms = liveTerms.some(t => (t.id === ed.tid || t.address === ed.tid) && t.state !== "exited");
@@ -744,6 +713,7 @@ export const nvimEditorMethods = {
                 } else {
                   // Final state-file check BEFORE deleting a new-node draft (prevents :w + fast :q race!)
                   const finalSt = await this.readNvimStateFileAwait(ed);
+                  if (!this.alive || this.nvimEditors?.get(ed.editorId) !== ed || ed.closed) break;
                   if (finalSt && finalSt.saveSeq > 0) ed.everSaved = true;
                   ed.closed = true;
                   this.nvimEditors?.delete(ed.editorId);

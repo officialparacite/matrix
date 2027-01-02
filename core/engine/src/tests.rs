@@ -9,30 +9,14 @@ use std::process::Command;
 fn make_sess(cmd: &str, collapsed: bool) -> (SessionData, NodeRegistry) {
     let reg = NodeRegistry::load(None);
     let graph = parse_bash_to_graph(cmd, &reg, collapsed).expect("parse");
-    let sess = SessionData {
-        session_id: "test".into(),
-        mode: SessionMode::Block,
-        title: "test".into(),
-        cwd: "/tmp".into(),
-        orig_cwd: String::new(),
-        origin_cmd: None,
-        file: None,
-        spool_path: None,
-        edited_stage: false,
-        pinned_node_id: None,
-        rev: 1,
-        data_rev: 1,
+    let mut sess = SessionData::new(
+        "test".into(),
+        SessionMode::Block,
+        "test".into(),
+        "/tmp".into(),
         graph,
-        undo: Vec::new(),
-        redo: Vec::new(),
-        undo_pins: Vec::new(),
-        redo_pins: Vec::new(),
-        scratch: None,
-        last_run: None,
-        subgrid_stack: Vec::new(),
-        debug: None,
-        view_cache: None,
-    };
+    );
+    sess.orig_cwd = String::new();
     (sess, reg)
 }
 
@@ -87,8 +71,6 @@ fn clean_slate_single_name_kdl_palette_and_even_sizes() {
 
     let grep_n = view.nodes.iter().find(|n| n.node_type == "grep").unwrap();
     assert!(grep_n.layout.len() >= 3, "expected KDL layout rows: {:?}", grep_n.layout);
-    // Canvas NodeView omits redundant source copies; PaletteNodeView carries canonical source!
-    assert!(grep_n.kdl_source.is_empty());
     let grep_pal = view
         .palette
         .iter()
@@ -2082,5 +2064,171 @@ out "stderr" kind="stderr"
     assert_eq!(String::from_utf8_lossy(&hout.stdout), "hello\n");
 
     esess.clear_debug();
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn post_refactor_audit_regression_tests() {
+    let _cfg = TestConfigGuard::new("post_refactor_audit");
+    let tmp = format!("/tmp/matrix-post-audit-{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // R-C1: Strict fail-closed `is_safe_pure_bash` rejects every exploit class while allowing clean reads
+    for unsafe_cmd in [
+        "echo $'\\'' ; touch /tmp/x # '",
+        "echo ok # '\necho pwn > /tmp/x",
+        "((echo hi > /tmp/x) )",
+        "r\\\nm -f /tmp/x",
+        "x=rm; $x /tmp/x",
+        "/bin/r? /tmp/x",
+        "r{m,m} /tmp/x",
+        "PATH=/tmp:$PATH ls",
+        "LD_PRELOAD=/tmp/x.so ls",
+        "echo \"${x@P}\"",
+        "printf -v a[0] 1",
+        "cat <<EOF\nhi\nEOF",
+        "git -c core.fsmonitor='touch /tmp/x' status",
+        "git log --output=/tmp/x",
+        "git branch new-branch",
+        "git reflog expire --all",
+        "sed -ni 'p' foo",
+        "sed '1e id' foo",
+        "sed '1w /tmp/x' foo",
+        "sed 's/a/b/e' foo",
+        "awk 'BEGIN { system (\"id\") }'",
+        "gawk -i inplace '{print}' foo",
+        "sort -o /tmp/x foo",
+        "rg --pre sh pattern",
+        "fd -x rm",
+        "trap 'rm -rf /tmp/x' EXIT",
+        "/usr/bin/time rm /tmp/x",
+    ] {
+        assert!(
+            !crate::preview::is_safe_pure_bash(unsafe_cmd),
+            "MUST REJECT unsafe command: {unsafe_cmd}"
+        );
+    }
+    for safe_cmd in [
+        "cat *.log | grep -i error | wc -l",
+        "LC_ALL=C sort -u | head -n 20",
+        "git status -sb",
+        "git branch -a",
+        "git log -n 5 --oneline",
+        "sed -n '1,10p'",
+        "awk '{print $1, $2}'",
+        "rg -n ERROR 2>/dev/null",
+        "set -euo pipefail\ngrep -i \"${pattern}\"",
+    ] {
+        assert!(
+            crate::preview::is_safe_pure_bash(safe_cmd),
+            "MUST ALLOW safe read-only command: {safe_cmd}"
+        );
+    }
+
+    // R-C2: `min > max` in node.kdl rejected by validator instead of panicking in clamp
+    let bad_minmax = "node \"bad-mm\" family=\"yours\" effect=\"pure\" {\n  layout { row { number \"n\" default=5 min=100 max=10 } }\n}\n";
+    assert!(crate::nodes::parse_and_validate_spec(bad_minmax).is_err());
+
+    // R-C3: Piped heredoc stays intact as lossless script node (never emits broken `EOF | grep`)
+    let reg = NodeRegistry::load(None);
+    let piped_hdoc = "cat <<'EOF' | grep h\nhello\nEOF\n";
+    let g_hd = parse_bash_to_graph(piped_hdoc, &reg, false).expect("parse piped heredoc");
+    assert_eq!(g_hd.nodes.len(), 1);
+    assert_eq!(g_hd.nodes[0].node_type, "script");
+    let mut g_hd_dirty = g_hd.clone();
+    g_hd_dirty.dirty_topology = true;
+    let hd_out = Command::new("bash").arg("-c").arg(g_hd_dirty.emit_bash(&reg)).output().unwrap();
+    assert_eq!(String::from_utf8_lossy(&hd_out.stdout).trim(), "hello");
+
+    // R-H2: Trailing `# comments` are NOT swallowed into command spans (Law 1 + pipelines intact)
+    let (mut csess, mut creg) = make_sess("cat a.log # keep comment", false);
+    let cid = csess.graph.nodes[0].id;
+    let mut probs = Vec::new();
+    apply_in_memory(
+        &mut csess,
+        &mut creg,
+        MatrixCommand::SetField { node_id: cid, field: "paths".into(), value: Value::String("b.log".into()) },
+        &mut probs,
+    )
+    .unwrap();
+    assert_eq!(csess.graph.emit_bash(&creg), "cat b.log # keep comment");
+
+    // R-H1: Quoted literal globs stay literal, single path with spaces preserved, 2nd dash arg inserts `--`
+    let mut cf = reg.default_fields("cat");
+    cf.insert("paths".into(), Value::String("'*.log'".into()));
+    assert_eq!(reg.render_bash("cat", &cf, &std::collections::HashMap::new()), "cat '*.log'");
+    cf.insert("paths".into(), Value::String("a.log -n".into()));
+    assert_eq!(reg.render_bash("cat", &cf, &std::collections::HashMap::new()), "cat -- a.log -n");
+    cf.insert("paths".into(), Value::String("$@".into()));
+    assert_eq!(reg.render_bash("cat", &cf, &std::collections::HashMap::new()), "cat \"$@\"");
+
+    // R-H8: Iterative glob matcher handles exponential-backtracking patterns in microseconds
+    let t0 = std::time::Instant::now();
+    let _ = crate::quoting::list_glob_matches("*a*a*a*a*a*a*a*a*b", &tmp, 10);
+    assert!(t0.elapsed().as_millis() < 200, "glob matcher must not backtrack exponentially");
+
+    // R-H10: `strip_ansi_clean` never panics on ESC + multibyte UTF-8
+    let cleaned = crate::preview::strip_ansi_clean(b"hi \x1b(\xc3\xa9 and \x1b\xc3\xa9 ok");
+    assert!(cleaned.contains("hi ") && cleaned.contains(" ok"));
+
+    // R-H14: `fold_full_bash` preserves `# comments` and multiline strings without corruption on custom cwd
+    let (mut fsess, freg) = make_sess("printf '%s\\n' \"a\nb\" # note", true);
+    fsess.cwd = tmp.clone();
+    fsess.orig_cwd = "/".into();
+    let fbash = crate::ops::fold_full_bash(&fsess, &freg);
+    let fout = Command::new("bash").arg("-c").arg(&fbash).output().unwrap();
+    assert!(fout.status.success(), "fold_full_bash failed: {fbash}");
+    assert_eq!(String::from_utf8_lossy(&fout.stdout), "a\nb\n");
+
+    // R-H15: `Connect` / `MoveWire` with invalid port never deletes existing wires
+    let (mut wsess, mut wreg) = make_sess("cat a.log | grep err", false);
+    assert_eq!(wsess.graph.wires.len(), 1);
+    let wid = wsess.graph.wires[0].id;
+    let g_id = wsess.graph.nodes[1].id;
+    apply_in_memory(
+        &mut wsess,
+        &mut wreg,
+        MatrixCommand::MoveWire { wire_id: wid, to_node: g_id, to_port: "nonexistent".into() },
+        &mut probs,
+    )
+    .unwrap();
+    assert_eq!(wsess.graph.wires.len(), 1, "invalid MoveWire must preserve existing wire");
+
+    // R-H6 & R-H16: `GetView` does not bump `rev`, and `CloseSession` removes its `.lock` file cleanly!
+    let sid = format!("audit_close_{}", std::process::id());
+    let v_open = crate::ops::dispatch_command(
+        &sid,
+        MatrixCommand::OpenSession {
+            session_id: sid.clone(),
+            mode: SessionMode::Scratch,
+            cwd: tmp.clone(),
+            cmd: Some("cat a.log".into()),
+            file: None,
+            spool_path: None,
+            edited_stage: false,
+            start_collapsed: false,
+            resume: false,
+            block_id: None,
+            stage: 0,
+            exit_code: None,
+            total_lines: None,
+        },
+    )
+    .unwrap();
+    let v_get = crate::ops::dispatch_command(&sid, MatrixCommand::GetView).unwrap();
+    assert_eq!(v_get.rev, v_open.rev, "GetView must stay strictly read-only");
+    let _ = crate::ops::dispatch_command(&sid, MatrixCommand::CloseSession).unwrap();
+    let lock_p = crate::session::sessions_dir().join(format!(".{}.lock", crate::quoting::sanitize_session_stem(&sid)));
+    assert!(!lock_p.exists(), "CloseSession must unlink its .lock file cleanly");
+
+    // Exit wildcard `"*"` and hyphen range `"2-255"` work at runtime
+    let exit_kdl = "node \"ex-test\" family=\"yours\" effect=\"pure\" {\n  exit 0 means=\"ok\" failed=#false\n  exit \"2-10\" means=\"warn\" failed=#false\n  exit \"*\" means=\"fallback\" failed=#true\n  layout { preview lines=1 }\n}\n";
+    let ex_spec = crate::nodes::parse_and_validate_spec(exit_kdl).unwrap();
+    assert_eq!(ex_spec.exit_meaning(5), "warn");
+    assert!(!ex_spec.is_exit_failed(5));
+    assert_eq!(ex_spec.exit_meaning(42), "fallback");
+    assert!(ex_spec.is_exit_failed(42));
+
     let _ = std::fs::remove_dir_all(&tmp);
 }
