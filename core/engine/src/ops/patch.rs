@@ -1142,6 +1142,9 @@ pub(super) fn apply_patch_cmd(
             if existing.node_type == "container" {
                 return Ok(());
             }
+            if existing.node_type == "block" && field == "spool_path" {
+                return Err("spool_path is managed by the runtime and cannot be edited".into());
+            }
             if existing.fields.get(&field) == Some(&value) {
                 return Ok(());
             }
@@ -1163,6 +1166,9 @@ pub(super) fn apply_patch_cmd(
             };
             if existing.node_type == "container" || fields.is_empty() {
                 return Ok(());
+            }
+            if existing.node_type == "block" && fields.contains_key("spool_path") {
+                return Err("spool_path is managed by the runtime and cannot be edited".into());
             }
             let any_diff = fields.iter().any(|(k, v)| existing.fields.get(k) != Some(v));
             if !any_diff {

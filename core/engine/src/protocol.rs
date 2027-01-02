@@ -231,6 +231,13 @@ pub enum MatrixCommand {
         #[serde(default)]
         force: bool,
     },
+    /// DAW per-node audition: cooks stale/uncooked upstream ancestors (reusing fresh caches)
+    /// and executes `node_id` itself (even if unrouted or already fresh).
+    RunNode {
+        node_id: u32,
+        #[serde(default)]
+        force: bool,
+    },
     SplitScript {
         node_id: u32,
     },
@@ -514,6 +521,8 @@ pub struct NodeView {
     pub gated: bool,
     #[serde(default)]
     pub breakpoint: bool,
+    #[serde(default)]
+    pub cache_state: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug_state: Option<String>,
     #[serde(default)]
@@ -836,6 +845,10 @@ pub struct GraphView {
     pub has_interactive: bool,
     #[serde(default)]
     pub has_breakpoints: bool,
+    #[serde(default)]
+    pub stale_count: usize,
+    #[serde(default)]
+    pub cached_count: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub debug: Option<DebugView>,
     #[serde(skip_serializing_if = "Option::is_none")]

@@ -302,7 +302,7 @@ impl GraphState {
             let is_sink = n.node_type == "out"
                 || (!n.bypassed
                     && !matches!(n.node_type.as_str(), "in" | "container" | "tap")
-                    && crate::preview::is_node_risky(n, reg));
+                    && crate::preview::is_active_sink(n, reg));
             if is_sink && routed.insert(n.id) {
                 queue.push_back(n.id);
             }

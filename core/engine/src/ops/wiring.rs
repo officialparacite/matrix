@@ -347,44 +347,6 @@ pub(super) fn cleanup_removed_node_refs(sess: &mut SessionData, removed: &[u32],
     sess.graph.dirty_nodes.retain(|id| !removed.contains(id));
 }
 
-pub(super) fn collect_risky_nodes_in_graph(graph: &GraphState, reg: &NodeRegistry, out: &mut Vec<String>) {
-    let active_set = graph.gate_node_id.map(|gid| graph.ancestors_of(gid));
-    let routed_set = graph.active_routed_nodes(reg);
-    for n in &graph.nodes {
-        if n.bypassed {
-            continue;
-        }
-        if let Some(ref set) = active_set {
-            if !set.contains(&n.id) {
-                continue;
-            }
-        }
-        if let Some(ref rset) = routed_set {
-            if !rset.contains(&n.id) {
-                continue;
-            }
-        }
-        if crate::preview::is_node_risky(n, reg) {
-            let name = reg
-                .get(&n.node_type)
-                .map(|r| r.spec.name.clone())
-                .unwrap_or_else(|| n.node_type.clone());
-            if !out.contains(&name) {
-                out.push(name);
-            }
-        }
-    }
-}
-
-pub(super) fn collect_risky_nodes_in_session(sess: &SessionData, reg: &NodeRegistry) -> Vec<String> {
-    let mut risky = Vec::new();
-    collect_risky_nodes_in_graph(&sess.graph, reg, &mut risky);
-    for frame in &sess.subgrid_stack {
-        collect_risky_nodes_in_graph(&frame.parent_graph, reg, &mut risky);
-    }
-    risky
-}
-
 #[allow(clippy::too_many_arguments)]
 pub(super) fn rewire_port_insertion(
     graph: &mut GraphState,

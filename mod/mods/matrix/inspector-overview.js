@@ -321,11 +321,14 @@ export const inspectorOverviewMethods = {
       monScope = monitorNode ? (scopes[monitorNode.id] || scopes[String(monitorNode.id)]) : null;
     }
 
-    // Only show `RUN OUTPUT` while it matches the current graph's `data_rev`
-    // (disconnecting `OUT` or editing any node immediately clears stale Run Output!)
+    // Keep previous cached `RUN OUTPUT` visible with an amber `STALE` badge while editing
+    // (while still clearing immediately when `OUT` is disconnected!).
+    const outDisconnected = hasOut && !anyOutWired;
+    const staleCount = Number(g?.stale_count || 0);
     const curDataRev = g?.data_rev ?? g?.rev ?? 0;
     const runDataRev = lastRun ? (lastRun.data_rev || lastRun.rev || 0) : 0;
-    const useRun = Boolean(lastRun && !gateNode && runDataRev >= curDataRev);
+    const useRun = Boolean(lastRun && !gateNode && !outDisconnected && (runDataRev >= curDataRev || staleCount > 0));
+    const runIsStale = Boolean(useRun && (runDataRev < curDataRev || staleCount > 0));
     const effects = g?.effects || [];
     const hasDiff = Boolean(lastRun && (lastRun.diff_lines || []).length > 0);
     const rawOutTab = h.liveOutTab || "output";
@@ -353,7 +356,7 @@ export const inspectorOverviewMethods = {
       .rounded(9)
       .bg(CARD_BG)
       .border(1)
-      .border_color(activeErr ? alpha(RED, 0.55) : hasLiveOutput ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
+      .border_color(activeErr ? alpha(RED, 0.55) : runIsStale ? alpha(AMBER, 0.65) : hasLiveOutput ? alpha(CYAN, 0.45) : BORDER_SUBTLE)
       .gap(7)
       .child(
         h_flex()
@@ -367,11 +370,48 @@ export const inspectorOverviewMethods = {
               .overflow_hidden()
               .items_center()
               .gap(6)
-              .child(div().w(8).h(8).flex_none().rounded_full().bg(activeErr ? RED : hasLiveOutput ? GREEN : DIM))
-              .child(div().flex_none().text_size(12.5).font_weight(700).text_color(CYAN).child(useRun ? "RUN OUTPUT" : "LIVE OUTPUT"))
+              .child(div().w(8).h(8).flex_none().rounded_full().bg(activeErr ? RED : runIsStale ? AMBER : hasLiveOutput ? GREEN : DIM))
+              .child(div().flex_none().text_size(12.5).font_weight(700).text_color(runIsStale ? AMBER : CYAN).child(useRun ? "RUN OUTPUT" : "OUTPUT"))
+              .when(runIsStale, el =>
+                el.child(
+                  div()
+                    .flex_none()
+                    .px(5)
+                    .py(1)
+                    .rounded(4)
+                    .bg(alpha(AMBER, 0.22))
+                    .border(1)
+                    .border_color(AMBER)
+                    .text_size(9.5)
+                    .font_weight(700)
+                    .text_color(AMBER)
+                    .child("STALE")
+                )
+              )
               .when(!useRun && Boolean(monitorNode), el =>
                 el.child(div().flex_1().min_w(0).truncate().text_size(11.5).text_color(MUTED).child(`(${safeText(monitorNode.name)})`))
               )
+          )
+          .when(runIsStale, el =>
+            el.child(
+              div()
+                .id("mx-insp-update-stale")
+                .flex_none()
+                .px(7)
+                .py(2)
+                .rounded(4)
+                .bg(alpha(AMBER, 0.22))
+                .border(1)
+                .border_color(AMBER)
+                .text_size(10.5)
+                .font_weight(700)
+                .text_color(WHITE)
+                .cursor_pointer()
+                .on_mouse_down("left", (_e, cx) => {
+                  h.runInMatrix(cx);
+                })
+                .child("▶ Update")
+            )
           )
       );
 
@@ -579,7 +619,7 @@ export const inspectorOverviewMethods = {
           .border(1)
           .border_color(ORANGE)
           .gap(5)
-          .child(div().text_size(13).font_weight(700).text_color(ORANGE).child("Writes disk — preview paused"))
+          .child(div().text_size(13).font_weight(700).text_color(ORANGE).child("Writes disk — requires confirmation"))
           .child(div().text_size(12.5).text_color(FG).child(`Mutating: ${safeText(guard.mutating_nodes.join(", "))}`))
       );
     }

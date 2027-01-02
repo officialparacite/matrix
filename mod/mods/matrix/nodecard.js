@@ -131,12 +131,14 @@ export function renderUnifiedNodeCard({
   const isSoloed = isCanvas && Boolean(node.gated);
   const hasBreakpoint = isCanvas && Boolean(node.breakpoint);
   const debugState = isCanvas ? (node.debug_state || null) : null;
+  const cacheState = isCanvas ? (node.cache_state || "idle") : "idle";
   const canBreakpoint = isCanvas && !isStartNode && !isOutNode && !isContainerNode && !isTapNode;
   const needsTrigger = isCanvas && Boolean(node.needs_trigger);
   const missingBins = Array.isArray(node.missing_bins) ? node.missing_bins : [];
   const hasMissingBin = missingBins.length > 0;
   const lifecycle = scope?.lifecycle || (isBypassed ? "muted" : "idle");
   const isGated = isCanvas && !isBypassed && !isSoloed && lifecycle === "gated";
+  const isStale = isCanvas && !isBypassed && !isGated && cacheState === "stale";
   const hasError = isCanvas && !isBypassed && !isGated && (
     Boolean(node.has_error)
     || lifecycle === "done_err"
@@ -214,8 +216,10 @@ export function renderUnifiedNodeCard({
       headerRight.child(pillBadge("⊘ gated", alpha(AMBER, 0.85), alpha(AMBER, 0.35), alpha(AMBER, 0.12), tagFs, z, false));
     } else if (isBypassed) {
       headerRight.child(pillBadge("muted", MUTE_GRAY, MUTE_BORDER, alpha(MUTE_GRAY, 0.16), tagFs, z, false));
+    } else if (isStale) {
+      headerRight.child(pillBadge("STALE", AMBER, AMBER, alpha(AMBER, 0.24), tagFs, z, true));
     } else if (needsTrigger) {
-      headerRight.child(pillBadge("⚡ Run", AMBER, AMBER, alpha(AMBER, 0.22), tagFs, z, true));
+      headerRight.child(pillBadge("⚡ Play", AMBER, AMBER, alpha(AMBER, 0.22), tagFs, z, true));
     } else if (node.node_type === "block") {
       const isPinned = node.source_mode === "pinned" && node.has_spool;
       const col = isPinned ? AMBER : CYAN;
@@ -291,6 +295,28 @@ export function renderUnifiedNodeCard({
       );
     }
     const showHoverTools = isNodeHovered || selected;
+    if (!isStartNode && !isOutNode && !isContainerNode && !isBypassed && z >= 0.42 && (showHoverTools || isStale)) {
+      const runCol = isStale ? AMBER : GREEN;
+      headerRight.child(
+        div()
+          .id(`mx-card-run-${node.id}`)
+          .px(Math.max(2, 5.5 * z))
+          .py(Math.max(0.5, 1.5 * z))
+          .rounded(Math.max(1.5, 4 * z))
+          .bg(alpha(runCol, isStale ? 0.26 : 0.16))
+          .border(Math.max(0.5, 1 * z))
+          .border_color(alpha(runCol, isStale ? 0.9 : 0.65))
+          .text_size(tagFs)
+          .font_weight(700)
+          .text_color(isStale ? WHITE : runCol)
+          .cursor_pointer()
+          .on_mouse_down("left", (_ev, cx) => {
+            cx.stop_propagation();
+            h.runNode(node.id, cx);
+          })
+          .child("▶")
+      );
+    }
     if (!isStartNode && !isOutNode && !isContainerNode && z >= 0.42) {
       const edOpen = Boolean(h.isNvimEditorOpenForNode?.(node.id));
       if (showHoverTools || edOpen) {
@@ -556,19 +582,21 @@ export function renderUnifiedNodeCard({
       ? MUTE_ACCENT
       : isGated
         ? alpha(AMBER, 0.55)
-        : scope?.pinned
-          ? CYAN
-          : needsTrigger
-            ? AMBER
-            : node.effect === "changes"
-              ? ORANGE
-              : hasErr
-                ? RED
-                : hasWarning
-                  ? AMBER
-                  : lifecycle === "done_ok" || scope?.exit_code === 0
-                    ? GREEN
-                    : DIM;
+        : isStale
+          ? AMBER
+          : scope?.pinned
+            ? CYAN
+            : needsTrigger
+              ? AMBER
+              : node.effect === "changes"
+                ? ORANGE
+                : hasErr
+                  ? RED
+                  : hasWarning
+                    ? AMBER
+                    : lifecycle === "done_ok" || scope?.exit_code === 0
+                      ? GREEN
+                      : DIM;
   const msText = isCanvas && !isBypassed && !isGated && scope?.duration_ms != null ? `${scope.duration_ms}ms` : "";
   const statusText = !isCanvas
     ? (node.bash || node.summary || node.node_type)
@@ -576,26 +604,30 @@ export function renderUnifiedNodeCard({
       ? "muted · pass-through"
       : isGated
         ? `⊘ ${scope?.status_text || "gated"}`
-        : needsTrigger
-          ? "Press Run to execute"
-          : (scope?.status_text || node.badge || truncate(node.bash, 30));
+        : isStale
+          ? `stale · ${scope?.out_lines != null ? `${scope.out_lines} ln` : (scope?.status_text || "cached")}`
+          : needsTrigger
+            ? "Press Play"
+            : (scope?.status_text || node.badge || truncate(node.bash, 30));
   const statusCol = !isCanvas
     ? DIM
     : isBypassed
       ? "#5c6862"
       : isGated
         ? alpha(AMBER, 0.72)
-        : hasErr
-          ? RED
-          : hasWarning
-            ? AMBER
-            : needsTrigger
+        : isStale
+          ? AMBER
+          : hasErr
+            ? RED
+            : hasWarning
               ? AMBER
-              : node.effect === "changes"
-                ? ORANGE
-                : lifecycle === "done_ok" || scope?.out_lines > 0
-                  ? GREEN
-                  : DIM;
+              : needsTrigger
+                ? AMBER
+                : node.effect === "changes"
+                  ? ORANGE
+                  : lifecycle === "done_ok" || scope?.out_lines > 0
+                    ? GREEN
+                    : DIM;
   const ledSz = Math.max(3, Math.round(7 * z));
 
   const footer = h_flex()
@@ -686,8 +718,10 @@ export function renderUnifiedNodeCard({
                     ? alpha(WHITE, 0.9)
                     : hasError
                       ? alpha(RED, 0.85)
-                      : hasWarning || hasMissingBin
-                        ? alpha(AMBER, 0.72)
+                      : isStale
+                        ? alpha(AMBER, 0.74)
+                        : hasWarning || hasMissingBin
+                          ? alpha(AMBER, 0.72)
                         : isNodeHovered
                           ? alpha(famCol, 0.75)
                           : isBypassed
@@ -1464,12 +1498,13 @@ function renderLayoutItem(item, ctx, key) {
         .text_size(microFs)
         .text_color(DIM)
         .truncate()
-        .child(`▸ live preview (${maxLines} ln)`);
+        .child(`▸ cached output (${maxLines} ln)`);
     }
     const errLines = scope?.stderr_head || [];
     const outLines = scope?.out_head || [];
     if (errLines.length === 0 && outLines.length === 0) return null;
     const isErr = errLines.length > 0;
+    const isStaleCard = node.cache_state === "stale";
     const srcLines = isErr ? errLines : outLines;
     const box = v_flex()
       .w_full()
@@ -1477,9 +1512,9 @@ function renderLayoutItem(item, ctx, key) {
       .py(Math.max(0.8, 2.4 * z))
       .gap(Math.max(0.5, 1.5 * z))
       .rounded(Math.max(1.5, 4.5 * z))
-      .bg(isErr ? alpha(RED, 0.12) : "#050b08")
+      .bg(isErr ? alpha(RED, 0.12) : isStaleCard ? alpha(AMBER, 0.08) : "#050b08")
       .border(bSm)
-      .border_color(isErr ? alpha(RED, 0.45) : alpha(GREEN, 0.25))
+      .border_color(isErr ? alpha(RED, 0.45) : isStaleCard ? alpha(AMBER, 0.5) : alpha(GREEN, 0.25))
       .overflow_hidden();
     for (let i = 0; i < Math.min(maxLines, srcLines.length); i++) {
       box.child(
@@ -1487,8 +1522,8 @@ function renderLayoutItem(item, ctx, key) {
           .w_full()
           .truncate()
           .text_size(microFs)
-          .text_color(isErr ? RED : GREEN)
-          .child(truncate((i === 0 ? (isErr ? "✕ " : "▸ ") : "  ") + srcLines[i], 28))
+          .text_color(isErr ? RED : isStaleCard ? AMBER : GREEN)
+          .child(truncate((i === 0 ? (isErr ? "✕ " : isStaleCard ? "◷ " : "▸ ") : "  ") + srcLines[i], 28))
       );
     }
     return box;

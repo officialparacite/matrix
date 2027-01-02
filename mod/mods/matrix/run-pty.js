@@ -85,29 +85,41 @@ export const runPtyMethods = {
       return "Stop running interactive terminal process";
     }
     if (this.runHereConfirm) {
-      return "Modifies files on disk · Click or press ^R again to confirm running in Matrix";
+      return "Modifies files on disk · Click or press ^R again to confirm";
     }
     if (this.graph?.debug?.active) {
       return this.graph.debug.paused_at_breakpoint
-        ? "Continue running past breakpoint until the next breakpoint or end"
-        : "Run remaining steps until next breakpoint or end";
+        ? "Continue past breakpoint until the next breakpoint or end"
+        : "Continue remaining nodes until next breakpoint or end";
     }
-    if (this.graph?.has_interactive) {
-      return "Run interactively inside a floating terminal window (pauses for prompts/TUIs and resumes)";
+    const staleCount = Number(this.graph?.stale_count || 0);
+    const cachedCount = Number(this.graph?.cached_count || 0);
+    if (staleCount > 0) {
+      return `Play · cook ${staleCount} stale node${staleCount === 1 ? "" : "s"} (reuses cached upstream)`;
     }
     const lr = this.graph?.last_run;
     if (lr) {
       const ok = lr.exit_code === 0;
-      const curDataRev = this.graph?.data_rev ?? this.graph?.rev ?? 0;
-      const runDataRev = lr.data_rev || lr.rev || 0;
-      const stale = runDataRev < curDataRev ? " (edited since run)" : "";
       const errCnt = (lr.stderr_lines || []).length;
       const detail = ok
         ? `exit 0 · ${lr.total_stdout_lines} lines (${lr.duration_ms}ms)`
         : `exit ${lr.exit_code}${errCnt ? ` · ${errCnt} stderr ln` : ""} (${lr.duration_ms}ms)`;
-      return `Run in Matrix · last run ${ok ? "OK" : "FAILED"}: ${detail}${stale}`;
+      return `All cached · last run ${ok ? "OK" : "FAILED"}: ${detail} · click to re-run fresh`;
     }
-    return "Run the full graph inside Matrix without closing";
+    if (cachedCount > 0) {
+      return `Play remaining uncooked nodes (${cachedCount} already cached)`;
+    }
+    return "Play graph inside Matrix and cache every stage output";
+  },
+
+  runNode(nodeId, cx, force = false) {
+    if (nodeId == null || this.runPtyLaunching || (this.runPty && !this.runPty.closed)) return;
+    if (this.textEdit) this.commitActiveTextEdit(cx, true);
+    this.runHereConfirm = false;
+    this.statusMsg = null;
+    this.dispatchCmd({ op: "run_node", node_id: Number(nodeId), force: Boolean(force) }, cx, (_view, c) => {
+      this.handlePendingInteractiveStep(c, true);
+    });
   },
 
   toggleBreakpoint(nodeId, cx) {
@@ -556,43 +568,18 @@ export const runPtyMethods = {
     this.runHereConfirm = false;
     this.statusMsg = null;
 
-    // 1. If mid-step OR active breakpoints exist, `Run` drives `DebugContinue` (pausing at breakpoints & interactive TUIs!)
-    if (this.graph?.debug?.active || this.graph?.has_breakpoints) {
-      this.dispatchCmd({ op: "debug_continue", force }, cx, (_view, c) => {
-        this.handlePendingInteractiveStep(c, true);
-        if (!this.graph?.debug?.paused_at_breakpoint && !this.graph?.debug?.pending_interactive && this.graph?.last_run) {
-          this.sel = { nodeIds: [], wireIds: [] };
-          this.inspectorOpen = true;
-          this.scrollInspectorTo(0);
-          this.liveOutScroll = 0;
-        }
-      });
-      return;
-    }
-
-    // 2. If any active routed node is `effect="interactive"` (read/fzf/gum/nvim), launch floating Interactive PTY!
-    if (this.graph?.has_interactive) {
-      const containerSpool = this.graph?.mode === "container" && this.openReq?.spoolPath
-        ? String(this.openReq.spoolPath)
-        : "";
-      this.launchRunPty({
-        cmd: this.graph?.bash || "",
-        cwd: this.graph?.cwd || ".",
-        title: this.graph?.title ? `Run · ${this.graph.title}` : "Interactive Run",
-        isStep: false,
-        nodeId: null,
-        stdinFile: containerSpool,
-        continueAfter: false,
-      }, cx);
-      return;
-    }
-
-    // 3. Fast headless execution inside Matrix
-    this.dispatchCmd({ op: "run_in_matrix", force }, cx, () => {
-      this.sel = { nodeIds: [], wireIds: [] };
-      this.inspectorOpen = true;
-      this.scrollInspectorTo(0);
-      this.liveOutScroll = 0;
+    // Unified DAW Cached Transport: handles normal runs, cached re-runs, breakpoints, AND interactive PTY handoffs!
+    const op = (this.graph?.debug?.active || this.graph?.has_breakpoints)
+      ? "debug_continue"
+      : "run_in_matrix";
+    this.dispatchCmd({ op, force }, cx, (_view, c) => {
+      this.handlePendingInteractiveStep(c, true);
+      if (!this.graph?.debug?.paused_at_breakpoint && !this.graph?.debug?.pending_interactive && this.graph?.last_run) {
+        this.sel = { nodeIds: [], wireIds: [] };
+        this.inspectorOpen = true;
+        this.scrollInspectorTo(0);
+        this.liveOutScroll = 0;
+      }
       this.setGlobalHint("mx-btn-run-here", this.runButtonHintText(), "^r", Boolean(this.runBtnHovered));
     });
   },

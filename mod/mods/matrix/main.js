@@ -1275,8 +1275,11 @@ export default class MatrixView extends View {
     const dbgActive = Boolean(dbg?.active);
     const ptyRunning = Boolean(this.runPty && !this.runPty.closed);
     const lr = g?.last_run || null;
+    const staleCount = Number(g?.stale_count || 0);
+    const cachedCount = Number(g?.cached_count || 0);
+    const showRewind = dbgActive || cachedCount > 0 || Boolean(lr);
     const curDataRev = g?.data_rev ?? g?.rev ?? 0;
-    const lrFresh = Boolean(lr && (lr.data_rev || lr.rev || 0) >= curDataRev);
+    const lrFresh = Boolean(lr && staleCount === 0 && (lr.data_rev || lr.rev || 0) >= curDataRev);
     const runOk = lrFresh ? lr.exit_code === 0 : null;
     const runCol = ptyRunning
       ? RED
@@ -1284,31 +1287,37 @@ export default class MatrixView extends View {
         ? ORANGE
         : dbg?.paused_at_breakpoint
           ? GREEN
-          : g?.has_interactive
-            ? VIOLET
-            : runOk === true
-              ? GREEN
-              : runOk === false
-                ? RED
-                : CYAN;
+          : staleCount > 0
+            ? AMBER
+            : g?.has_interactive
+              ? VIOLET
+              : runOk === true
+                ? GREEN
+                : runOk === false
+                  ? RED
+                  : CYAN;
     const runDotCol = ptyRunning
       ? RED
       : this.runHereConfirm
         ? ORANGE
         : dbg?.paused_at_breakpoint
           ? RED
-          : runOk === true
-            ? GREEN
-            : runOk === false
-              ? RED
-              : null;
+          : staleCount > 0
+            ? AMBER
+            : runOk === true
+              ? GREEN
+              : runOk === false
+                ? RED
+                : null;
     const runLabel = ptyRunning
       ? "Stop"
       : this.runHereConfirm
         ? "Confirm"
         : dbg?.paused_at_breakpoint
           ? "Continue"
-          : "Run";
+          : staleCount > 0
+            ? `Play · ${staleCount}`
+            : "Play";
     const stepLabel = dbgActive ? `${dbg.done_count}/${dbg.total_count}` : "Step";
 
     const header = h_flex()
@@ -1393,13 +1402,13 @@ export default class MatrixView extends View {
           )
       )
       .child(
-        // CENTER ZONE: Transport Bar — [ ↺ ] (left when mid-step) + [ ▶ Run / ■ Stop ] + [ ⏭ Step ]
+        // CENTER ZONE: DAW Transport Bar — [ ↺ ] (left when cached/active) + [ ▶ Play / ■ Stop ] + [ ⏭ Step ]
         h_flex()
           .id("mx-transport-bar")
           .flex_none()
           .items_center()
           .gap(6)
-          .when(dbgActive, el =>
+          .when(showRewind, el =>
             el.child(
               div()
                 .id("mx-btn-debug-reset")
@@ -1416,7 +1425,7 @@ export default class MatrixView extends View {
                 .cursor_pointer()
                 .hover(s => s.bg(alpha(AMBER, 0.18)))
                 .on_hover(entering => {
-                  this.setGlobalHint("mx-btn-debug-reset", "Reset step debugger back to start", "", entering);
+                  this.setGlobalHint("mx-btn-debug-reset", "Rewind · clear cached outputs & reset transport", "", entering);
                 })
                 .on_mouse_down("left", (_e, cx) => {
                   this.debugReset(cx);

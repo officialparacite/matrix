@@ -1,13 +1,10 @@
 //! Bounded subprocess execution, RAII process-group cleanup, spool I/O, ANSI stripping, and diffing.
-use super::{
-    build_run_result_from_bytes, RunResultMeta, MAX_HELP_BYTES, MAX_PREVIEW_BYTES,
-    MAX_SCOPE_HEAD_LINES, MAX_STDERR_BYTES, PREVIEW_TIMEOUT_MS, RUN_IN_MATRIX_TIMEOUT_MS,
-};
-use crate::protocol::{FlagHint, RunResult};
+use super::{MAX_HELP_BYTES, MAX_PREVIEW_BYTES, MAX_SCOPE_HEAD_LINES, MAX_STDERR_BYTES};
+use crate::protocol::FlagHint;
 use crate::session::sessions_dir;
 use std::collections::HashSet;
 use std::io::{Read, Write};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
@@ -381,12 +378,19 @@ pub fn suggest_cli_flags(bin: &str, subcmd: Option<&str>, query: &str) -> Vec<Fl
 }
 
 
+/// Read up to `max_bytes` from a regular non-symlink file using `O_NONBLOCK | O_NOFOLLOW`
+/// so FIFOs/pipes/symlinks can never hang or redirect spool reads.
 pub(super) fn read_bounded_file(path: &str, max_bytes: usize) -> Option<(Vec<u8>, usize)> {
     let p = Path::new(path);
-    if !p.is_file() {
+    let mut f = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NONBLOCK | libc::O_NOFOLLOW)
+        .open(p)
+        .ok()?;
+    let meta = f.metadata().ok()?;
+    if !meta.file_type().is_file() {
         return None;
     }
-    let mut f = std::fs::File::open(p).ok()?;
     let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
     let mut take = (&mut f).take((max_bytes + 1) as u64);
     let _ = take.read_to_end(&mut buf);
@@ -582,87 +586,6 @@ pub(super) fn run_bash_bounded(cmd: &str, cwd: &str, input: &[u8], timeout_ms: u
         .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." });
     let stdin_opt = if input.is_empty() { None } else { Some(input) };
     run_command_bounded(command, stdin_opt, timeout_ms, MAX_PREVIEW_BYTES, MAX_STDERR_BYTES, true)
-}
-
-pub(super) fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<BoundedExecOut, (i32, u64, String)> {
-    let mut command = Command::new("bash");
-    command
-        .arg("-c")
-        .arg(cmd)
-        .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." });
-    let stdin_opt = if input.is_empty() { None } else { Some(input) };
-    run_command_bounded(command, stdin_opt, PREVIEW_TIMEOUT_MS, MAX_PREVIEW_BYTES, MAX_STDERR_BYTES, false)
-}
-
-/// Execute the full emitted bash script directly INSIDE Matrix (without leaving Matrix!),
-/// capturing bounded stdout/stderr, exit code, timing, AND Run-to-Run Diff vs previous run.
-pub fn run_full_graph_in_matrix(
-    bash: &str,
-    cwd: &str,
-    prev: Option<&RunResult>,
-    rev: u64,
-    data_rev: u64,
-    has_out_sink: bool,
-    stdin_spool: Option<&str>,
-) -> RunResult {
-    let trimmed = bash.trim();
-    if trimmed.is_empty() {
-        return RunResult {
-            rev,
-            data_rev,
-            cmd: String::new(),
-            exit_code: 0,
-            duration_ms: 0,
-            stdout_lines: Vec::new(),
-            stderr_lines: vec![if has_out_sink {
-                "Nothing wired to OUT — wire a node into OUT to emit output.".into()
-            } else {
-                "(nothing to run — add a module first)".into()
-            }],
-            total_stdout_lines: 0,
-            total_bytes: 0,
-            diff_added: 0,
-            diff_removed: 0,
-            diff_lines: Vec::new(),
-        };
-    }
-    let stdin_bytes: Vec<u8> = stdin_spool
-        .and_then(read_bounded_spool)
-        .map(|(b, _)| b)
-        .unwrap_or_default();
-    match run_bash_bounded(trimmed, cwd, &stdin_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
-        Ok(res) => {
-            let mut rr = build_run_result_from_bytes(
-                &res.out,
-                &res.err,
-                RunResultMeta {
-                    cmd: trimmed,
-                    exit_code: res.exit_code,
-                    duration_ms: res.duration_ms,
-                    prev,
-                    rev,
-                    data_rev,
-                },
-            );
-            rr.total_bytes = res.total_out_bytes;
-            rr.total_stdout_lines = res.total_out_lines;
-            rr
-        }
-        Err((code, ms, msg)) => RunResult {
-            rev,
-            data_rev,
-            cmd: trimmed.to_string(),
-            exit_code: code,
-            duration_ms: ms,
-            stdout_lines: Vec::new(),
-            stderr_lines: vec![msg],
-            total_stdout_lines: 0,
-            total_bytes: 0,
-            diff_added: 0,
-            diff_removed: 0,
-            diff_lines: Vec::new(),
-        },
-    }
 }
 
 /// Compact bounded LCS diff between previous run and current run (up to 250 lines, flat 1D DP buffer).

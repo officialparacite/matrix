@@ -1,13 +1,13 @@
-//! `GraphView` projection, cached live preview, diagnostics, wire peek, and stream shape sniffing.
+//! `GraphView` projection, zero-exec DAW transport projection, diagnostics, wire peek, and stream shape sniffing.
 use super::layout::node_grid_size;
 use super::subgrid::{can_dive_node_type, fold_full_bash};
 use crate::graph::{GraphNode, GraphWire};
 use crate::kdl_nodes::{STARTER_KDL_TEMPLATE, STARTER_README_MD, STARTER_RUN_SH};
 use crate::nodes::{port_display_label, NodeRegistry};
-use crate::preview::{evaluate_live_preview, format_bytes, overlay_debug_scopes};
+use crate::preview::{compute_step_order, format_bytes, is_node_risky, project_transport_view};
 use crate::protocol::*;
 use crate::quoting::{count_glob_matches, split_extra_flags};
-use crate::session::{SessionData, SessionViewCache};
+use crate::session::{CanSplitCache, SessionData};
 use crate::shfmt::script_can_split;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -19,17 +19,11 @@ pub(super) fn build_view_and_cache(
     precomputed_bash: Option<String>,
 ) -> GraphView {
     let cache_valid = sess
-        .view_cache
+        .can_split_cache
         .as_ref()
-        .map(|c| c.data_rev == sess.data_rev && c.cwd == sess.cwd)
+        .map(|c| c.data_rev == sess.data_rev)
         .unwrap_or(false);
     if !cache_valid {
-        let (pin_id, sp_path) = if sess.subgrid_stack.is_empty() {
-            (sess.pinned_node_id, sess.spool_path.as_deref())
-        } else {
-            (None, None)
-        };
-        let eval = evaluate_live_preview(&sess.graph, reg, &sess.cwd, pin_id, sp_path);
         let mut can_split_map = HashMap::new();
         for n in &sess.graph.nodes {
             if n.node_type == "script" || n.node_type == "block" {
@@ -40,11 +34,8 @@ pub(super) fn build_view_and_cache(
                 can_split_map.insert(n.id, script_can_split(raw, reg));
             }
         }
-        sess.view_cache = Some(SessionViewCache {
+        sess.can_split_cache = Some(CanSplitCache {
             data_rev: sess.data_rev,
-            cwd: sess.cwd.clone(),
-            scopes: eval.scopes,
-            effects: eval.effects,
             can_split: can_split_map,
         });
     }
@@ -75,36 +66,18 @@ fn build_view_inner(
     } else {
         (None, None)
     };
-    let cached = sess
-        .view_cache
+    let cached_can_split = sess
+        .can_split_cache
         .as_ref()
-        .filter(|c| c.data_rev == sess.data_rev && c.cwd == sess.cwd);
-    let (mut scopes, mut effects, cached_can_split) = if let Some(c) = cached {
-        (c.scopes.clone(), c.effects.clone(), Some(&c.can_split))
-    } else {
-        let eval = evaluate_live_preview(&sess.graph, reg, &sess.cwd, pin_id, sp_path);
-        (eval.scopes, eval.effects, None)
-    };
-    if let Some(ref dbg) = sess.debug {
-        overlay_debug_scopes(dbg, &sess.graph, reg, &mut scopes, pin_id, sp_path);
-    }
-    if sess
-        .last_run
-        .as_ref()
-        .map(|r| {
-            let fresh = if r.data_rev > 0 {
-                r.data_rev == sess.data_rev
-            } else {
-                r.rev == sess.rev
-            };
-            fresh && r.exit_code == 0
-        })
-        .unwrap_or(false)
-    {
-        for ef in &mut effects {
-            ef.executed = true;
-        }
-    }
+        .filter(|c| c.data_rev == sess.data_rev)
+        .map(|c| &c.can_split);
+    // Pure zero-subprocess DAW transport projection from `sess.node_cache` + pinned spools!
+    let proj = project_transport_view(&sess.graph, reg, &sess.cwd, pin_id, sp_path, &sess.node_cache);
+    let scopes = proj.scopes;
+    let cache_states = proj.cache_states;
+    let effects = proj.effects;
+    let stale_count = proj.stale_count;
+    let cached_count = proj.cached_count;
 
     // Pre-index incoming/outgoing wires per node once to avoid O(N * W * P) scans.
     let mut wires_in: HashMap<u32, Vec<&GraphWire>> = HashMap::new();
@@ -243,13 +216,18 @@ fn build_view_inner(
     let mut touched_files = Vec::new();
     let gate_allowed = sess.graph.gate_node_id.map(|gid| sess.graph.ancestors_of(gid));
     let routed_set = sess.graph.active_routed_nodes(reg);
+    let active_order = compute_step_order(&sess.graph, reg);
+    let all_routed_fresh = !active_order.is_empty()
+        && active_order
+            .iter()
+            .all(|id| cache_states.get(id).map(|s| s == "fresh").unwrap_or(false));
     let mut has_interactive = false;
     let mut has_breakpoints = false;
 
     let dbg_opt = sess.debug.as_ref().filter(|d| d.active);
     let dbg_next_id = dbg_opt.and_then(|d| {
         d.paused_node_id
-            .or_else(|| d.order.iter().copied().find(|id| !d.completed.contains_key(id)))
+            .or_else(|| d.order.iter().copied().find(|id| !d.stepped.contains(id)))
     });
     let dbg_waiting_pty_id = dbg_opt
         .and_then(|d| d.pending_interactive.as_ref())
@@ -275,7 +253,12 @@ fn build_view_inner(
             let out_list = wires_out.get(&n.id).map(|v| v.as_slice()).unwrap_or(&[]);
             let in_gate = gate_allowed.as_ref().map(|g| g.contains(&n.id)).unwrap_or(true);
             let in_routed = routed_set.as_ref().map(|r| r.contains(&n.id)).unwrap_or(true);
-            if in_gate && in_routed && effect != NodeEffect::Interactive && crate::preview::is_node_risky(n, reg) {
+            let node_cache_state = cache_states
+                .get(&n.id)
+                .cloned()
+                .unwrap_or_else(|| "idle".into());
+            let will_execute_on_play = all_routed_fresh || node_cache_state != "fresh";
+            if in_gate && in_routed && will_execute_on_play && is_node_risky(n, reg) {
                 if !mutating_nodes.contains(&name) {
                     mutating_nodes.push(name.clone());
                 }
@@ -500,23 +483,6 @@ fn build_view_inner(
             let layout = spec.map(|sp| sp.ui.layout.clone()).unwrap_or_default();
             let resizable =
                 spec.map(|sp| sp.ui.resizable).unwrap_or(false) || n.node_type == "tap";
-            let is_pure_override = (n.node_type == "script" || n.node_type == "block")
-                && n.fields
-                    .get("pure_override")
-                    .and_then(|v| v.as_bool())
-                    .unwrap_or(false);
-            let ran_fresh = sess
-                .last_run
-                .as_ref()
-                .map(|r| {
-                    if r.data_rev > 0 {
-                        r.data_rev == sess.data_rev
-                    } else {
-                        r.rev == sess.rev
-                    }
-                })
-                .unwrap_or(false)
-                || dbg_opt.map(|d| d.completed.contains_key(&n.id)).unwrap_or(false);
             let is_routed_active = in_gate && in_routed;
             if !n.bypassed && is_routed_active && effect == NodeEffect::Interactive {
                 has_interactive = true;
@@ -528,7 +494,7 @@ fn build_view_inner(
             let debug_state = dbg_opt.and_then(|d| {
                 if dbg_waiting_pty_id == Some(n.id) {
                     Some("waiting_pty".to_string())
-                } else if d.completed.contains_key(&n.id) {
+                } else if d.stepped.contains(&n.id) {
                     Some("done".to_string())
                 } else if dbg_next_id == Some(n.id) {
                     Some(if d.paused_at_breakpoint { "paused_bp" } else { "next" }.to_string())
@@ -537,18 +503,9 @@ fn build_view_inner(
                 }
             });
             let needs_trigger = !n.bypassed
-                && !ran_fresh
+                && node_cache_state != "fresh"
                 && !has_spool
-                && match effect {
-                    NodeEffect::Changes | NodeEffect::Interactive => true,
-                    NodeEffect::Unknown => {
-                        !is_pure_override
-                            && scope
-                                .map(|sc| sc.exit_code.is_none() && sc.out_lines == 0)
-                                .unwrap_or(true)
-                    }
-                    _ => false,
-                };
+                && (is_node_risky(n, reg) || effect == NodeEffect::Interactive);
             let unrouted = routed_set
                 .as_ref()
                 .map(|r| {
@@ -650,6 +607,7 @@ fn build_view_inner(
                 bypassed: n.bypassed,
                 gated: sess.graph.gate_node_id == Some(n.id),
                 breakpoint: has_bp,
+                cache_state: node_cache_state,
                 debug_state,
                 locked: n.node_type == "container",
                 has_error: false,
@@ -705,6 +663,7 @@ fn build_view_inner(
         .map(|w| {
             let from_sc = scopes.get(&w.from_node);
             let to_sc = scopes.get(&w.to_node);
+            let from_cs = cache_states.get(&w.from_node).map(|s| s.as_str()).unwrap_or("idle");
             let gated = to_sc.map(|s| s.lifecycle == "gated").unwrap_or(false)
                 || from_sc.map(|s| s.lifecycle == "gated").unwrap_or(false);
             let needs_run = !gated
@@ -721,11 +680,15 @@ fn build_view_inner(
                     })
                     .unwrap_or(false);
             let ran_empty =
-                !gated && !active && !needs_run && from_sc.and_then(|sc| sc.exit_code).is_some();
+                !gated && !active && from_sc.and_then(|sc| sc.exit_code).is_some();
             let state = if gated {
                 "gated".to_string()
+            } else if active && from_cs == "stale" {
+                "stale".to_string()
             } else if active {
                 "active".to_string()
+            } else if from_cs == "stale" && ran_empty {
+                "stale".to_string()
             } else if needs_run {
                 "needs_run".to_string()
             } else if ran_empty {
@@ -833,9 +796,11 @@ fn build_view_inner(
         gate_node_id: sess.graph.gate_node_id,
         has_interactive,
         has_breakpoints,
+        stale_count,
+        cached_count,
         debug: dbg_opt.map(|d| DebugView {
             active: d.active,
-            done_count: d.completed.len(),
+            done_count: d.stepped.len(),
             total_count: d.order.len(),
             next_node_id: dbg_next_id,
             paused_at_breakpoint: d.paused_at_breakpoint,
@@ -920,18 +885,19 @@ pub(super) fn build_wire_peek(
         return (None, "Needs Run to execute".into(), Vec::new());
     }
     let Some(sc) = from_sc else {
-        return (None, "Idle · no data yet".into(), Vec::new());
+        return (None, "Idle · press Play".into(), Vec::new());
     };
+    let stale_prefix = if state == "stale" { "stale · " } else { "" };
     match w.role {
         WireRole::TriggerOk | WireRole::TriggerFail => {
             let code = sc.exit_code;
             let hdr = match code {
                 Some(0) => format!(
-                    "exit 0 ✓{}",
+                    "{stale_prefix}exit 0 ✓{}",
                     sc.duration_ms.map(|m| format!(" · {m}ms")).unwrap_or_default()
                 ),
                 Some(c) => format!(
-                    "exit {c} ✕{}",
+                    "{stale_prefix}exit {c} ✕{}",
                     sc.duration_ms.map(|m| format!(" · {m}ms")).unwrap_or_default()
                 ),
                 None => "waiting for exit status".into(),
@@ -945,9 +911,9 @@ pub(super) fn build_wire_peek(
         WireRole::Stderr => {
             let lines: Vec<String> = sc.stderr_head.iter().take(8).cloned().collect();
             let hdr = if lines.is_empty() {
-                "0 stderr lines".into()
+                format!("{stale_prefix}0 stderr lines")
             } else {
-                format!("{} stderr line(s)", sc.stderr_head.len())
+                format!("{stale_prefix}{} stderr line(s)", sc.stderr_head.len())
             };
             (Some("Stderr".into()), hdr, lines)
         }
@@ -956,7 +922,7 @@ pub(super) fn build_wire_peek(
             let hdr = if lines.is_empty() {
                 "empty value".into()
             } else {
-                format!("value · {}", format_bytes(sc.out_bytes))
+                format!("{stale_prefix}value · {}", format_bytes(sc.out_bytes))
             };
             (Some("Value".into()), hdr, lines)
         }
@@ -965,12 +931,12 @@ pub(super) fn build_wire_peek(
             let shape = sniff_stream_shape(&lines);
             let hdr = if sc.out_lines == 0 {
                 format!(
-                    "0 lines · 0 B{}",
+                    "{stale_prefix}0 lines · 0 B{}",
                     sc.exit_code.map(|c| format!(" · exit {c}")).unwrap_or_default()
                 )
             } else {
                 format!(
-                    "{} ln · {}{}",
+                    "{stale_prefix}{} ln · {}{}",
                     sc.out_lines,
                     format_bytes(sc.out_bytes),
                     sc.duration_ms.map(|m| format!(" · {m}ms")).unwrap_or_default()

@@ -217,6 +217,10 @@ export const ipcMethods = {
         this.scrollInspectorTo(0);
         this.liveOutScroll = 0;
       }
+      if (msg.runNode != null) {
+        await this.dispatchCmdAwait({ op: "run_node", node_id: Number(msg.runNode), force: Boolean(msg.force) }, cx);
+        this.handlePendingInteractiveStep(cx, true);
+      }
       if (msg.runInteractive === true) {
         this.runHereConfirm = Boolean(msg.force);
         this.runInMatrix(cx);
@@ -249,21 +253,29 @@ export const ipcMethods = {
         this.closePaletteNodeMenu(cx);
       }
       if (typeof msg.dumpStateTo === "string" && msg.dumpStateTo.startsWith("/tmp/")) {
+        const scopes = this.graph?.scopes || {};
         await this.dumpTempJson(msg.dumpStateTo, {
           cwd: this.graph?.cwd || "",
           orig_cwd: this.graph?.orig_cwd || "",
           bash: this.graph?.bash || "",
           has_interactive: Boolean(this.graph?.has_interactive),
           has_breakpoints: Boolean(this.graph?.has_breakpoints),
+          stale_count: Number(this.graph?.stale_count || 0),
+          cached_count: Number(this.graph?.cached_count || 0),
           debug: this.graph?.debug || null,
           last_run: this.graph?.last_run || null,
           zoom: this.camera?.zoom ?? 1,
-          nodes: (this.graph?.nodes || []).map(n => ({
-            id: n.id,
-            node_type: n.node_type,
-            breakpoint: Boolean(n.breakpoint),
-            debug_state: n.debug_state || null,
-          })),
+          nodes: (this.graph?.nodes || []).map(n => {
+            const sc = scopes[n.id] || scopes[String(n.id)] || null;
+            return {
+              id: n.id,
+              node_type: n.node_type,
+              breakpoint: Boolean(n.breakpoint),
+              cache_state: n.cache_state || "idle",
+              out_lines: sc ? Number(sc.out_lines || 0) : 0,
+              debug_state: n.debug_state || null,
+            };
+          }),
         });
       }
       if (typeof msg.centerNodeId === "number") {

@@ -122,9 +122,9 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                             }
                         }
                         if meta_changed {
-                            existing.clear_debug();
+                            existing.clear_debug_playhead();
                             existing.data_rev = existing.data_rev.saturating_add(1);
-                            existing.view_cache = None;
+                            existing.can_split_cache = None;
                         }
                         let bash = fold_full_bash(&existing, &reg);
                         if !bash.trim().is_empty() {
@@ -140,7 +140,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                 }
             }
             // Overwriting an existing session: sweep any old `dbg-<sid>-*` spools first!
-            crate::session::cleanup_debug_files(&sid, None);
+            crate::session::cleanup_debug_files(&sid, None, None);
             let origin_cmd = cmd.clone();
             let (title, raw_bash) = if let Some(ref f) = file {
                 let text = crate::quoting::read_file_bounded_utf8(std::path::Path::new(f), 4 * 1024 * 1024)?;
@@ -411,6 +411,8 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     gate_node_id: None,
                     has_interactive: false,
                     has_breakpoints: false,
+                    stale_count: 0,
+                    cached_count: 0,
                     debug: None,
                     subgrid: None,
                     starter_kdl: String::new(),
@@ -443,6 +445,8 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     gate_node_id: None,
                     has_interactive: false,
                     has_breakpoints: false,
+                    stale_count: 0,
+                    cached_count: 0,
                     debug: None,
                     subgrid: None,
                     starter_kdl: String::new(),
@@ -475,13 +479,13 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             Ok(view)
         }
         MatrixCommand::GetView => {
-            // Strictly read-only fast path: zero `rev += 1`, only writes disk if view_cache was cold.
+            // Strictly read-only fast path: zero `rev += 1`, zero subprocesses!
             let mut sess = load_session(session_id)?;
             let reg = NodeRegistry::load(Some(&sess.cwd));
             let had_valid_cache = sess
-                .view_cache
+                .can_split_cache
                 .as_ref()
-                .map(|c| c.data_rev == sess.data_rev && c.cwd == sess.cwd)
+                .map(|c| c.data_rev == sess.data_rev)
                 .unwrap_or(false);
             let view = build_view_and_cache(&mut sess, &reg, Vec::new(), None);
             if !had_valid_cache {
@@ -512,6 +516,7 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
                     | MatrixCommand::ResizeNode { .. }
                     | MatrixCommand::ToggleBreakpoint { .. }
                     | MatrixCommand::RunInMatrix { .. }
+                    | MatrixCommand::RunNode { .. }
                     | MatrixCommand::DebugStep
                     | MatrixCommand::DebugContinue { .. }
                     | MatrixCommand::DebugCancelInteractive
@@ -528,23 +533,26 @@ pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphVie
             let preserve_debug = layout_only;
             apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
             if !preserve_debug {
-                sess.clear_debug();
+                // DAW cache persistence: reset active step playhead WITHOUT wiping `node_cache`,
+                // so unchanged upstream nodes stay `"fresh"` and edited/downstream nodes show `"stale"`!
+                sess.clear_debug_playhead();
+                sess.prune_node_cache();
             }
             // If `MoveNode`/`MoveNodes`/`ResizeNode` changed statement/branch `(gy, gx)` order and altered emitted Bash,
-            // invalidate `data_rev`/`view_cache`/`scratch`/`debug` so nothing stays stale!
+            // invalidate `data_rev`/`can_split_cache`/`scratch`/playhead so nothing stays stale!
             let mut folded_bash: Option<String> = None;
             if let Some(prev_bash) = bash_before_move {
                 let next_bash = fold_full_bash(&sess, &reg);
                 if next_bash != prev_bash {
                     layout_only = false;
-                    sess.clear_debug();
+                    sess.clear_debug_playhead();
                 }
                 folded_bash = Some(next_bash);
             }
             sess.rev += 1;
             if !layout_only {
                 sess.data_rev = sess.data_rev.saturating_add(1);
-                sess.view_cache = None;
+                sess.can_split_cache = None;
                 let bash = folded_bash.take().unwrap_or_else(|| fold_full_bash(&sess, &reg));
                 if !bash.trim().is_empty() {
                     sess.scratch = write_scratch_script(&scratch_stem(&sess), &bash).ok();
@@ -570,6 +578,7 @@ pub fn apply_in_memory(
     match cmd {
         MatrixCommand::GetView => {}
         MatrixCommand::RunInMatrix { .. }
+        | MatrixCommand::RunNode { .. }
         | MatrixCommand::ToggleBreakpoint { .. }
         | MatrixCommand::DebugReset
         | MatrixCommand::DebugCancelInteractive

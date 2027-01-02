@@ -485,6 +485,29 @@ export class InspectorView extends View {
           h_flex()
             .w_full()
             .gap(6)
+            .when(!byp && node.node_type !== "in" && node.node_type !== "container", el => {
+              const isStale = node.cache_state === "stale";
+              const rCol = isStale ? AMBER : GREEN;
+              return el.child(
+                div()
+                  .id(`mx-insp-run-node-${node.id}`)
+                  .flex_none()
+                  .px(9)
+                  .py(5.5)
+                  .rounded(5)
+                  .bg(alpha(rCol, isStale ? 0.24 : 0.16))
+                  .border(1)
+                  .border_color(alpha(rCol, isStale ? 0.85 : 0.6))
+                  .text_size(12)
+                  .font_weight(700)
+                  .text_color(isStale ? WHITE : rCol)
+                  .cursor_pointer()
+                  .on_mouse_down("left", (_ev, cx) => {
+                    h.runNode(node.id, cx);
+                  })
+                  .child(isStale ? "▶ Re-run" : "▶ Play")
+              );
+            })
             .when(node.node_type !== "in" && node.node_type !== "out" && node.node_type !== "container", el =>
               el.child(
                 div()
@@ -503,7 +526,7 @@ export class InspectorView extends View {
                   .on_mouse_down("left", (_ev, cx) => {
                     h.openFloatingEditor(node, { tab: "bash" }, cx);
                   })
-                  .child("✎ Edit run.sh · node.kdl")
+                  .child("✎ Edit")
               )
             )
             .child(
@@ -1313,10 +1336,11 @@ export class InspectorView extends View {
       items.push(pbox);
     }
 
-    // Live Scopes (stdout + stderr + exit code + bytes + ms)
+    // Cached Stage Output (stdout + stderr + exit code + bytes + ms + STALE indicator)
     if (scope) {
+      const isStale = node.cache_state === "stale";
       const hasErr = Boolean(scope.stderr_head?.length) || Boolean(scope.exit_failed);
-      const statusCol = scope.pinned ? CYAN : node.effect === "changes" ? ORANGE : hasErr ? RED : GREEN;
+      const statusCol = isStale ? AMBER : scope.pinned ? CYAN : node.effect === "changes" ? ORANGE : hasErr ? RED : GREEN;
       const metaBits = [];
       if (scope.exit_code != null) metaBits.push(`exit ${scope.exit_code}`);
       if (scope.out_bytes > 0) metaBits.push(formatBytes(scope.out_bytes));
@@ -1329,20 +1353,41 @@ export class InspectorView extends View {
           .rounded(9)
           .bg(CARD_BG)
           .border(1)
-          .border_color(hasErr ? alpha(RED, 0.55) : BORDER_SUBTLE)
+          .border_color(hasErr ? alpha(RED, 0.55) : isStale ? alpha(AMBER, 0.65) : BORDER_SUBTLE)
           .gap(7)
           .child(
             h_flex()
               .justify_between()
               .items_center()
-              .child(div().text_size(12).font_weight(700).text_color(MUTED).child("LIVE SCOPE"))
+              .gap(6)
+              .child(
+                h_flex()
+                  .items_center()
+                  .gap(6)
+                  .child(div().text_size(12).font_weight(700).text_color(isStale ? AMBER : MUTED).child("STAGE OUTPUT"))
+                  .when(isStale, el =>
+                    el.child(
+                      div()
+                        .px(5)
+                        .py(1)
+                        .rounded(4)
+                        .bg(alpha(AMBER, 0.22))
+                        .border(1)
+                        .border_color(AMBER)
+                        .text_size(9.5)
+                        .font_weight(700)
+                        .text_color(AMBER)
+                        .child("STALE")
+                    )
+                  )
+              )
               .child(div().text_size(12).font_weight(600).text_color(statusCol).child(safeText(metaBits.join(" · ") || scope.status_text || "")))
           )
           .when((scope.stderr_head || []).length > 0, el =>
             el.child(this.renderScopeBlock("stderr", scope.stderr_head || [], RED, 6, "stderr"))
           )
           .when(scope.out_lines > 0, el =>
-            el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], GREEN, 10, "live"))
+            el.child(this.renderScopeBlock(`stdout (${scope.out_lines} lines)`, scope.out_head || [], isStale ? AMBER : GREEN, 10, "live"))
           )
           .when(scope.in_lines > 0 && node.node_type !== "tap", el =>
             el.child(this.renderScopeBlock(`stdin (${scope.in_lines} lines)`, scope.in_head || [], CYAN, 4, "stdin"))

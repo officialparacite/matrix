@@ -268,9 +268,10 @@ export class CanvasView extends View {
       const wState = wire.state || (wire.gated ? "gated" : wire.active ? "active" : "idle");
       const mutedWire = Boolean(fn.bypassed || tn.bypassed);
       const gatedWire = wState === "gated" || Boolean(wire.gated);
+      const staleWire = wState === "stale";
       const needsRun = wState === "needs_run";
       const ranEmpty = wState === "empty";
-      const baseColor = needsRun ? AMBER : sigColor(wire.kind);
+      const baseColor = (needsRun || staleWire) ? AMBER : sigColor(wire.kind);
 
       if (flush) {
         const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected || isHovered ? WHITE : baseColor;
@@ -343,11 +344,13 @@ export class CanvasView extends View {
                 ? 0.28
                 : ranEmpty
                   ? 0.32
-                  : needsRun
-                    ? 0.65
-                    : wState === "active"
-                      ? 0.72
-                      : 0.58;
+                  : staleWire
+                    ? 0.7
+                    : needsRun
+                      ? 0.65
+                      : wState === "active"
+                        ? 0.72
+                        : 0.58;
           const color = alpha(baseColor, wireAlpha);
 
           if (!isDimmed && !gatedWire && !needsRun && !ranEmpty) {

@@ -31,6 +31,7 @@ pub(super) fn apply_subgrid_cmd(
                 ));
             }
 
+            sess.clear_debug();
             let body_text = node
                 .fields
                 .get("code")
@@ -65,6 +66,7 @@ pub(super) fn apply_subgrid_cmd(
             if sess.subgrid_stack.is_empty() {
                 return Ok(());
             }
+            sess.clear_debug();
             let target = to_depth
                 .unwrap_or_else(|| sess.subgrid_stack.len().saturating_sub(1))
                 .min(sess.subgrid_stack.len());

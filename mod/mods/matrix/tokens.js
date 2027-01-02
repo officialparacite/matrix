@@ -64,27 +64,27 @@ export const EFFECT_META = {
   pure: {
     label: "pure",
     color: GREEN,
-    desc: "Safe text transform (stdin -> stdout only) — auto-runs for live preview.",
+    desc: "Safe text transform (stdin -> stdout) — caches output on Play; downstream reuses cached spool.",
   },
   reads: {
     label: "reads",
     color: CYAN,
-    desc: "Reads files from disk — never modifies files; uses pinned output for preview.",
+    desc: "Reads files from disk without modifying them — caches output on Play.",
   },
   changes: {
     label: "writes",
     color: ORANGE,
-    desc: "Modifies files on disk — live preview pauses before this node for safety.",
+    desc: "Modifies files on disk — prompts for confirmation before executing on Play.",
   },
   interactive: {
     label: "tui",
     color: VIOLET,
-    desc: "Interactive terminal program — runs only when executed in terminal.",
+    desc: "Interactive terminal program — pauses in a floating terminal on Play, then resumes downstream.",
   },
   unknown: {
     label: "script",
     color: AMBER,
-    desc: "Arbitrary bash — preview paused unless you toggle 'mark pure'.",
+    desc: "Arbitrary bash — prompts for confirmation on Play unless you toggle 'mark pure'.",
   },
 };
 

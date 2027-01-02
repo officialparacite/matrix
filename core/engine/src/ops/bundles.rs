@@ -53,8 +53,7 @@ pub(super) fn apply_bundle_cmd(
                     .fields
                     .get("pure_override")
                     .and_then(|v| v.as_bool())
-                    .unwrap_or(false)
-                    && crate::preview::is_safe_pure_bash(&code);
+                    .unwrap_or(false);
                 (code, if is_pure { "pure" } else { "unknown" })
             } else {
                 let nset: HashSet<u32> = node_ids.iter().copied().collect();

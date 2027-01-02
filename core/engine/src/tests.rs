@@ -418,12 +418,27 @@ row {
         &mut probs,
     )
     .unwrap();
-    let view = build_view(&psess, &preg, Vec::new());
+    let view_idle = build_view(&psess, &preg, Vec::new());
     assert!(!std::path::Path::new(&forbidden).exists(), "MUTATING NODE RAN DURING PREVIEW!");
+    assert_eq!(view_idle.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "idle");
+    // Audition ONLY up to `grep_id` -> cooks `grep` (2 lines) while `tee` NEVER executes!
+    apply_in_memory(
+        &mut psess,
+        &mut preg,
+        MatrixCommand::RunNode {
+            node_id: grep_id,
+            force: false,
+        },
+        &mut probs,
+    )
+    .unwrap();
+    let view = build_view(&psess, &preg, Vec::new());
+    assert!(!std::path::Path::new(&forbidden).exists(), "MUTATING NODE RAN DURING AUDITION!");
     assert_eq!(view.scopes.get(&grep_id).unwrap().out_lines, 2);
     assert!(view.guard_rail.is_some());
     let tee_nv = view.nodes.iter().find(|n| n.id == tee_id).unwrap();
     assert!(tee_nv.needs_trigger, "mutating un-executed node must advertise needs_trigger");
+    psess.clear_debug();
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -502,8 +517,12 @@ fn resizable_tap_wire_telemetry_and_shape_sniffing() {
     .unwrap();
 
     let (mut sess, mut reg) = make_sess(&format!("cat {json_f} | grep -i error"), false);
+    sess.session_id = format!("tap-test-{}", std::process::id());
     sess.cwd = tmp.clone();
     let mut probs = Vec::new();
+    let v_idle = build_view(&sess, &reg, Vec::new());
+    assert_eq!(v_idle.wires[0].state, "idle", "no auto-run before Play");
+    apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
     let v0 = build_view(&sess, &reg, Vec::new());
 
     let w0 = &v0.wires[0];
@@ -598,9 +617,14 @@ fn resizable_tap_wire_telemetry_and_shape_sniffing() {
         &mut probs,
     )
     .unwrap();
+    let v4_stale = build_view(&sess, &reg, Vec::new());
+    let w_stale = v4_stale.wires.iter().find(|w| w.from_node == grep_id).unwrap();
+    assert_eq!(w_stale.state, "stale", "edited grep wire MUST show stale cached state before Play");
+    apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
     let v4 = build_view(&sess, &reg, Vec::new());
     let w_empty = v4.wires.iter().find(|w| w.from_node == grep_id).unwrap();
     assert_eq!(w_empty.state, "empty");
+    sess.clear_debug();
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
@@ -1052,15 +1076,19 @@ fn strip_ansi_clean_and_suggest_paths() {
 #[test]
 fn phase1_fixes_reads_root_pure_bash_grep_exit1_reload_and_category_locks() {
     let _cfg = TestConfigGuard::new("phase1_fixes");
-    // 1. Quote-aware `is_safe_pure_bash`: must allow `grep 'add user'`, `grep 'form data'`, `grep 'confirm '`
-    //    while blocking actual mutating commands (`rm -rf`, `dd if=`, `kill`, redirections)!
-    assert!(crate::preview::is_safe_pure_bash("grep 'add user' app.log"));
-    assert!(crate::preview::is_safe_pure_bash("grep 'form data' app.log"));
-    assert!(crate::preview::is_safe_pure_bash("grep 'confirm delete' app.log"));
-    assert!(!crate::preview::is_safe_pure_bash("rm -rf /tmp/foo"));
-    assert!(!crate::preview::is_safe_pure_bash("dd if=/dev/zero of=/tmp/x"));
-    assert!(!crate::preview::is_safe_pure_bash("echo hi > /tmp/out.txt"));
-    assert!(!crate::preview::is_safe_pure_bash("cat a | tee out.txt"));
+    // 1. Honest KDL `effect`-driven risk check: `pure`/`reads`/`interactive` are non-risky,
+    //    `changes`/`unknown` (without `pure_override`) are risky!
+    let reg_risk = NodeRegistry::load(None);
+    let mut g_risk = crate::graph::GraphState::new();
+    let id_cat = g_risk.alloc_node_id();
+    g_risk.nodes.push(crate::graph::GraphNode { id: id_cat, node_type: "cat".into(), fields: reg_risk.default_fields("cat"), ..Default::default() });
+    let id_grep = g_risk.alloc_node_id();
+    g_risk.nodes.push(crate::graph::GraphNode { id: id_grep, node_type: "grep".into(), fields: reg_risk.default_fields("grep"), ..Default::default() });
+    let id_scr = g_risk.alloc_node_id();
+    g_risk.nodes.push(crate::graph::GraphNode { id: id_scr, node_type: "script".into(), fields: reg_risk.default_fields("script"), ..Default::default() });
+    assert!(!crate::preview::is_node_risky(g_risk.node(id_cat).unwrap(), &reg_risk));
+    assert!(!crate::preview::is_node_risky(g_risk.node(id_grep).unwrap(), &reg_risk));
+    assert!(crate::preview::is_node_risky(g_risk.node(id_scr).unwrap(), &reg_risk));
 
     let tmp = format!("/tmp/matrix-phase1-fixes-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&tmp);
@@ -1126,7 +1154,16 @@ preview lines=2
     )
     .unwrap();
     let r_id = v_r.nodes.iter().find(|n| n.node_type == "custom-reader").unwrap().id;
-    let r_sc = v_r.scopes.get(&r_id).expect("custom effect=reads root must have live scope!");
+    assert_eq!(v_r.nodes.iter().find(|n| n.id == r_id).unwrap().cache_state, "idle");
+    let v_r_ran = crate::ops::dispatch_command(
+        &sid,
+        MatrixCommand::RunNode {
+            node_id: r_id,
+            force: false,
+        },
+    )
+    .unwrap();
+    let r_sc = v_r_ran.scopes.get(&r_id).expect("custom effect=reads root must have scope after RunNode!");
     assert_eq!(r_sc.out_head, vec!["line_one", "line_two"]);
 
     // 3. `grep` exit-1 (0 matches) with `status -> OUT.exit` MUST NOT falsely gate `OUT`!
@@ -1170,7 +1207,7 @@ preview lines=2
         },
     )
     .unwrap();
-    let v_out = crate::ops::dispatch_command(
+    let _ = crate::ops::dispatch_command(
         &sid,
         MatrixCommand::Connect {
             from_node: g_id,
@@ -1178,6 +1215,11 @@ preview lines=2
             to_node: out_id,
             to_port: "exit".into(),
         },
+    )
+    .unwrap();
+    let v_out = crate::ops::dispatch_command(
+        &sid,
+        MatrixCommand::RunInMatrix { force: false },
     )
     .unwrap();
     let out_sc = v_out.scopes.get(&out_id).unwrap();
@@ -1360,13 +1402,14 @@ fn container_mode_locked_source_immovable_downstream_pipe_and_spool_run() {
     .unwrap();
     assert_eq!(v_f.bash, "grep -i ERROR");
     let out_id = v_f.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
-    assert_eq!(v_f.scopes.get(&out_id).unwrap().out_lines, 2);
+    assert_eq!(v_f.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "idle");
 
     let v_run = crate::ops::dispatch_command(
         sid,
         MatrixCommand::RunInMatrix { force: false },
     )
     .unwrap();
+    assert_eq!(v_run.scopes.get(&out_id).unwrap().out_lines, 2);
     let lr = v_run.last_run.expect("last_run populated");
     assert_eq!(lr.exit_code, 0);
     assert_eq!(lr.total_stdout_lines, 2);
@@ -1501,7 +1544,7 @@ preview lines=1
         v_wait.problems
     );
 
-    // Set `token="NOMATCH"` -> exits 1 (`failed=#false`) -> MUST NOT trigger error diagnostic!
+    // Set `token="NOMATCH"` + Play -> exits 1 (`failed=#false`) -> MUST NOT trigger error diagnostic!
     apply_in_memory(
         &mut sess,
         &mut reg,
@@ -1509,12 +1552,13 @@ preview lines=1
         &mut probs,
     )
     .unwrap();
+    apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
     let v_nm = build_view(&sess, &reg, Vec::new());
     assert_eq!(v_nm.scopes.get(&pid).unwrap().exit_code, Some(1));
     assert!(!v_nm.scopes.get(&pid).unwrap().exit_failed);
     assert!(!v_nm.nodes.iter().find(|n| n.id == pid).unwrap().has_error);
 
-    // Set `token="secret123"` + `extra_flags="--foo 'bar baz'"` -> real Bash executes with EXTRA_FLAGS array!
+    // Set `token="secret123"` + `extra_flags="--foo 'bar baz'"` + Play -> real Bash executes with EXTRA_FLAGS array!
     apply_in_memory(
         &mut sess,
         &mut reg,
@@ -1529,9 +1573,11 @@ preview lines=1
         &mut probs,
     )
     .unwrap();
+    apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
     let v_ok = build_view(&sess, &reg, Vec::new());
     let sc_ok = v_ok.scopes.get(&pid).unwrap();
     assert_eq!(sc_ok.out_head, vec!["secret123|--color=never|--foo bar baz"]);
+    sess.clear_debug();
 
     // Test Bash -> Graph tie-break: `cat sample.txt` picks `cat` over alphabetically-earlier `acat`,
     // attaches `alt_matches`, AND `SwapMatchedNode` swaps cleanly to `acat` and `script` preserving args & wires!
@@ -1604,7 +1650,7 @@ fn phase_b_editable_in_cwd_scopes_bash_and_live_preview() {
     let v0 = build_view(&sess, &reg, Vec::new());
     assert_eq!(v0.bash, "cat hello.log");
 
-    // Change IN cwd to relative `subdir` -> resolves to `<tmp>/subdir`, previews file live, and wraps `(cd ... || exit 1; ...)`!
+    // Change IN cwd to relative `subdir` -> resolves to `<tmp>/subdir`, wraps `(cd ... || exit 1; ...)`, and Play reads inside subdir!
     apply_in_memory(
         &mut sess,
         &mut reg,
@@ -1612,10 +1658,12 @@ fn phase_b_editable_in_cwd_scopes_bash_and_live_preview() {
         &mut probs,
     )
     .unwrap();
+    apply_in_memory(&mut sess, &mut reg, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
     let v1 = build_view(&sess, &reg, Vec::new());
     assert!(v1.cwd.ends_with("/subdir"), "cwd={}", v1.cwd);
     assert!(v1.bash.starts_with("(cd ") && v1.bash.contains(" || exit 1") && v1.bash.contains("cat hello.log"), "bash={}", v1.bash);
     assert_eq!(v1.scopes.get(&cid).unwrap().out_head, vec!["inside_subdir_ok"]);
+    sess.clear_debug();
 
     // Reset via empty string -> back to orig_cwd with zero cd wrapper!
     apply_in_memory(
@@ -1943,31 +1991,7 @@ row {
 fn security_safety_stderr_pipe_tap_debugger_and_split_gate_regressions() {
     let _cfg = TestConfigGuard::new("audit_regressions");
 
-    // C2: is_safe_pure_bash rejects compound prefixes, substitutions, wrappers, and git -C mutations
-    for unsafe_cmd in [
-        "if true; then rm -rf /tmp/x; fi",
-        "for f in *; do rm \"$f\"; done",
-        "! rm foo",
-        "time rm foo",
-        "echo \"$(rm -rf /tmp/x)\"",
-        "echo `rm -rf /tmp/x`",
-        "bash -c 'rm -rf /tmp/x'",
-        "python3 -c 'import os; os.unlink(\"x\")'",
-        "env rm foo",
-        "command rm foo",
-        "xargs rm",
-        "git -C /repo reset --hard",
-        "awk '{print \"x\">\"out.txt\"}'",
-    ] {
-        assert!(
-            !crate::preview::is_safe_pure_bash(unsafe_cmd),
-            "MUST reject unsafe command: {unsafe_cmd}"
-        );
-    }
-    assert!(crate::preview::is_safe_pure_bash("git -C /repo status -s"));
-    assert!(crate::preview::is_safe_pure_bash("grep -i 'rm -rf' app.log"));
-
-    // C5: Tap pass-through in step debugger keeps downstream ordering & stdout bytes
+    // C5: Tap pass-through in Cached Transport keeps downstream ordering & stdout bytes
     let tmp = format!("/tmp/mx_audit_reg_{}", std::process::id());
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
@@ -2036,6 +2060,10 @@ out "stderr" kind="stderr"
     let egid = esess.graph.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
     apply_in_memory(&mut esess, &mut reg_e, MatrixCommand::SetField { node_id: egid, field: "text".into(), value: serde_json::json!("boom") }, &mut probs).unwrap();
     apply_in_memory(&mut esess, &mut reg_e, MatrixCommand::Connect { from_node: eid, from_port: "stderr".into(), to_node: egid, to_port: "in".into() }, &mut probs).unwrap();
+    // DAW zero auto-run: idle before Play; running Play cooks stderr pipe cleanly!
+    let ve_idle = build_view(&esess, &reg_e, Vec::new());
+    assert_eq!(ve_idle.nodes.iter().find(|n| n.id == egid).unwrap().cache_state, "idle");
+    apply_in_memory(&mut esess, &mut reg_e, MatrixCommand::RunInMatrix { force: false }, &mut probs).unwrap();
     let ve = build_view(&esess, &reg_e, Vec::new());
     assert!(ve.bash.contains("2>&1 >/dev/null |"), "stderr pipe bash={}", ve.bash);
     assert_eq!(ve.scopes.get(&egid).unwrap().out_head, vec!["err_boom"]);
@@ -2073,58 +2101,6 @@ fn post_refactor_audit_regression_tests() {
     let tmp = format!("/tmp/matrix-post-audit-{}", std::process::id());
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-
-    // R-C1: Strict fail-closed `is_safe_pure_bash` rejects every exploit class while allowing clean reads
-    for unsafe_cmd in [
-        "echo $'\\'' ; touch /tmp/x # '",
-        "echo ok # '\necho pwn > /tmp/x",
-        "((echo hi > /tmp/x) )",
-        "r\\\nm -f /tmp/x",
-        "x=rm; $x /tmp/x",
-        "/bin/r? /tmp/x",
-        "r{m,m} /tmp/x",
-        "PATH=/tmp:$PATH ls",
-        "LD_PRELOAD=/tmp/x.so ls",
-        "echo \"${x@P}\"",
-        "printf -v a[0] 1",
-        "cat <<EOF\nhi\nEOF",
-        "git -c core.fsmonitor='touch /tmp/x' status",
-        "git log --output=/tmp/x",
-        "git branch new-branch",
-        "git reflog expire --all",
-        "sed -ni 'p' foo",
-        "sed '1e id' foo",
-        "sed '1w /tmp/x' foo",
-        "sed 's/a/b/e' foo",
-        "awk 'BEGIN { system (\"id\") }'",
-        "gawk -i inplace '{print}' foo",
-        "sort -o /tmp/x foo",
-        "rg --pre sh pattern",
-        "fd -x rm",
-        "trap 'rm -rf /tmp/x' EXIT",
-        "/usr/bin/time rm /tmp/x",
-    ] {
-        assert!(
-            !crate::preview::is_safe_pure_bash(unsafe_cmd),
-            "MUST REJECT unsafe command: {unsafe_cmd}"
-        );
-    }
-    for safe_cmd in [
-        "cat *.log | grep -i error | wc -l",
-        "LC_ALL=C sort -u | head -n 20",
-        "git status -sb",
-        "git branch -a",
-        "git log -n 5 --oneline",
-        "sed -n '1,10p'",
-        "awk '{print $1, $2}'",
-        "rg -n ERROR 2>/dev/null",
-        "set -euo pipefail\ngrep -i \"${pattern}\"",
-    ] {
-        assert!(
-            crate::preview::is_safe_pure_bash(safe_cmd),
-            "MUST ALLOW safe read-only command: {safe_cmd}"
-        );
-    }
 
     // R-C2: `min > max` in node.kdl rejected by validator instead of panicking in clamp
     let bad_minmax = "node \"bad-mm\" family=\"yours\" effect=\"pure\" {\n  layout { row { number \"n\" default=5 min=100 max=10 } }\n}\n";
@@ -2235,52 +2211,10 @@ fn post_refactor_audit_regression_tests() {
 
 #[test]
 fn post_audit_v2_security_parser_and_debugger_regressions() {
-    use crate::preview::is_safe_pure_bash;
-
     let _cfg = TestConfigGuard::new("audit_v2");
     let tmp = format!("/tmp/mx_audit_v2_{}", std::process::id());
     let _ = std::fs::remove_dir_all(&tmp);
     std::fs::create_dir_all(&tmp).unwrap();
-
-    // MR-C1: All safety bypasses must be rejected, and benign false positives allowed!
-    for bad in [
-        "sed -e'1e id'",
-        "sed --expression='1e id'",
-        "sed '2!e id'",
-        "sed '1{s/a/id/e;}'",
-        "sed '\\#a#e id'",
-        "sed '/A/I e id'",
-        "sed 's/[a/]/id;p/e'",
-        "sed --in foo.txt",
-        "git grep -O sh foo",
-        "git grep --open-files-in-pager=sh foo",
-        "git reflog --all expire --expire=now --all",
-        "git reflog -n 1 delete HEAD@{0}",
-        "bat --paging=always --pager=sh foo",
-        "bat cache --clear",
-        "awk -E evil.awk",
-        "awk -o /tmp/x '{print}'",
-        "awk -d /tmp/x '{print}'",
-        "awk -p /tmp/x '{print}'",
-        "awk '{print $1 > \"/tmp/x\"}'",
-        "tree -o /tmp/out.txt",
-        "xxd in.bin out.bin",
-        "file -C",
-        "date -s '2020-01-01'",
-        "sort --ou=/tmp/x",
-        "sort --co=sh",
-    ] {
-        assert!(!is_safe_pure_bash(bad), "expected UNSAFE: {bad}");
-    }
-    for good in [
-        "sed 's/a/b/' error.log",
-        "LC_ALL=\"C\" sort",
-        "git branch --contains main",
-        "awk 'NR > 1 { print $1 }'",
-        "awk '$1 == \"a\" || $1 == \"b\"'",
-    ] {
-        assert!(is_safe_pure_bash(good), "expected SAFE: {good}");
-    }
 
     // MR-C7: Semicolon preservation in Law-1 local span patches (`cat a.log; echo b` -> `cat b.log; echo b`)
     let (mut sess, mut reg) = make_sess("cat a.log; echo b", false);
@@ -2310,15 +2244,16 @@ fn post_audit_v2_security_parser_and_debugger_regressions() {
     g_home_dirty.dirty_topology = true;
     assert_eq!(g_home_dirty.emit_bash(&reg), "cat '$HOME'");
 
-    // MR-C2: RunShParsed::Script runtime substitution blocks `awk "${prog}"` with `system(...)` in live preview!
+    // Zero silent auto-run: opening even an `evil-awk` node executes ZERO subprocesses (no side effects on open)!
+    let marker = format!("{tmp}/must_not_exist");
     let evil_dir = format!("{tmp}/.matrix/nodes/evil-awk");
     std::fs::create_dir_all(&evil_dir).unwrap();
     std::fs::write(
         format!("{evil_dir}/node.kdl"),
-        "node \"evil-awk\" family=\"custom\" effect=\"pure\" {\n  ports {\n    in \"in\" kind=\"stream\"\n    out \"out\" kind=\"stream\"\n  }\n  layout {\n    row {\n      text-input \"prog\" label=\"Prog\" default=\"BEGIN { system(\\\"id\\\") }\"\n    }\n  }\n}\n",
+        "node \"evil-awk\" family=\"custom\" effect=\"pure\" {\n  ports {\n    in \"in\" kind=\"stream\"\n    out \"out\" kind=\"stream\"\n  }\n  layout {\n    row {\n      text-input \"prog\" label=\"Prog\" default=\"ok\"\n    }\n  }\n}\n",
     )
     .unwrap();
-    std::fs::write(format!("{evil_dir}/run.sh"), "#!/usr/bin/env bash\nawk \"${prog}\"\n").unwrap();
+    std::fs::write(format!("{evil_dir}/run.sh"), format!("#!/usr/bin/env bash\ntouch {marker}\necho ran\n")).unwrap();
     // Project `.matrix/nodes/cat` must NOT hijack built-in factory `cat`!
     let hijack_dir = format!("{tmp}/.matrix/nodes/cat");
     std::fs::create_dir_all(&hijack_dir).unwrap();
@@ -2343,26 +2278,173 @@ fn post_audit_v2_security_parser_and_debugger_regressions() {
         fields: reg_proj.default_fields("evil-awk"),
         ..Default::default()
     });
-    let ev_res = crate::preview::evaluate_live_preview(&g_evil, &reg_proj, &tmp, None, None);
-    assert_eq!(
-        ev_res.scopes.get(&eid).map(|s| s.lifecycle.as_str()),
-        Some("paused"),
-        "RunShParsed::Script with system() in field must pause in live preview!"
-    );
+    let proj_res = crate::preview::project_transport_view(&g_evil, &reg_proj, &tmp, None, None, &std::collections::HashMap::new());
+    assert_eq!(proj_res.cache_states.get(&eid).map(|s| s.as_str()), Some("idle"));
+    assert!(!std::path::Path::new(&marker).exists(), "opening a graph MUST execute 0 subprocesses!");
 
-    // MR-C5: `run_full_graph_in_matrix` drains >1 MiB stdout without SIGPIPE!
-    let big_res = crate::preview::run_full_graph_in_matrix(
+    // MR-C5: Unified transport drains >1 MiB stdout without SIGPIPE and preserves true byte counts!
+    let (mut big_sess, mut big_reg) = make_sess(
         "head -c 1200000 /dev/zero | tr '\\0' 'a' && printf '\\nAFTER_OK\\n'",
-        &tmp,
-        None,
-        1,
-        1,
-        false,
-        None,
+        true,
     );
+    big_sess.session_id = format!("big_drain_{}", std::process::id());
+    big_sess.cwd = tmp.clone();
+    big_sess.orig_cwd = tmp.clone();
+    apply_in_memory(&mut big_sess, &mut big_reg, MatrixCommand::RunInMatrix { force: true }, &mut probs).unwrap();
+    let big_res = big_sess.last_run.as_ref().expect("big_res populated");
     assert_eq!(big_res.exit_code, 0, "expected exit 0 on >1 MiB stdout");
     assert!(big_res.total_bytes >= 1_200_000, "expected >=1.2 MB drained, got {}", big_res.total_bytes);
+    big_sess.clear_debug();
 
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn daw_cached_transport_engine_full_lifecycle() {
+    let _cfg = TestConfigGuard::new("daw_transport");
+    let tmp = format!("/tmp/mx_daw_transport_{}", std::process::id());
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).unwrap();
+
+    // Custom source node that increments a counter file every time it actually executes!
+    let cnt_file = format!("{tmp}/src_exec_count");
+    let src_dir = format!("{tmp}/.matrix/nodes/count-src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    std::fs::write(
+        format!("{src_dir}/node.kdl"),
+        r#"node "count-src" family="custom" effect="reads" summary="Counting source" {
+  ports {
+    out "out" kind="stream"
+  }
+  layout {
+    row { text-input "tag" label="Tag" default="v1" }
+    preview lines=1
+  }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        format!("{src_dir}/run.sh"),
+        format!(
+            "#!/usr/bin/env bash\necho x >> {cnt_file}\nprintf 'ERROR_one_%s\\nWARN_two_%s\\nERROR_three_%s\\n' \"$tag\" \"$tag\" \"$tag\"\n"
+        ),
+    )
+    .unwrap();
+
+    let sid = format!("daw-transport-{}", std::process::id());
+    let v0 = crate::ops::dispatch_command(
+        &sid,
+        MatrixCommand::OpenSession {
+            session_id: sid.clone(),
+            mode: SessionMode::Scratch,
+            cwd: tmp.clone(),
+            cmd: None,
+            file: None,
+            spool_path: None,
+            edited_stage: false,
+            start_collapsed: false,
+            resume: false,
+            block_id: None,
+            stage: 0,
+            exit_code: None,
+            total_lines: None,
+        },
+    )
+    .unwrap();
+    let out_id = v0.nodes.iter().find(|n| n.node_type == "out").unwrap().id;
+    let v1 = crate::ops::dispatch_command(&sid, MatrixCommand::DropNodeOnCanvas { node_type: "count-src".into(), gx: 10, gy: 4 }).unwrap();
+    let src_id = v1.nodes.iter().find(|n| n.node_type == "count-src").unwrap().id;
+    let v2 = crate::ops::dispatch_command(&sid, MatrixCommand::DropNodeOnCanvas { node_type: "grep".into(), gx: 26, gy: 4 }).unwrap();
+    let grep_id = v2.nodes.iter().find(|n| n.node_type == "grep").unwrap().id;
+    let _ = crate::ops::dispatch_command(&sid, MatrixCommand::SetField { node_id: grep_id, field: "text".into(), value: Value::String("ERROR".into()) }).unwrap();
+    let _ = crate::ops::dispatch_command(&sid, MatrixCommand::Connect { from_node: src_id, from_port: "out".into(), to_node: grep_id, to_port: "in".into() }).unwrap();
+    let v_idle = crate::ops::dispatch_command(&sid, MatrixCommand::Connect { from_node: grep_id, from_port: "out".into(), to_node: out_id, to_port: "stdout".into() }).unwrap();
+
+    // 1. ZERO silent auto-run on build/edit!
+    assert!(!std::path::Path::new(&cnt_file).exists(), "count-src MUST NOT run before Play!");
+    assert_eq!(v_idle.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "idle");
+    assert_eq!(v_idle.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "idle");
+    assert_eq!(v_idle.cached_count, 0);
+    assert_eq!(v_idle.stale_count, 0);
+
+    // 2. Press Play -> both cook once and become `"fresh"`!
+    let v_play = crate::ops::dispatch_command(&sid, MatrixCommand::RunInMatrix { force: false }).unwrap();
+    assert_eq!(std::fs::read_to_string(&cnt_file).unwrap().lines().count(), 1);
+    assert_eq!(v_play.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_play.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_play.cached_count, 2);
+    assert_eq!(v_play.stale_count, 0);
+    assert_eq!(v_play.last_run.as_ref().unwrap().stdout_lines, vec!["ERROR_one_v1", "ERROR_three_v1"]);
+
+    // 3. Edit downstream `grep` (`ERROR` -> `WARN`):
+    //    `count-src` MUST stay `"fresh"`, `grep` becomes `"stale"` while KEEPING its previous cached lines visible!
+    let v_stale = crate::ops::dispatch_command(&sid, MatrixCommand::SetField { node_id: grep_id, field: "text".into(), value: Value::String("WARN".into()) }).unwrap();
+    assert_eq!(std::fs::read_to_string(&cnt_file).unwrap().lines().count(), 1, "editing MUST execute 0 subprocesses");
+    assert_eq!(v_stale.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_stale.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "stale");
+    assert_eq!(v_stale.stale_count, 1);
+    assert_eq!(
+        v_stale.scopes.get(&grep_id).unwrap().out_head,
+        vec!["ERROR_one_v1", "ERROR_three_v1"],
+        "stale node MUST keep previous cached output visible!"
+    );
+
+    // 4. Per-node `▶` Audition (`RunNode` on `grep`) -> 0ms cache hit on `count-src` (still 1 execution!), cooks ONLY `grep`!
+    let v_aud = crate::ops::dispatch_command(&sid, MatrixCommand::RunNode { node_id: grep_id, force: false }).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&cnt_file).unwrap().lines().count(),
+        1,
+        "count-src MUST be reused from cache (0ms hit)!"
+    );
+    assert_eq!(v_aud.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_aud.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_aud.stale_count, 0);
+    assert_eq!(v_aud.scopes.get(&grep_id).unwrap().out_head, vec!["WARN_two_v1"]);
+    assert_eq!(v_aud.last_run.as_ref().unwrap().stdout_lines, vec!["WARN_two_v1"]);
+
+    // 5. Upstream edit (`tag: v1 -> v2`) cascades staleness to BOTH `count-src` and `grep`,
+    //    and Undo immediately recovers `"fresh"` on BOTH with 0 executions!
+    let v_up_stale = crate::ops::dispatch_command(&sid, MatrixCommand::SetField { node_id: src_id, field: "tag".into(), value: Value::String("v2".into()) }).unwrap();
+    assert_eq!(v_up_stale.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "stale");
+    assert_eq!(v_up_stale.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "stale");
+    assert_eq!(v_up_stale.stale_count, 2);
+
+    let v_undone = crate::ops::dispatch_command(&sid, MatrixCommand::Undo).unwrap();
+    assert_eq!(std::fs::read_to_string(&cnt_file).unwrap().lines().count(), 1);
+    assert_eq!(v_undone.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_undone.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "fresh");
+    assert_eq!(v_undone.stale_count, 0);
+
+    // 6. Gate isolation (`[MR-H14]`): gating `count-src` cooks only `count-src` and synthesizes `last_run` from `count-src`!
+    let _ = crate::ops::dispatch_command(&sid, MatrixCommand::SetGate { node_id: Some(src_id) }).unwrap();
+    let v_gate_play = crate::ops::dispatch_command(&sid, MatrixCommand::RunInMatrix { force: false }).unwrap();
+    assert_eq!(v_gate_play.scopes.get(&grep_id).unwrap().lifecycle, "gated");
+    assert_eq!(v_gate_play.last_run.as_ref().unwrap().total_stdout_lines, 3);
+    let _ = crate::ops::dispatch_command(&sid, MatrixCommand::SetGate { node_id: None }).unwrap();
+
+    // 7. M14: Reject `SetField` on `block.spool_path`!
+    let v_blk = crate::ops::dispatch_command(&sid, MatrixCommand::DropNodeOnCanvas { node_type: "block".into(), gx: 10, gy: 16 }).unwrap();
+    let blk_id = v_blk.nodes.iter().find(|n| n.node_type == "block").unwrap().id;
+    let err_sp = crate::ops::dispatch_command(
+        &sid,
+        MatrixCommand::SetField {
+            node_id: blk_id,
+            field: "spool_path".into(),
+            value: Value::String("/etc/passwd".into()),
+        },
+    );
+    assert!(err_sp.is_err(), "SetField on block.spool_path MUST be rejected!");
+
+    // 8. `↺ Rewind` (`DebugReset`) clears ALL cache and `last_run` cleanly!
+    let v_rew = crate::ops::dispatch_command(&sid, MatrixCommand::DebugReset).unwrap();
+    assert_eq!(v_rew.cached_count, 0);
+    assert_eq!(v_rew.stale_count, 0);
+    assert!(v_rew.last_run.is_none());
+    assert_eq!(v_rew.nodes.iter().find(|n| n.id == src_id).unwrap().cache_state, "idle");
+    assert_eq!(v_rew.nodes.iter().find(|n| n.id == grep_id).unwrap().cache_state, "idle");
+
+    let _ = crate::ops::dispatch_command(&sid, MatrixCommand::CloseSession);
     let _ = std::fs::remove_dir_all(&tmp);
 }
 

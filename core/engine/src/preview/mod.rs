@@ -1,49 +1,32 @@
-//! Hard-bounded live preview & Scope oscilloscope telemetry runner.
+//! Hard-bounded DAW Cached Transport Engine & Scope oscilloscope telemetry runner.
 //!
-//! Safety guarantees:
-//!   - Reads at most `MAX_PREVIEW_BYTES` (1 MiB) stdout and 32 KiB stderr.
-//!   - Evaluates pinned terminal block snapshots instantly AND safely previews
-//!     non-mutating root `pure` / `reads` sources (`cat`, user `reads`, safe pure commands).
-//!   - NEVER executes `changes`, `interactive`, or `unknown` nodes (unless a
-//!     `Script` node explicitly has `pure_override == true`).
-//!   - Strict shell safety filter blocks redirections, command/process substitutions
-//!     (including inside double quotes), compound wrappers, interpreters, and mutating verbs.
+//! Architecture guarantees:
+//!   - **Zero silent auto-run:** opening or editing a graph executes 0 subprocesses.
+//!   - Reads at most `MAX_PREVIEW_BYTES` (1 MiB) stdout and 32 KiB stderr per node.
+//!   - Caches every cooked node's output spools under deterministic cross-process content hashes
+//!     (`fresh` / `stale` / `idle`), reusing fresh upstream spools in 0ms.
 //!   - Enforces a bounded timeout with RAII process-group (`SIGKILL`) cleanup on ALL exit paths.
-mod debugger;
-mod live;
 mod process;
-mod safety;
+mod transport;
 
-pub use debugger::{
-    compute_step_order, overlay_debug_scopes, record_interactive_debug_step,
-    run_single_debug_node, synthesize_debug_run_result, DebugStepOutcome,
+pub use process::{read_bounded_spool, strip_ansi_clean, suggest_cli_flags};
+pub use transport::{
+    compute_node_ancestors_order, compute_signatures, compute_step_order, project_transport_view,
+    record_interactive_node, run_single_node, synthesize_run_result, SignatureReport, StepOutcome,
+    TransportProjection, TransportRunCtx,
 };
-pub use live::evaluate_live_preview;
-pub use process::{
-    read_bounded_spool, run_full_graph_in_matrix, strip_ansi_clean, suggest_cli_flags,
-};
-pub(crate) use safety::is_node_risky;
-pub use safety::is_safe_pure_bash;
+pub(crate) use transport::{is_active_sink, is_node_risky, resolve_passthrough_source};
 
-use crate::graph::GraphState;
-use crate::nodes::NodeRegistry;
-use crate::protocol::{EffectReceipt, NodeScope, RunResult};
-use crate::session::DebugStepRecord;
+use crate::protocol::{NodeScope, RunResult};
 use process::{compute_line_diff, count_lines, head_lines, is_allowed_capture_path, read_bounded_file};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 pub const MAX_PREVIEW_BYTES: usize = 1024 * 1024;
 pub const MAX_STDERR_BYTES: usize = 32 * 1024;
 pub const MAX_SCOPE_HEAD_LINES: usize = 250;
 pub const MAX_STDERR_HEAD_LINES: usize = 80;
-pub const PREVIEW_TIMEOUT_MS: u64 = 2000;
 pub const RUN_IN_MATRIX_TIMEOUT_MS: u64 = 10_000;
 pub const MAX_HELP_BYTES: usize = 64 * 1024;
-
-pub struct LivePreviewResult {
-    pub scopes: HashMap<u32, NodeScope>,
-    pub effects: Vec<EffectReceipt>,
-}
 
 /// Shared source input for canonical `OUT` aggregation across live preview, debug scope overlay,
 /// and debug `RunResult` synthesis (preventing stderr duplication, `OUT.stderr` drops, and `OUT.exit` order bugs).
@@ -320,16 +303,6 @@ pub struct RunResultMeta<'a> {
     pub prev: Option<&'a RunResult>,
     pub rev: u64,
     pub data_rev: u64,
-}
-
-pub struct DebugRunCtx<'a> {
-    pub session_id: &'a str,
-    pub graph: &'a GraphState,
-    pub reg: &'a NodeRegistry,
-    pub cwd: &'a str,
-    pub completed: &'a HashMap<u32, DebugStepRecord>,
-    pub pinned_node_id: Option<u32>,
-    pub session_spool: Option<&'a str>,
 }
 
 

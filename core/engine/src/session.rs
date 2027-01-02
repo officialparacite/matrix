@@ -2,10 +2,10 @@
 //!
 //! Hard-bounded (max 32 sessions, max 32 scratch scripts, automatic >24h stale sweep).
 use crate::graph::GraphState;
-use crate::protocol::{EffectReceipt, InteractiveStepSpec, NodeScope, RunResult, ScratchInfo, SessionMode};
+use crate::protocol::{InteractiveStepSpec, NodeScope, RunResult, ScratchInfo, SessionMode};
 use crate::quoting::sanitize_session_stem;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
@@ -46,13 +46,8 @@ pub struct UndoSnapshot {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct SessionViewCache {
+pub struct CanSplitCache {
     pub data_rev: u64,
-    pub cwd: String,
-    #[serde(default)]
-    pub scopes: HashMap<u32, NodeScope>,
-    #[serde(default)]
-    pub effects: Vec<EffectReceipt>,
     #[serde(default)]
     pub can_split: HashMap<u32, bool>,
 }
@@ -71,8 +66,9 @@ pub struct SubGridFrame {
     pub lane: String,
 }
 
+/// Content-addressed cached execution output for one node in the DAW Transport Engine.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct DebugStepRecord {
+pub struct CachedNodeRun {
     pub scope: NodeScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout_file: Option<String>,
@@ -82,6 +78,14 @@ pub struct DebugStepRecord {
     pub duration_ms: u64,
     #[serde(default)]
     pub gated: bool,
+    #[serde(default)]
+    pub input_sig: u64,
+    #[serde(default)]
+    pub output_sig: u64,
+    #[serde(default)]
+    pub total_out_bytes: usize,
+    #[serde(default)]
+    pub total_out_lines: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -89,14 +93,21 @@ pub struct DebugSessionState {
     pub active: bool,
     #[serde(default)]
     pub order: Vec<u32>,
+    /// Nodes already stepped/processed during this transport pass (outputs live in `SessionData.node_cache`).
     #[serde(default)]
-    pub completed: HashMap<u32, DebugStepRecord>,
+    pub stepped: Vec<u32>,
     #[serde(default)]
     pub paused_at_breakpoint: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub paused_node_id: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_interactive: Option<InteractiveStepSpec>,
+    /// True when this pass was started with all nodes already fresh (full re-cook pass).
+    #[serde(default)]
+    pub force_recook: bool,
+    /// True for explicit `DebugStep`/`DebugContinue` sessions (keeps done summary visible after last step).
+    #[serde(default)]
+    pub keep_open_on_done: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -127,10 +138,14 @@ pub struct SessionData {
     pub last_run: Option<RunResult>,
     #[serde(default)]
     pub subgrid_stack: Vec<SubGridFrame>,
+    /// Persistent per-node execution cache keyed by `node_id` (survives edits so unchanged upstream
+    /// nodes stay `"fresh"` while edited/downstream nodes transition to `"stale"` with old output visible!).
+    #[serde(default)]
+    pub node_cache: HashMap<u32, CachedNodeRun>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<DebugSessionState>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub view_cache: Option<SessionViewCache>,
+    pub can_split_cache: Option<CanSplitCache>,
 }
 
 impl SessionData {
@@ -160,8 +175,9 @@ impl SessionData {
             scratch: None,
             last_run: None,
             subgrid_stack: Vec::new(),
+            node_cache: HashMap::new(),
             debug: None,
-            view_cache: None,
+            can_split_cache: None,
         }
     }
 
@@ -182,10 +198,48 @@ impl SessionData {
         self.redo.clear();
     }
 
-    pub fn clear_debug(&mut self) {
+    /// Reset active step/breakpoint playhead and any pending interactive stdin spool WITHOUT
+    /// wiping `self.node_cache` (so edits keep cached upstream outputs fresh and downstream stale).
+    pub fn clear_debug_playhead(&mut self) {
         if let Some(dbg) = self.debug.take() {
-            cleanup_debug_files(&self.session_id, Some(&dbg));
+            if let Some(ref pi) = dbg.pending_interactive {
+                if let Some(ref f) = pi.stdin_file {
+                    let p = PathBuf::from(f);
+                    if p.starts_with(sessions_dir()) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+            }
         }
+    }
+
+    /// Remove cached spool files for node IDs no longer present in `self.graph.nodes`.
+    pub fn prune_node_cache(&mut self) {
+        if self.node_cache.is_empty() {
+            return;
+        }
+        let live: HashSet<u32> = self.graph.nodes.iter().map(|n| n.id).collect();
+        let dir = sessions_dir();
+        self.node_cache.retain(|nid, rec| {
+            if live.contains(nid) {
+                true
+            } else {
+                for f in [&rec.stdout_file, &rec.stderr_file].into_iter().flatten() {
+                    let p = PathBuf::from(f);
+                    if p.starts_with(&dir) {
+                        let _ = std::fs::remove_file(p);
+                    }
+                }
+                false
+            }
+        });
+    }
+
+    /// Full DAW Rewind: clear playhead AND delete all cached node outputs + spool files.
+    pub fn clear_debug(&mut self) {
+        let dbg = self.debug.take();
+        let cache = std::mem::take(&mut self.node_cache);
+        cleanup_debug_files(&self.session_id, dbg.as_ref(), Some(&cache));
     }
 }
 
@@ -553,10 +607,14 @@ pub fn write_debug_spool(session_id: &str, node_id: u32, ext: &str, bytes: &[u8]
     Ok(p.to_string_lossy().to_string())
 }
 
-pub fn cleanup_debug_files(session_id: &str, dbg: Option<&DebugSessionState>) {
+pub fn cleanup_debug_files(
+    session_id: &str,
+    dbg: Option<&DebugSessionState>,
+    node_cache: Option<&HashMap<u32, CachedNodeRun>>,
+) {
     let dir = sessions_dir();
-    if let Some(d) = dbg {
-        for rec in d.completed.values() {
+    if let Some(cache) = node_cache {
+        for rec in cache.values() {
             for f in [&rec.stdout_file, &rec.stderr_file].into_iter().flatten() {
                 let p = PathBuf::from(f);
                 if p.starts_with(&dir) {
@@ -564,6 +622,8 @@ pub fn cleanup_debug_files(session_id: &str, dbg: Option<&DebugSessionState>) {
                 }
             }
         }
+    }
+    if let Some(d) = dbg {
         if let Some(ref pi) = d.pending_interactive {
             if let Some(ref f) = pi.stdin_file {
                 let p = PathBuf::from(f);
@@ -599,9 +659,9 @@ pub fn delete_session(session_id: &str) {
                 let _ = std::fs::remove_file(sp);
             }
         }
-        cleanup_debug_files(session_id, sess.debug.as_ref());
+        cleanup_debug_files(session_id, sess.debug.as_ref(), Some(&sess.node_cache));
     } else {
-        cleanup_debug_files(session_id, None);
+        cleanup_debug_files(session_id, None, None);
     }
     let comp = session_path(session_id);
     let _ = std::fs::remove_file(&comp);
