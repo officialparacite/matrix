@@ -3,18 +3,22 @@
 //! Recognizes:
 //!   - Pipelines (`|`), logical triggers (`&&`, `||`)
 //!   - Scalar argument substitutions (`"$(cmd)"`) & variable fan-out (`_vN=$(cmd); ... "$_vN"`)
-//!   - List `For each` loops (`for f in ...; do [ -e "$f" ] || continue; ...; done`)
 //!   - Canonical deterministic stream fan-out subshells (`( _m1=$(mktemp); trap ... )`)
-//!   - Stderr redirects (`2> file`, `2>&1`)
-//!   - Factory node `[read]` patterns + custom `.toml` template patterns (e.g. `Top errors`)
+//!   - Factory & user KDL `read` rules + inline custom node templates
 //!   - Lossless `Command` / `Script` fallback for anything unrecognized
 use crate::graph::{GraphNode, GraphState, GraphWire};
 use crate::nodes::NodeRegistry;
 use crate::protocol::{PortKind, WireRole};
+use crate::quoting::quote_arg;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::os::unix::process::CommandExt;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+const SHFMT_TIMEOUT_MS: u64 = 5000;
+const MAX_SHFMT_JSON_BYTES: u64 = 4 * 1024 * 1024;
 
 /// Check `shfmt --version` is installed and reports v3.x.
 pub fn shfmt_version() -> Result<String, String> {
@@ -33,29 +37,99 @@ pub fn shfmt_version() -> Result<String, String> {
 }
 
 /// Run `shfmt -ln bash --to-json` on `src` and return the parsed JSON AST.
+/// Feeds stdin on a worker thread and drains stdout/stderr concurrently with a bounded timeout
+/// so scripts >64 KiB can never deadlock the pipe buffers.
 pub fn parse_to_json(src: &str) -> Result<Value, String> {
-    let mut child = Command::new("shfmt")
-        .args(["-ln", "bash", "--to-json"])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to launch shfmt: {e}"))?;
-    if let Some(mut stdin) = child.stdin.take() {
-        let _ = stdin.write_all(src.as_bytes());
+    let mut child = unsafe {
+        Command::new("shfmt")
+            .args(["-ln", "bash", "--to-json"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            })
+            .spawn()
+            .map_err(|e| format!("failed to launch shfmt: {e}"))?
+    };
+    let pid = child.id() as i32;
+    let src_bytes = src.as_bytes().to_vec();
+    let in_h = child.stdin.take().map(|mut stdin| {
+        std::thread::spawn(move || {
+            let _ = stdin.write_all(&src_bytes);
+        })
+    });
+    let out_h = child.stdout.take().map(|mut o| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut o).take(MAX_SHFMT_JSON_BYTES).read_to_end(&mut buf);
+            buf
+        })
+    });
+    let err_h = child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = (&mut e).take(64 * 1024).read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(SHFMT_TIMEOUT_MS);
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    unsafe {
+                        libc::kill(-pid, libc::SIGKILL);
+                    }
+                    let _ = child.wait();
+                    if let Some(h) = in_h {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = out_h {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = err_h {
+                        let _ = h.join();
+                    }
+                    return Err("shfmt timed out".to_string());
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(e) => {
+                unsafe {
+                    libc::kill(-pid, libc::SIGKILL);
+                }
+                let _ = child.wait();
+                if let Some(h) = in_h {
+                    let _ = h.join();
+                }
+                if let Some(h) = out_h {
+                    let _ = h.join();
+                }
+                if let Some(h) = err_h {
+                    let _ = h.join();
+                }
+                return Err(format!("shfmt wait failed: {e}"));
+            }
+        }
+    };
+    if let Some(h) = in_h {
+        let _ = h.join();
     }
-    let out = child
-        .wait_with_output()
-        .map_err(|e| format!("shfmt wait failed: {e}"))?;
-    if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+    let stdout = out_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    let stderr = err_h.and_then(|h| h.join().ok()).unwrap_or_default();
+    if !status.success() {
+        let err = String::from_utf8_lossy(&stderr).trim().to_string();
         return Err(if err.is_empty() {
             "bash syntax error".to_string()
         } else {
             err
         });
     }
-    serde_json::from_slice(&out.stdout).map_err(|e| format!("invalid shfmt JSON: {e}"))
+    serde_json::from_slice(&stdout).map_err(|e| format!("invalid shfmt JSON: {e}"))
 }
 
 /// Validate bash syntax using `shfmt`.
@@ -106,18 +180,50 @@ fn slice_span<'a>(src: &'a str, node: &Value) -> &'a str {
     ""
 }
 
+fn unescape_posix_lit(raw: &str, in_double_quotes: bool) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            if let Some(&next) = chars.peek() {
+                if !in_double_quotes || matches!(next, '"' | '\\' | '$' | '`' | '\n') {
+                    chars.next();
+                    if next != '\n' {
+                        out.push(next);
+                    }
+                    continue;
+                }
+            }
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// Extract plain unquoted text of a shfmt `Word`, or `None` if it contains dynamic parts
-/// (such as `$(...)` or `$var`).
+/// (such as `$(...)`, `$var`, `$'...'` ANSI-C strings, or `$"..."` locale strings).
 fn word_literal(word: &Value) -> Option<String> {
     let parts = word.get("Parts")?.as_array()?;
     let mut out = String::new();
     for p in parts {
         match p.get("Type")?.as_str()? {
-            "Lit" | "SglQuoted" => out.push_str(p.get("Value")?.as_str()?),
+            "Lit" => {
+                out.push_str(&unescape_posix_lit(p.get("Value")?.as_str()?, false));
+            }
+            "SglQuoted" => {
+                // Reject `$'...'` ANSI-C strings so `\n`/`\t` escapes stay verbatim in `command`
+                if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
+                    return None;
+                }
+                out.push_str(p.get("Value")?.as_str()?);
+            }
             "DblQuoted" => {
+                if p.get("Dollar").and_then(|d| d.as_bool()).unwrap_or(false) {
+                    return None;
+                }
                 for inner in p.get("Parts")?.as_array()? {
                     if inner.get("Type").and_then(|t| t.as_str()) == Some("Lit") {
-                        out.push_str(inner.get("Value")?.as_str()?);
+                        out.push_str(&unescape_posix_lit(inner.get("Value")?.as_str()?, true));
                     } else {
                         return None;
                     }
@@ -149,18 +255,16 @@ fn word_cmd_subst<'a>(src: &'a str, word: &Value) -> Option<&'a str> {
         _ => return None,
     };
     let stmts = cs.get("Stmts")?.as_array()?;
-    let first = stmts.first()?;
-    let last = stmts.last()?;
-    let s = first.get("Pos")?.get("Offset")?.as_u64()? as usize;
-    let e = last.get("End")?.get("Offset")?.as_u64()? as usize;
-    if s <= e && e <= src.len() {
+    let (s, _) = span_of(stmts.first()?)?;
+    let (_, e) = span_of(stmts.last()?)?;
+    if s <= e && e <= src.len() && src.is_char_boundary(s) && src.is_char_boundary(e) {
         Some(src[s..e].trim())
     } else {
         None
     }
 }
 
-/// If `word` is `"$var"` or `$var`, return the variable name.
+/// If `word` is a plain `"$var"` or `$var` (with ZERO expansion modifiers), return the variable name.
 fn word_param_ref(word: &Value) -> Option<String> {
     let parts = word.get("Parts")?.as_array()?;
     if parts.len() != 1 {
@@ -179,9 +283,17 @@ fn word_param_ref(word: &Value) -> Option<String> {
         }
         _ => return None,
     };
-    // Exclude `"${arr[@]}"` (has Index)
-    if pe.get("Index").is_some() {
-        return None;
+    // Reject any parameter expansion modifier (`${arr[@]}`, `${foo:-bar}`, `${#foo}`, `${foo/a/b}`, etc.)
+    const MOD_KEYS: &[&str] = &[
+        "Index", "Exp", "Length", "Excl", "Width", "Slice", "Repl", "Names", "Modifiers",
+        "NestedParam",
+    ];
+    for key in MOD_KEYS {
+        if let Some(v) = pe.get(*key) {
+            if !v.is_null() && v.as_bool() != Some(false) {
+                return None;
+            }
+        }
     }
     pe.get("Param")?.get("Value")?.as_str().map(|s| s.to_string())
 }
@@ -263,7 +375,17 @@ pub fn script_can_split(code: &str, reg: &NodeRegistry) -> bool {
     };
     match cmd.get("Type").and_then(|t| t.as_str()).unwrap_or("") {
         "BinaryCmd" => cmd.get("Op").and_then(|o| o.as_str()).unwrap_or("") == "|",
-        "Subshell" => true,
+        "Subshell" => {
+            let sub_stmts = cmd.get("Stmts").and_then(|s| s.as_array());
+            sub_stmts
+                .map(|arr| {
+                    arr.len() >= 4
+                        && is_matrix_var_assign(&arr[0])
+                            .map(|(v, _)| v.starts_with("_m"))
+                            .unwrap_or(false)
+                })
+                .unwrap_or(false)
+        }
         "CallExpr" => match_call_expr(trimmed, first, reg).is_some(),
         _ => false,
     }
@@ -523,7 +645,11 @@ impl<'a> AstToGraph<'a> {
             if stages.len() - i >= 2 {
                 for end in (i + 2..=stages.len()).rev() {
                     if let (Some((s0, _)), Some((_, e1))) = (span_of(stages[i]), span_of(stages[end - 1])) {
-                        if e1 <= self.src.len() {
+                        if s0 <= e1
+                            && e1 <= self.src.len()
+                            && self.src.is_char_boundary(s0)
+                            && self.src.is_char_boundary(e1)
+                        {
                             let slice = self.src[s0..e1].trim();
                             if let Some((ntype, fields)) = match_custom_pipeline_node(slice, self.reg) {
                                 matched_multi = Some((end, ntype, fields, (s0, e1)));
@@ -589,14 +715,28 @@ impl<'a> AstToGraph<'a> {
         if !trap_txt.starts_with("trap ") || !trap_txt.contains(&var_name) {
             return None;
         }
-        // Statement 2 must redirect `>` into `"$_mN"`
+        // Statement 2 must redirect `>` (FD 1) into `"$_mN"`
         let prod_stmt = &stmts[2];
         if !stmt_has_redir_to_var(prod_stmt, ">", &var_name) {
             return None;
         }
-        // Strip the trailing `> "$_mN"` from producer text and parse it cleanly
+        // Transactional phase: parse producer AND every consumer into local graphs BEFORE mutating `self.graph`!
         let prod_raw = strip_redir_span(self.src, prod_stmt, ">", &var_name)?;
         let prod_sub = parse_bash_to_graph(&prod_raw, self.reg, false).ok()?;
+        if prod_sub.nodes.is_empty() {
+            return None;
+        }
+        let mut cons_subs: Vec<GraphState> = Vec::with_capacity(stmts.len() - 3);
+        for cons_st in &stmts[3..] {
+            let cons_raw = strip_redir_span(self.src, cons_st, "<", &var_name)?;
+            let cons_sub = parse_bash_to_graph(&cons_raw, self.reg, false).ok()?;
+            if cons_sub.nodes.is_empty() {
+                return None;
+            }
+            cons_subs.push(cons_sub);
+        }
+
+        // All parsed cleanly — now merge atomically into `self.graph`
         let prod_idx_before = self.graph.nodes.len();
         let prod_out_id = self.merge_subgraph(prod_sub, gx, gy)?;
         let prod_first_id = self
@@ -615,12 +755,29 @@ impl<'a> AstToGraph<'a> {
 
         let mut last_branch_out = prod_out_id;
         let mut cur_branch_y = gy;
-        for cons_st in &stmts[3..] {
-            let cons_raw = strip_redir_span(self.src, cons_st, "<", &var_name)?;
-            let cons_sub = parse_bash_to_graph(&cons_raw, self.reg, false).ok()?;
+        for cons_sub in cons_subs {
+            // Find the pipeline entry node (skip Capture-only arg producers like `echo err` in `grep "$(echo err)"`)
+            let entry_local_idx = cons_sub
+                .nodes
+                .iter()
+                .position(|cn| {
+                    let is_capture_only = cons_sub
+                        .wires
+                        .iter()
+                        .filter(|w| w.from_node == cn.id)
+                        .all(|w| w.role == WireRole::Capture)
+                        && cons_sub.wires.iter().any(|w| w.from_node == cn.id);
+                    !is_capture_only
+                })
+                .unwrap_or(0);
             let first_idx_before = self.graph.nodes.len();
             let cons_out = self.merge_subgraph(cons_sub, branch_x, cur_branch_y)?;
-            let cons_in = self.graph.nodes.get(first_idx_before)?.id;
+            let cons_in = self
+                .graph
+                .nodes
+                .get(first_idx_before + entry_local_idx)
+                .or_else(|| self.graph.nodes.get(first_idx_before))?
+                .id;
             let wid = self.graph.alloc_wire_id();
             self.graph.wires.push(GraphWire {
                 id: wid,
@@ -645,50 +802,74 @@ impl<'a> AstToGraph<'a> {
     fn parse_call_expr(&mut self, st: &Value, gx: i32, gy: i32) -> Option<(u32, u32, i32)> {
         // Check for recognized factory node (including wired scalar arg `"$(...)"` or `"$_vN"`)
         if let Some(matched) = match_call_expr(self.src, st, self.reg) {
-            let mut node_gx = gx;
-            let mut wired_sources: Vec<(String, u32)> = Vec::new();
+            // Validate all VarRefs exist and all CmdSubsts parse cleanly BEFORE mutating `self.graph`!
+            let mut prepared: Vec<(String, Result<GraphState, u32>)> = Vec::new();
+            let mut all_valid = true;
             for (field_name, arg_src) in matched.wired_fields {
                 match arg_src {
                     WiredArgSource::CmdSubst(inner_cmd) => {
-                        if let Ok(sub) = parse_bash_to_graph(&inner_cmd, self.reg, false) {
-                            if let Some(prod_id) = self.merge_subgraph(sub, gx, gy + 12) {
-                                wired_sources.push((field_name, prod_id));
-                                node_gx = node_gx.max(gx + 20);
+                        match parse_bash_to_graph(&inner_cmd, self.reg, false) {
+                            Ok(sub) if !sub.nodes.is_empty() => {
+                                prepared.push((field_name, Ok(sub)));
+                            }
+                            _ => {
+                                all_valid = false;
+                                break;
                             }
                         }
                     }
                     WiredArgSource::VarRef(vname) => {
                         if let Some(&prod_id) = self.var_producers.get(&vname) {
-                            wired_sources.push((field_name, prod_id));
+                            prepared.push((field_name, Err(prod_id)));
+                        } else {
+                            all_valid = false;
+                            break;
                         }
                     }
                 }
             }
-            let nid = self.graph.alloc_node_id();
-            self.graph.nodes.push(GraphNode {
-                id: nid,
-                node_type: matched.node_type,
-                gx: node_gx,
-                gy,
-                fields: matched.fields,
-                span: span_of(st),
-                raw_cmd: Some(matched.raw_cmd),
-                alt_matches: matched.alt_matches,
-                ..Default::default()
-            });
-            for (field_name, prod_id) in wired_sources {
-                let wid = self.graph.alloc_wire_id();
-                self.graph.wires.push(GraphWire {
-                    id: wid,
-                    from_node: prod_id,
-                    from_port: "out".to_string(),
-                    to_node: nid,
-                    to_port: format!("arg:{field_name}"),
-                    kind: PortKind::Value,
-                    role: WireRole::Capture,
+            if all_valid {
+                let mut node_gx = gx;
+                let mut wired_sources: Vec<(String, u32)> = Vec::new();
+                for (field_name, src_item) in prepared {
+                    match src_item {
+                        Ok(sub) => {
+                            if let Some(prod_id) = self.merge_subgraph(sub, gx, gy + 12) {
+                                wired_sources.push((field_name, prod_id));
+                                node_gx = node_gx.max(gx + 20);
+                            }
+                        }
+                        Err(prod_id) => {
+                            wired_sources.push((field_name, prod_id));
+                        }
+                    }
+                }
+                let nid = self.graph.alloc_node_id();
+                self.graph.nodes.push(GraphNode {
+                    id: nid,
+                    node_type: matched.node_type,
+                    gx: node_gx,
+                    gy,
+                    fields: matched.fields,
+                    span: span_of(st),
+                    raw_cmd: Some(matched.raw_cmd),
+                    alt_matches: matched.alt_matches,
+                    ..Default::default()
                 });
+                for (field_name, prod_id) in wired_sources {
+                    let wid = self.graph.alloc_wire_id();
+                    self.graph.wires.push(GraphWire {
+                        id: wid,
+                        from_node: prod_id,
+                        from_port: "out".to_string(),
+                        to_node: nid,
+                        to_port: format!("arg:{field_name}"),
+                        kind: PortKind::Value,
+                        role: WireRole::Capture,
+                    });
+                }
+                return Some((nid, nid, node_gx + 20));
             }
-            return Some((nid, nid, node_gx + 20));
         }
 
         // Unrecognized simple command -> Command node (preserving exact raw text!)
@@ -746,7 +927,15 @@ fn flatten_pipe<'a>(st: &'a Value, out: &mut Vec<&'a Value>) {
 fn find_matching_redir<'a>(st: &'a Value, op: &str, var_name: &str) -> Option<&'a Value> {
     if let Some(redirs) = st.get("Redirs").and_then(|r| r.as_array()) {
         if let Some(r) = redirs.iter().find(|r| {
-            r.get("Op").and_then(|o| o.as_str()) == Some(op)
+            // Check FD number: only allow default FD (None) or explicit "1" for `>` / "0" for `<`
+            let fd_ok = match r.get("N").and_then(|n| n.get("Value")).and_then(|v| v.as_str()) {
+                None => true,
+                Some("1") if op == ">" => true,
+                Some("0") if op == "<" => true,
+                _ => false,
+            };
+            fd_ok
+                && r.get("Op").and_then(|o| o.as_str()) == Some(op)
                 && r.get("Word").and_then(word_param_ref).as_deref() == Some(var_name)
         }) {
             return Some(r);
@@ -778,7 +967,14 @@ fn strip_redir_span(src: &str, st: &Value, op: &str, var_name: &str) -> Option<S
     let (st_s, st_e) = span_of(st)?;
     let target_r = find_matching_redir(st, op, var_name)?;
     let (rs, re) = span_of(target_r)?;
-    if rs < st_s || re > st_e || st_e > src.len() {
+    if rs < st_s
+        || re > st_e
+        || st_e > src.len()
+        || !src.is_char_boundary(st_s)
+        || !src.is_char_boundary(rs)
+        || !src.is_char_boundary(re)
+        || !src.is_char_boundary(st_e)
+    {
         return None;
     }
     let before = src[st_s..rs].trim();
@@ -811,13 +1007,23 @@ struct MatchedCall {
     alt_matches: Vec<String>,
 }
 
+type MatchedItem = (HashMap<String, Value>, Vec<(String, WiredArgSource)>, i32, usize);
+
+fn format_path_token_for_list(tok: &str) -> String {
+    if tok.chars().any(|c| c.is_whitespace() || matches!(c, '\'' | '"')) {
+        quote_arg(tok)
+    } else {
+        tok.to_string()
+    }
+}
+
 fn try_match_item(
     src: &str,
     cmd_name: &str,
     args: &[Value],
     item: &crate::nodes::RegisteredNode,
     reg: &NodeRegistry,
-) -> Option<(HashMap<String, Value>, Vec<(String, WiredArgSource)>, i32, usize)> {
+) -> Option<MatchedItem> {
     let read = item.spec.read.as_ref()?;
     if read.command != cmd_name {
         return None;
@@ -873,20 +1079,29 @@ fn try_match_item(
     if read.positional.len() == 1 && read.positional[0] == "paths" && positionals.len() > 1 {
         let mut lits = Vec::new();
         for w in &positionals {
-            if let Some(lit) = word_literal(w) {
-                lits.push(lit);
-            } else {
-                return None;
-            }
+            let lit = word_literal(w)?;
+            lits.push(format_path_token_for_list(&lit));
         }
         fields.insert("paths".into(), Value::String(lits.join(" ")));
     } else {
         for (pos_w, fname) in positionals.iter().zip(read.positional.iter()) {
+            let has_port = item
+                .spec
+                .ui
+                .controls
+                .iter()
+                .any(|c| c.field == *fname && c.port);
             if let Some(inner) = word_cmd_subst(src, pos_w) {
+                if !has_port {
+                    return None;
+                }
                 wired_fields.push((fname.clone(), WiredArgSource::CmdSubst(inner.to_string())));
                 fields.insert(fname.clone(), Value::String(String::new()));
             } else if let Some(vref) = word_param_ref(pos_w) {
                 if is_matrix_fanout_var(&vref) {
+                    if !has_port {
+                        return None;
+                    }
                     wired_fields.push((fname.clone(), WiredArgSource::VarRef(vref)));
                     fields.insert(fname.clone(), Value::String(String::new()));
                 } else if fname == "paths" {
@@ -894,10 +1109,9 @@ fn try_match_item(
                 } else {
                     return None;
                 }
-            } else if let Some(lit) = word_literal(pos_w) {
-                fields.insert(fname.clone(), Value::String(lit));
             } else {
-                return None;
+                let lit = word_literal(pos_w)?;
+                fields.insert(fname.clone(), Value::String(lit));
             }
         }
     }
@@ -995,7 +1209,14 @@ pub fn reparse_single_command_as(
     }
     let item = reg.get(target_type)?;
     let ast = parse_to_json(trimmed).ok()?;
-    let st = ast.get("Stmts")?.as_array()?.first()?;
+    let stmts = ast.get("Stmts")?.as_array()?;
+    if stmts.len() != 1 {
+        return None;
+    }
+    let st = stmts.first()?;
+    if st.get("Redirs").and_then(|r| r.as_array()).map(|a| !a.is_empty()).unwrap_or(false) {
+        return None;
+    }
     let cmd = st.get("Cmd")?;
     if cmd.get("Type")?.as_str()? != "CallExpr" {
         return None;
@@ -1009,32 +1230,42 @@ pub fn reparse_single_command_as(
     let mut fields = reg.default_fields(&item.spec.id);
     let mut extra: Vec<String> = Vec::new();
     let mut pos: Vec<String> = Vec::new();
+    let mut after_eoo = false;
     for arg in &args[1..] {
-        if let Some(lit) = word_literal(arg) {
-            if lit.starts_with('-') && lit.len() > 1 {
-                if let Some(ref rd) = item.spec.read {
-                    if let Some(fl) = rd.flags.get(&lit) {
-                        fields.insert(fl.clone(), Value::Bool(true));
-                        continue;
-                    }
+        let lit = word_literal(arg)?;
+        if !after_eoo && lit == "--" {
+            after_eoo = true;
+            continue;
+        }
+        if !after_eoo && lit.starts_with('-') && lit.len() > 1 {
+            if let Some(ref rd) = item.spec.read {
+                if let Some(fl) = rd.flags.get(&lit) {
+                    fields.insert(fl.clone(), Value::Bool(true));
+                    continue;
                 }
-                extra.push(lit);
-            } else {
-                pos.push(lit);
             }
+            extra.push(quote_arg(&lit));
+        } else {
+            pos.push(lit);
         }
     }
     if !pos.is_empty() {
         if let Some(ref rd) = item.spec.read {
             if rd.positional.len() == 1 && rd.positional[0] == "paths" {
-                fields.insert("paths".into(), Value::String(pos.join(" ")));
+                let joined = pos.iter().map(|p| format_path_token_for_list(p)).collect::<Vec<_>>().join(" ");
+                fields.insert("paths".into(), Value::String(joined));
             } else {
                 for (p, fname) in pos.iter().zip(rd.positional.iter()) {
                     fields.insert(fname.clone(), Value::String(p.clone()));
                 }
             }
         } else if let Some(first_txt) = item.spec.ui.controls.iter().find(|c| matches!(c.widget.as_str(), "glob" | "file" | "text")) {
-            fields.insert(first_txt.field.clone(), Value::String(pos.join(" ")));
+            let joined = if first_txt.widget == "glob" {
+                pos.iter().map(|p| format_path_token_for_list(p)).collect::<Vec<_>>().join(" ")
+            } else {
+                pos.join(" ")
+            };
+            fields.insert(first_txt.field.clone(), Value::String(joined));
         }
     }
     if !extra.is_empty() {
@@ -1100,7 +1331,12 @@ fn match_single_slot_template(
             Some(out)
         }
         _ => {
-            let unq = middle.trim().trim_matches('\'').to_string();
+            let trimmed = middle.trim();
+            let unq = if let Some(inner) = trimmed.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+                inner.replace("'\\''", "'")
+            } else {
+                trimmed.to_string()
+            };
             out.insert(ctrl.field.clone(), Value::String(unq));
             Some(out)
         }

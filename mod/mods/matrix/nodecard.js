@@ -8,16 +8,15 @@
 import { div } from "gpui-kit";
 import { h_flex, v_flex, Input } from "gpui-base";
 import {
-  CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI,
+  CARD_BG, CARD_SEL, INPUT_BG, BORDER, BORDER_SUBTLE, BORDER_HI, MUTE_ACCENT,
   FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, RED, VIOLET,
-  EFFECT_META, sigColor, familyColor, alpha, cardPortMetrics, portLocalY,
-  portRailWidth, evalVisibleWhen, formatBytes, safeText, truncate,
+  EFFECT_META, sigColor, familyColor, alpha, cardPortMetrics, cardBodyHeight, resizeGripSize,
+  portLocalY, portRailWidth, evalVisibleWhen, formatBytes, safeText, truncate,
 } from "./theme.js";
 
 const MUTE_BG = "#111614";
 const MUTE_BORDER = "#3b4742";
 const MUTE_GRAY = "#7a8882";
-const MUTE_ACCENT = "#52605a";
 
 export function portJack(size, borderW, col, connected, wireState) {
   if (wireState === "dim") {
@@ -86,6 +85,7 @@ export function paletteNodeToCardModel(p) {
  * Shared WYSIWYG Node Card Renderer:
  *   mode = "canvas"  -> full live interactive grid card at absolute `(rect.x, rect.y, rect.w, rect.h)`
  *   mode = "palette" -> exact scaled miniature WYSIWYG preview card inside the Mods Browser shelf!
+ *   mode = "ghost"   -> passive non-interactive drag ghost with unique `mx-ghost-...` IDs (zero ID collisions!)
  */
 export function renderUnifiedNodeCard({
   host,
@@ -97,15 +97,18 @@ export function renderUnifiedNodeCard({
   spotlight = null,
   portWireStateFn = null,
   rawPaletteNode = null,
+  ghostKey = null,
 }) {
   const h = host;
   const isCanvas = mode === "canvas";
+  const isGhost = mode === "ghost";
+  const isPalette = mode === "palette";
   const z = cam.zoom;
   const rw = Math.max(18, Math.round(rect.w));
   const rh = Math.max(12, Math.round(rect.h));
 
   const selected = isCanvas && h.sel.nodeIds.includes(node.id);
-  const isLifted = isCanvas && dragRole === "drag";
+  const isLifted = isGhost || (isCanvas && dragRole === "drag");
   const isDragOrigin = isCanvas && dragRole === "origin";
   const isResizing = isCanvas && dragRole === "resize";
   const isPushed = isCanvas && dragRole === "push";
@@ -358,7 +361,7 @@ export function renderUnifiedNodeCard({
           .child(isTapNode ? "tap" : eff.label)
       );
     }
-    if (!isStartNode && !isOutNode) {
+    if (isPalette && !isStartNode && !isOutNode) {
       headerRight.child(
         div()
           .id(`mx-pal-edit-${node.node_type}`)
@@ -468,117 +471,62 @@ export function renderUnifiedNodeCard({
     .child(headerRight);
 
   // ---- Body Row with Mathematically Exact Absolute Port Rails (0.0px drift!) ----
-  const bodyH = Math.max(12, Math.round(rh - 2 * borderW - headerH - footerH));
+  const bodyH = cardBodyHeight(rh, cam);
   const hidePortLabels = isTapNode;
   const leftRailW = portRailWidth(portsIn, z, padOuter, dotSize, hidePortLabels);
   const rightRailW = portRailWidth(portsOut, z, padOuter, dotSize, hidePortLabels);
   const portRowH = Math.max(dotSize + 2, Math.round(18 * z));
 
-  const leftRail = portsIn.length > 0
-    ? (() => {
-        const rail = div()
-          .relative()
-          .flex_none()
-          .w(leftRailW)
-          .h(bodyH);
-        for (let i = 0; i < portsIn.length; i++) {
-          const p = portsIn[i];
-          const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
-          const wState = isCanvas && portWireStateFn ? portWireStateFn(node, p, "in", spotlight) : "normal";
-          const cy = Math.round(portLocalY(i, portsIn.length, bodyH));
-          let row = h_flex()
-            .absolute()
-            .left(padOuter)
-            .top(Math.round(cy - portRowH / 2))
-            .h(portRowH)
-            .items_center()
-            .gap(Math.max(1.5, 5.5 * z))
-            .child(portJack(dotSize, dotBorder, pCol, Boolean(p.connected), wState))
-            .when(!hidePortLabels, el =>
-              el.child(
-                div()
-                  .text_size(portFs)
-                  .font_weight(wState === "valid" ? 700 : 500)
-                  .text_color(
-                    wState === "dim"
-                      ? alpha(DIM, 0.35)
-                      : wState === "valid"
-                        ? WHITE
-                        : isBypassed
-                          ? "#5c6862"
-                          : p.connected ? WHITE : MUTED
-                  )
-                  .whitespace_nowrap()
-                  .child(truncate(p.label, 10))
-              )
-            );
-          if (isCanvas) {
-            row = row
-              .id(`mx-port-${node.id}-in-${p.id}`)
-              .cursor_crosshair()
-              .on_mouse_down("left", (ev, cx) => {
-                cx.stop_propagation();
-                h.onPortMouseDown(node, p, "in", ev, cx);
-              });
-          }
-          rail.child(row);
-        }
-        return rail;
-      })()
-    : null;
-
-  const rightRail = portsOut.length > 0
-    ? (() => {
-        const rail = div()
-          .relative()
-          .flex_none()
-          .w(rightRailW)
-          .h(bodyH);
-        for (let i = 0; i < portsOut.length; i++) {
-          const p = portsOut[i];
-          const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
-          const wState = isCanvas && portWireStateFn ? portWireStateFn(node, p, "out", spotlight) : "normal";
-          const cy = Math.round(portLocalY(i, portsOut.length, bodyH));
-          let row = h_flex()
-            .absolute()
-            .right(padOuter)
-            .top(Math.round(cy - portRowH / 2))
-            .h(portRowH)
-            .items_center()
-            .gap(Math.max(1.5, 5.5 * z))
-            .when(!hidePortLabels, el =>
-              el.child(
-                div()
-                  .text_size(portFs)
-                  .font_weight(wState === "valid" ? 700 : 500)
-                  .text_color(
-                    wState === "dim"
-                      ? alpha(DIM, 0.35)
-                      : wState === "valid"
-                        ? WHITE
-                        : isBypassed
-                          ? "#5c6862"
-                          : p.connected ? WHITE : MUTED
-                  )
-                  .whitespace_nowrap()
-                  .child(truncate(p.label, 10))
-              )
+  const buildPortRail = (side, ports, railW) => {
+    if (!ports.length) return null;
+    const isIn = side === "in";
+    const rail = div().relative().flex_none().w(railW).h(bodyH);
+    for (let i = 0; i < ports.length; i++) {
+      const p = ports[i];
+      const pCol = isBypassed ? MUTE_GRAY : sigColor(p.kind);
+      const wState = isCanvas && portWireStateFn ? portWireStateFn(node, p, side, spotlight) : "normal";
+      const cy = Math.round(portLocalY(i, ports.length, bodyH));
+      const labelEl = !hidePortLabels
+        ? div()
+            .text_size(portFs)
+            .font_weight(wState === "valid" ? 700 : 500)
+            .text_color(
+              wState === "dim"
+                ? alpha(DIM, 0.35)
+                : wState === "valid"
+                  ? WHITE
+                  : isBypassed
+                    ? "#5c6862"
+                    : p.connected ? WHITE : MUTED
             )
-            .child(portJack(dotSize, dotBorder, pCol, Boolean(p.connected), wState));
-          if (isCanvas) {
-            row = row
-              .id(`mx-port-${node.id}-out-${p.id}`)
-              .cursor_crosshair()
-              .on_mouse_down("left", (ev, cx) => {
-                cx.stop_propagation();
-                h.onPortMouseDown(node, p, "out", ev, cx);
-              });
-          }
-          rail.child(row);
-        }
-        return rail;
-      })()
-    : null;
+            .whitespace_nowrap()
+            .child(truncate(p.label, 10))
+        : null;
+      const jackEl = portJack(dotSize, dotBorder, pCol, Boolean(p.connected), wState);
+      let row = h_flex()
+        .absolute()
+        .top(Math.round(cy - portRowH / 2))
+        .h(portRowH)
+        .items_center()
+        .gap(Math.max(1.5, 5.5 * z));
+      row = isIn ? row.left(padOuter).child(jackEl) : row.right(padOuter);
+      if (labelEl) row = row.child(labelEl);
+      if (!isIn) row = row.child(jackEl);
+      if (isCanvas) {
+        row = row
+          .id(`mx-port-${node.id}-${side}-${p.id}`)
+          .cursor_crosshair()
+          .on_mouse_down("left", (ev, cx) => {
+            cx.stop_propagation();
+            h.onPortMouseDown(node, p, side, ev, cx);
+          });
+      }
+      rail.child(row);
+    }
+    return rail;
+  };
+  const leftRail = buildPortRail("in", portsIn, leftRailW);
+  const rightRail = buildPortRail("out", portsOut, rightRailW);
 
   const centerBody = isTapNode
     ? renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas)
@@ -734,9 +682,9 @@ export function renderUnifiedNodeCard({
                   ? AMBER
                   : selected
                     ? alpha(WHITE, 0.9)
-                    : hasError || hasMissingBin
+                    : hasError
                       ? alpha(RED, 0.85)
-                      : hasWarning
+                      : hasWarning || hasMissingBin
                         ? alpha(AMBER, 0.72)
                         : isNodeHovered
                           ? alpha(famCol, 0.75)
@@ -759,6 +707,22 @@ export function renderUnifiedNodeCard({
     .child(header)
     .child(bodyRow)
     .child(footer);
+
+  if (isGhost) {
+    return div()
+      .id(`mx-ghost-${ghostKey ?? node.id ?? node.node_type ?? "card"}`)
+      .absolute()
+      .left(Math.round(rect.x))
+      .top(Math.round(rect.y))
+      .w(rw)
+      .h(rh)
+      .rounded(cardRadius)
+      .bg(cardBg)
+      .border(borderW)
+      .border_color(cardBorderCol)
+      .overflow_hidden()
+      .child(innerCol);
+  }
 
   if (!isCanvas) {
     return div()
@@ -783,7 +747,7 @@ export function renderUnifiedNodeCard({
   }
 
   const isResizeCornerHot = isResizing || (h.hoverTarget?.kind === "resize" && h.hoverTarget.node?.id === node.id);
-  const gripSz = Math.max(12, Math.round(18 * z));
+  const gripSz = resizeGripSize(z);
 
   const card = div()
     .id(`mx-node-${node.id}`)
@@ -1095,7 +1059,9 @@ function renderTapFaceplate(h, node, bodyH, cam, scope, isCanvas) {
               .child(ctrlPill(`mx-tap-ln-${node.id}`, "#", numsOn, cx => h.toggleTapLineNums(node.id, cx)))
               .child(ctrlPill(`mx-tap-cp-${node.id}`, copiedFresh ? "✓" : "Copy", copiedFresh, cx => {
                 h.copyLinesToClipboard(combined.map(r => r.text), stamp => {
-                  h.tapOpts[node.id] = { ...h.getTapOpts(node.id), copiedAt: stamp };
+                  if (h.graph?.nodes?.some(x => x.id === node.id)) {
+                    h.tapOpts[node.id] = { ...h.getTapOpts(node.id), copiedAt: stamp };
+                  }
                 }, cx);
               }))
           )
@@ -1565,7 +1531,8 @@ function renderLayoutItem(item, ctx, key) {
         el = el
           .id(`mx-sw-${node.id}-${c.field}-${key}`)
           .cursor_pointer()
-          .on_mouse_down("left", (_ev, cx) => {
+          .on_mouse_down("left", (ev, cx) => {
+            if (isBypassed || ev?.modifiers?.alt) return;
             cx.stop_propagation();
             h.setNodeField(node.id, c.field, !on, cx);
           });
@@ -1574,10 +1541,13 @@ function renderLayoutItem(item, ctx, key) {
     }
 
     if (w === "stepper") {
-      const cur = Number(c.value ?? 5);
-      const min = c.min ?? 1;
-      const max = c.max ?? 9999;
-      const step = Math.max(1, Number(c.step ?? 1));
+      const parsedCur = Number(c.value);
+      const min = Number.isFinite(Number(c.min)) ? Number(c.min) : 1;
+      const max = Number.isFinite(Number(c.max)) ? Number(c.max) : 9999;
+      const cur = Number.isFinite(parsedCur) ? parsedCur : Math.max(min, Math.min(max, 5));
+      const rawStep = Number(c.step);
+      const step = Number.isFinite(rawStep) && rawStep > 0 ? rawStep : 1;
+      const roundStep = v => Math.round(v * 10000) / 10000;
       let decEl = div().px(Math.max(1.5, 4.5 * z)).text_size(ctrlFs).text_color(MUTED).child("−");
       let valEl = div().px(Math.max(2, 5 * z)).text_size(ctrlFs).font_weight(700).text_color(isBypassed ? MUTE_GRAY : WHITE).child(String(cur));
       let incEl = div().px(Math.max(1.5, 4.5 * z)).text_size(ctrlFs).text_color(MUTED).child("+");
@@ -1585,23 +1555,26 @@ function renderLayoutItem(item, ctx, key) {
         decEl = decEl
           .id(`mx-step-dec-${node.id}-${c.field}`)
           .cursor_pointer()
-          .on_mouse_down("left", (_ev, cx) => {
+          .on_mouse_down("left", (ev, cx) => {
+            if (isBypassed || ev?.modifiers?.alt) return;
             cx.stop_propagation();
-            h.setNodeField(node.id, c.field, Math.max(min, cur - step), cx);
+            h.setNodeField(node.id, c.field, Math.max(min, roundStep(cur - step)), cx);
           });
         valEl = valEl
           .id(`mx-step-val-${node.id}-${c.field}`)
           .cursor_ns_resize()
           .on_mouse_down("left", (ev, cx) => {
+            if (isBypassed || ev?.modifiers?.alt) return;
             cx.stop_propagation();
             h.startStepperScrubDrag(node, c.field, cur, min, max, ev, cx);
           });
         incEl = incEl
           .id(`mx-step-inc-${node.id}-${c.field}`)
           .cursor_pointer()
-          .on_mouse_down("left", (_ev, cx) => {
+          .on_mouse_down("left", (ev, cx) => {
+            if (isBypassed || ev?.modifiers?.alt) return;
             cx.stop_propagation();
-            h.setNodeField(node.id, c.field, Math.min(max, cur + step), cx);
+            h.setNodeField(node.id, c.field, Math.min(max, roundStep(cur + step)), cx);
           });
       }
       let el = h_flex()
@@ -1621,10 +1594,11 @@ function renderLayoutItem(item, ctx, key) {
         el = el
           .id(`mx-step-${node.id}-${c.field}-${key}`)
           .on_scroll_wheel((ev, cx) => {
+            if (isBypassed) return;
             cx.stop_propagation();
             const dy = Number(ev?.delta?.y ?? 0);
             if (dy === 0) return;
-            const next = Math.max(min, Math.min(max, cur + (dy > 0 ? step : -step)));
+            const next = Math.max(min, Math.min(max, roundStep(cur + (dy > 0 ? step : -step))));
             if (next !== cur) h.setNodeField(node.id, c.field, next, cx);
           });
       }
@@ -1715,7 +1689,7 @@ function renderLayoutItem(item, ctx, key) {
             .text_color(CYAN)
             .child("↵")
         );
-      return expand || !ctx.inRow ? edBox.flex_1().min_w(0) : edBox.w_full();
+      return expand ? edBox.flex_1().min_w(0) : edBox.w_full();
     }
 
     const isCodeLike = w === "code" || w === "list";

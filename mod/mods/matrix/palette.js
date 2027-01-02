@@ -8,7 +8,7 @@ import { h_flex, v_flex, Input, ScrollHandle, Scrollbar } from "gpui-base";
 import { shared, home } from "herdr";
 import {
   PANEL_BG, CARD_BG, INPUT_BG, RAISED, BORDER, BORDER_SUBTLE,
-  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, ORANGE, VIOLET, RED, PINK,
+  FG, MUTED, DIM, WHITE, CYAN, AMBER, GREEN, VIOLET, RED, PINK,
   GRID_UNIT, MATRIX_TERM_BLOCKS_KEY, ICON_LOCK,
   familyColor, alpha, clamp, uiZoom, safeText, truncate,
 } from "./theme.js";
@@ -68,23 +68,35 @@ export class PaletteView extends View {
 
     // Show minimal `+ New Node` card at the RIGHT end of any unlocked category!
     const showNewKdlCard = !query && canAddNodes;
+    // Uniform aspect-preserving miniature scaling so wide cards (24x8) never squish center controls!
     const cardScaleFor = n => {
       const gw = Math.max(14, n.default_gw || 16);
       const gh = Math.max(8, n.default_gh || 8);
-      const z = Math.min(0.66, CARD_MAX_H / (gh * GRID_UNIT));
-      const w = Math.max(168, Math.min(256, Math.round(gw * GRID_UNIT * z)));
-      const ht = Math.max(96, Math.round(gh * GRID_UNIT * z));
+      const z = Math.min(0.66, CARD_MAX_H / (gh * GRID_UNIT), 256 / (gw * GRID_UNIT));
+      const w = Math.max(152, Math.round(gw * GRID_UNIT * z));
+      const ht = Math.max(78, Math.round(gh * GRID_UNIT * z));
       return { z, w, h: ht };
     };
-    const totalItems = blockCards.length + cards.length + (showNewKdlCard ? 1 : 0);
-    let totalContentW = totalItems > 0 ? 20 + Math.max(0, totalItems - 1) * CARD_GAP : 0;
-    totalContentW += blockCards.length * CARD_W;
-    if (showNewKdlCard) totalContentW += NEW_CARD_W;
-    for (let i = 0; i < cards.length; i++) {
-      totalContentW += cardScaleFor(cards[i]).w;
+    const shelfEntries = [];
+    let cursorX = 10;
+    for (let i = 0; i < blockCards.length; i++) {
+      shelfEntries.push({ kind: "block", item: blockCards[i], x: cursorX, w: CARD_W });
+      cursorX += CARD_W + CARD_GAP;
     }
+    for (let i = 0; i < cards.length; i++) {
+      const dims = cardScaleFor(cards[i]);
+      shelfEntries.push({ kind: "node", item: cards[i], dims, x: cursorX, w: dims.w });
+      cursorX += dims.w + CARD_GAP;
+    }
+    if (showNewKdlCard) {
+      shelfEntries.push({ kind: "new", x: cursorX, w: NEW_CARD_W });
+      cursorX += NEW_CARD_W + CARD_GAP;
+    }
+    const totalItems = shelfEntries.length;
+    const totalContentW = totalItems > 0 ? cursorX - CARD_GAP + 10 : 0;
     const maxScrollX = Math.max(0, totalContentW - Math.max(200, this.shelfW));
     const scrollX = clamp(h.paletteScrollX || 0, 0, maxScrollX);
+    if (h.paletteScrollX !== scrollX) h.paletteScrollX = scrollX;
 
     // Slim top search bar ("Search nodes") + signal legend
     const searchDisplay = h.paletteQuery || "Search nodes";
@@ -290,13 +302,13 @@ export class PaletteView extends View {
           })
           .on_hover((entering, cx) => {
             if (isCatDropDrag) {
-              h.setDragHoverCategory(entering ? item : null, cx);
+              if (entering) h.setDragHoverCategory(item, cx);
+              else if (h.dragHoverCat?.id === item.id) h.setDragHoverCategory(null, cx);
             }
             const actionHint = item.isCustom
               ? (item.locked ? `Right-click "${item.label}" to unlock` : `Right-click "${item.label}" to lock, rename, or delete`)
               : (item.locked ? `Locked · Right-click "${item.label}" to unlock` : `Unlocked · Right-click "${item.label}" to lock`);
             h.setGlobalHint(`mx-cat-hint-${item.id}`, actionHint, "rmb", entering);
-            if (entering) cx.notify();
           });
       }
       return cell;
@@ -358,9 +370,8 @@ export class PaletteView extends View {
         .border(1)
         .border_color(alpha(PINK, 0.42))
         .cursor_pointer()
-        .on_hover((entering, cx) => {
+        .on_hover(entering => {
           h.setGlobalHint("mx-cat-add", "Add custom node category", "+", entering);
-          if (entering) cx.notify();
         })
         .on_mouse_down("left", (_e, cx) => {
           cx.stop_propagation();
@@ -462,23 +473,34 @@ export class PaletteView extends View {
           .inset_0()
       );
 
-    // Horizontally wheel-scrollable WYSIWYG node shelf (with `+ New Node` ONLY on right of custom categories!)
+    // Virtualized horizontally wheel-scrollable WYSIWYG node shelf (renders only visible cards!)
+    const visLeft = scrollX - 280;
+    const visRight = scrollX + Math.max(200, this.shelfW) + 280;
+    let firstVis = -1;
+    let lastVis = -1;
+    for (let i = 0; i < shelfEntries.length; i++) {
+      const e = shelfEntries[i];
+      if (e.x + e.w >= visLeft && e.x <= visRight) {
+        if (firstVis < 0) firstVis = i;
+        lastVis = i;
+      }
+    }
+    const trackLeft = firstVis >= 0 ? shelfEntries[firstVis].x - scrollX : 10 - scrollX;
     const track = h_flex()
       .absolute()
-      .left(Math.round(10 - scrollX))
+      .left(Math.round(trackLeft))
       .top(6)
       .h(CARD_MAX_H)
       .items_center()
       .gap(CARD_GAP);
 
-    for (let i = 0; i < blockCards.length; i++) {
-      track.child(this.renderTermBlockCard(blockCards[i]));
-    }
-    for (let i = 0; i < cards.length; i++) {
-      track.child(this.renderMiniCard(cards[i], cardScaleFor(cards[i])));
-    }
-    if (showNewKdlCard) {
-      track.child(this.renderNewKdlMakerCard(activeCat));
+    if (firstVis >= 0) {
+      for (let i = firstVis; i <= lastVis; i++) {
+        const e = shelfEntries[i];
+        if (e.kind === "block") track.child(this.renderTermBlockCard(e.item));
+        else if (e.kind === "node") track.child(this.renderMiniCard(e.item, e.dims));
+        else track.child(this.renderNewKdlMakerCard(activeCat));
+      }
     }
 
     const shelf = div()
@@ -488,8 +510,14 @@ export class PaletteView extends View {
       .min_w(0)
       .h_full()
       .overflow_hidden()
-      .on_size_change((sz) => {
-        if (sz?.width) this.shelfW = sz.width / uiZoom();
+      .on_size_change((sz, cx) => {
+        if (sz?.width) {
+          const nw = sz.width / uiZoom();
+          if (Math.abs(nw - this.shelfW) > 1) {
+            this.shelfW = nw;
+            cx?.notify?.();
+          }
+        }
       })
       .on_scroll_wheel((ev, cx) => {
         cx.stop_propagation();
@@ -658,36 +686,40 @@ export class PaletteView extends View {
           .child(truncate(tb.cmd || "", 24))
       )
       .child(
-        h_flex()
+        div()
           .flex_1()
           .w_full()
-          .mx(7)
-          .mb(6)
-          .mt(3)
           .px(7)
-          .rounded(6)
-          .bg(INPUT_BG)
-          .border(1)
-          .border_color(BORDER_SUBTLE)
-          .items_center()
-          .justify_between()
-          .gap(6)
+          .pb(6)
+          .pt(3)
           .child(
-            div()
-              .flex_1()
-              .min_w(0)
-              .truncate()
-              .text_size(11)
-              .text_color(MUTED)
-              .child(truncate(cwdShort, 16))
-          )
-          .child(
-            div()
-              .flex_none()
-              .text_size(11)
-              .font_weight(600)
-              .text_color(AMBER)
-              .child(`${tb.total_lines || 0} ln`)
+            h_flex()
+              .size_full()
+              .px(7)
+              .rounded(6)
+              .bg(INPUT_BG)
+              .border(1)
+              .border_color(BORDER_SUBTLE)
+              .items_center()
+              .justify_between()
+              .gap(6)
+              .child(
+                div()
+                  .flex_1()
+                  .min_w(0)
+                  .truncate()
+                  .text_size(11)
+                  .text_color(MUTED)
+                  .child(truncate(cwdShort, 16))
+              )
+              .child(
+                div()
+                  .flex_none()
+                  .text_size(11)
+                  .font_weight(600)
+                  .text_color(AMBER)
+                  .child(`${tb.total_lines || 0} ln`)
+              )
           )
       );
   }

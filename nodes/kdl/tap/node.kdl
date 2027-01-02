@@ -8,7 +8,7 @@ node "Tap" family="io" effect="pure" summary="Live stream tap" resizable=#true g
     out "status" kind="exit" help="upstream exit status"
   }
 
-  layout display="tap" badge="live tap" {
+  layout badge="live tap" {
     tap
   }
 

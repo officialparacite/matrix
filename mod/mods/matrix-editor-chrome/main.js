@@ -3,7 +3,7 @@
 // for Matrix's multi-instance embedded Neovim AND interactive PTY Run floating windows.
 import { View, div, svg } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
-import { props, shared, run, closeOverlay, spaces, settings as hostSettings } from "herdr";
+import { props, shared, setShared, run, closeOverlay, spaces, settings as hostSettings } from "herdr";
 
 const NVIM_STATE_KEY = "matrix.nvim.state";
 const RUN_PTY_STATE_KEY = "matrix.runpty.state";
@@ -49,10 +49,12 @@ function encodeIpc(obj) {
   const raw = JSON.stringify(obj);
   const bytes = [];
   for (let i = 0; i < raw.length; i++) {
-    let cp = raw.charCodeAt(i);
+    let cp = raw.codePointAt(i);
+    if (cp > 0xffff) i++;
     if (cp < 0x80) bytes.push(cp);
     else if (cp < 0x800) bytes.push(0xc0 | (cp >> 6), 0x80 | (cp & 0x3f));
-    else bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else if (cp < 0x10000) bytes.push(0xe0 | (cp >> 12), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
+    else bytes.push(0xf0 | (cp >> 18), 0x80 | ((cp >> 12) & 0x3f), 0x80 | ((cp >> 6) & 0x3f), 0x80 | (cp & 0x3f));
   }
   const alphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
   let out = "";
@@ -80,8 +82,17 @@ function isOwnerTabActive(st) {
   }
 }
 
-function sendMatrixAction(payload, st = null) {
-  if (st && !isOwnerTabActive(st)) return false;
+function sendMatrixAction(payload, st = null, allowCrossTab = false) {
+  const onOwnerTab = !st || isOwnerTabActive(st);
+  if (!onOwnerTab) {
+    if (!allowCrossTab) return false;
+    try {
+      setShared("matrix.chrome.req", { at: Date.now(), payload });
+      return true;
+    } catch (_) {
+      return false;
+    }
+  }
   try {
     run(`matrix.ipc:${encodeIpc(payload)}`, {});
     return true;
@@ -100,15 +111,16 @@ export default class MatrixEditorChrome extends View {
     this.resizing = null;
   }
 
-  startResize(st, ev, cx) {
+  startResize(st, propEditorId, ev, cx) {
+    const edId = propEditorId || st.editorId || null;
     const now = Date.now();
-    // Double-click corner grip resets back to clean default dimensions!
+    // Double-click corner grip resets back to clean default dimensions (preserving split auto-size)!
     if (now - (this.lastGripClickAt || 0) < 340) {
       this.lastGripClickAt = 0;
       const defW = st.split ? 1040 : 740;
       const defH = st.split ? 620 : 490;
       sendMatrixAction(
-        { action: "nvim_editor", op: "resize", editorId: st.editorId || null, width: defW, height: defH, done: true },
+        { action: "nvim_editor", op: "resize", editorId: edId, width: defW, height: defH, reset: true, done: true },
         st
       );
       return;
@@ -120,7 +132,7 @@ export default class MatrixEditorChrome extends View {
     const origW = Number(st.width) || (st.split ? 1040 : 740);
     const origH = Number(st.height) || (st.split ? 620 : 490);
     this.resizing = {
-      editorId: st.editorId || null,
+      editorId: edId,
       ownerTab: st.ownerTab || null,
       startX: x,
       startY: y,
@@ -142,8 +154,8 @@ export default class MatrixEditorChrome extends View {
     const z = uiZoom();
     const x = Number(ev?.position?.x ?? 0) / z;
     const y = Number(ev?.position?.y ?? 0) / z;
-    const nextW = clamp(Math.round(r.origW + (x - r.startX)), 460, 1560);
-    const nextH = clamp(Math.round(r.origH + (y - r.startY)), 300, 940);
+    const nextW = clamp(Math.round(r.origW + (x - r.startX)), 460, 1680);
+    const nextH = clamp(Math.round(r.origH + (y - r.startY)), 300, 980);
     // Stay mounted during the entire drag — NEVER recreate the overlay until mouse-up!
     if (nextW !== r.curW || nextH !== r.curH) {
       r.curW = nextW;
@@ -177,9 +189,9 @@ export default class MatrixEditorChrome extends View {
     const accent = st.accent || CYAN;
 
     if (role === "footer") {
-      return this.renderFooter(st, accent);
+      return this.renderFooter(st, accent, editorId);
     }
-    return this.renderTitlebar(st, accent);
+    return this.renderTitlebar(st, accent, editorId);
   }
 
   renderRunPtyTitlebar() {
@@ -241,7 +253,8 @@ export default class MatrixEditorChrome extends View {
           .cursor_pointer()
           .on_mouse_down("left", (_e, cx) => {
             cx.stop_propagation();
-            const sent = sendMatrixAction({ action: "run_pty", op: "stop" }, st);
+            // Never gate Stop on active tab — MatrixView must kill the live PTY process cleanly!
+            const sent = sendMatrixAction({ action: "run_pty", op: "stop" }, st, true);
             if (!sent && st.overlayId) {
               try { closeOverlay(st.overlayId); } catch (_) {}
             }
@@ -250,8 +263,8 @@ export default class MatrixEditorChrome extends View {
       );
   }
 
-  renderTitlebar(st, accent) {
-    const edId = st.editorId || null;
+  renderTitlebar(st, accent, propEditorId = null) {
+    const edId = propEditorId || st.editorId || null;
     const activeTab = st.tab || "bash";
     const isSplit = Boolean(st.split);
     const isFull = Boolean(st.fullscreen);
@@ -399,7 +412,8 @@ export default class MatrixEditorChrome extends View {
               WHITE,
               false,
               () => {
-                const sent = sendMatrixAction({ action: "nvim_editor", op: "close", editorId: edId }, st);
+                // Never gate Close on active tab — MatrixView must clean up the live nvim process!
+                const sent = sendMatrixAction({ action: "nvim_editor", op: "close", editorId: edId }, st, true);
                 if (!sent) {
                   try { if (st.overlayId) closeOverlay(st.overlayId); } catch (_) {}
                 }
@@ -409,13 +423,14 @@ export default class MatrixEditorChrome extends View {
       );
   }
 
-  renderFooter(st, accent) {
-    const edId = st.editorId || null;
+  renderFooter(st, accent, propEditorId = null) {
+    const edId = propEditorId || st.editorId || null;
     const isFull = Boolean(st.fullscreen);
     const isDirty = Boolean(st.dirty);
     const confirmClose = Boolean(st.confirmClose);
 
     if (confirmClose) {
+      if (this.resizing) this.resizing = null;
       const btn = (id, label, col, bgA, onClick) =>
         div()
           .id(id)
@@ -445,33 +460,32 @@ export default class MatrixEditorChrome extends View {
         .bg("#1a1408")
         .border_t(1.5)
         .border_color(AMBER)
+        .overflow_hidden()
         .child(
           h_flex()
             .w_full()
+            .min_w(0)
             .items_center()
-            .justify_between()
-            .gap(8)
+            .gap(6)
+            .child(div().w(7).h(7).flex_none().rounded_full().bg(AMBER))
             .child(
-              h_flex()
-                .items_center()
-                .gap(6)
-                .child(div().w(7).h(7).rounded_full().bg(AMBER))
-                .child(
-                  div()
-                    .text_size(12)
-                    .font_weight(700)
-                    .text_color(AMBER)
-                    .child("Unsaved changes — closing without :w will discard your edits")
-                )
+              div()
+                .flex_1()
+                .min_w(0)
+                .truncate()
+                .text_size(11.5)
+                .font_weight(700)
+                .text_color(AMBER)
+                .child("Unsaved edits — closing without :w discards changes")
             )
         )
         .child(
           h_flex()
             .items_center()
             .gap(8)
-            .child(btn(`mx-nv-cfm-save-${edId || "0"}`, "Save & Close", GREEN, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_save", editorId: edId }, st)))
-            .child(btn(`mx-nv-cfm-discard-${edId || "0"}`, "Discard & Close", RED, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_discard", editorId: edId }, st)))
-            .child(btn(`mx-nv-cfm-cancel-${edId || "0"}`, "Cancel", MUTED, 0.14, () => sendMatrixAction({ action: "nvim_editor", op: "cancel_close", editorId: edId }, st)))
+            .child(btn(`mx-nv-cfm-save-${edId || "0"}`, "Save & Close", GREEN, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_save", editorId: edId }, st, true)))
+            .child(btn(`mx-nv-cfm-discard-${edId || "0"}`, "Discard & Close", RED, 0.24, () => sendMatrixAction({ action: "nvim_editor", op: "close_discard", editorId: edId }, st, true)))
+            .child(btn(`mx-nv-cfm-cancel-${edId || "0"}`, "Cancel", MUTED, 0.14, () => sendMatrixAction({ action: "nvim_editor", op: "cancel_close", editorId: edId }, st, true)))
         );
     }
 
@@ -568,7 +582,7 @@ export default class MatrixEditorChrome extends View {
             .hover(s => s.bg(alpha(CYAN, 0.18)))
             .on_mouse_down("left", (ev, cx) => {
               cx.stop_propagation();
-              this.startResize(st, ev, cx);
+              this.startResize(st, edId, ev, cx);
             })
             .child(
               v_flex()

@@ -1,0 +1,558 @@
+//! Bounded subprocess execution, RAII process-group cleanup, spool I/O, ANSI stripping, and diffing.
+use super::{
+    build_run_result_from_bytes, RunResultMeta, MAX_HELP_BYTES, MAX_PREVIEW_BYTES,
+    MAX_SCOPE_HEAD_LINES, MAX_STDERR_BYTES, PREVIEW_TIMEOUT_MS, RUN_IN_MATRIX_TIMEOUT_MS,
+};
+use crate::protocol::{FlagHint, RunResult};
+use crate::session::sessions_dir;
+use std::collections::HashSet;
+use std::io::{Read, Write};
+use std::os::unix::process::{CommandExt, ExitStatusExt};
+use std::path::Path;
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+/// RAII process-group guard: guarantees `-pid` receives `SIGKILL` and `child` is reaped
+/// on normal exit (killing any lingering backgrounded grandchildren holding pipes open!),
+/// on timeout, AND on error/panic paths.
+struct ProcessGroupGuard {
+    child: Child,
+    pid: i32,
+    reaped: bool,
+}
+
+impl ProcessGroupGuard {
+    fn new(child: Child) -> Self {
+        let pid = child.id() as i32;
+        Self {
+            child,
+            pid,
+            reaped: false,
+        }
+    }
+
+    fn kill_group_and_reap(&mut self) {
+        if self.pid > 0 {
+            unsafe {
+                libc::kill(-self.pid, libc::SIGKILL);
+            }
+        }
+        if !self.reaped {
+            let _ = self.child.wait();
+            self.reaped = true;
+        }
+    }
+}
+
+impl Drop for ProcessGroupGuard {
+    fn drop(&mut self) {
+        self.kill_group_and_reap();
+    }
+}
+
+pub(super) struct BoundedExecOut {
+    pub(super) out: Vec<u8>,
+    pub(super) err: Vec<u8>,
+    pub(super) exit_code: i32,
+    pub(super) duration_ms: u64,
+}
+
+fn run_command_bounded(
+    mut cmd: Command,
+    input: Option<&[u8]>,
+    timeout_ms: u64,
+    max_out: usize,
+    max_err: usize,
+) -> Result<BoundedExecOut, (i32, u64, String)> {
+    let t0 = Instant::now();
+    let child = unsafe {
+        cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .pre_exec(|| {
+                libc::setpgid(0, 0);
+                Ok(())
+            })
+            .spawn()
+            .map_err(|e| (1, t0.elapsed().as_millis() as u64, format!("spawn failed: {e}")))?
+    };
+    let mut guard = ProcessGroupGuard::new(child);
+
+    let stdin_handle = if let (Some(data), Some(mut s)) = (input, guard.child.stdin.take()) {
+        let owned = data.to_vec();
+        Some(std::thread::spawn(move || {
+            let _ = s.write_all(&owned);
+        }))
+    } else {
+        None
+    };
+    let stdout_handle = guard.child.stdout.take().map(|mut o| {
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut limited = (&mut o).take((max_out + 1) as u64);
+            let _ = limited.read_to_end(&mut out);
+            let truncated = out.len() > max_out;
+            if truncated {
+                out.truncate(max_out);
+            }
+            (out, truncated)
+        })
+    });
+    let stderr_handle = guard.child.stderr.take().map(|mut e| {
+        std::thread::spawn(move || {
+            let mut err = Vec::new();
+            let mut limited = (&mut e).take((max_err + 1) as u64);
+            let _ = limited.read_to_end(&mut err);
+            if err.len() > max_err {
+                err.truncate(max_err);
+            }
+            err
+        })
+    });
+
+    let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+    let status = loop {
+        match guard.child.try_wait() {
+            Ok(Some(st)) => {
+                guard.reaped = true;
+                break st;
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    guard.kill_group_and_reap();
+                    if let Some(h) = stdin_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_handle {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_handle {
+                        let _ = h.join();
+                    }
+                    return Err((
+                        124,
+                        t0.elapsed().as_millis() as u64,
+                        format!("timed out ({}s)", (timeout_ms / 1000).max(1)),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(6));
+            }
+            Err(e) => {
+                guard.kill_group_and_reap();
+                if let Some(h) = stdin_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stdout_handle {
+                    let _ = h.join();
+                }
+                if let Some(h) = stderr_handle {
+                    let _ = h.join();
+                }
+                return Err((1, t0.elapsed().as_millis() as u64, format!("wait error: {e}")));
+            }
+        }
+    };
+    // Always terminate any lingering backgrounded grandchildren in the process group BEFORE joining pipe readers!
+    guard.kill_group_and_reap();
+    if let Some(h) = stdin_handle {
+        let _ = h.join();
+    }
+    let (out, stdout_truncated) = stdout_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_else(|| (Vec::new(), false));
+    let err = stderr_handle
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let code = if let Some(c) = status.code() {
+        c
+    } else if let Some(sig) = status.signal() {
+        if sig == libc::SIGPIPE && stdout_truncated {
+            0
+        } else {
+            128 + sig
+        }
+    } else {
+        1
+    };
+    Ok(BoundedExecOut {
+        out,
+        err,
+        exit_code: code,
+        duration_ms: t0.elapsed().as_millis() as u64,
+    })
+}
+
+/// On-demand bounded `<bin> --help` flag hint parser for the `Extra flags` escape hatch.
+pub fn suggest_cli_flags(bin: &str, subcmd: Option<&str>, query: &str) -> Vec<FlagHint> {
+    let b = bin.trim();
+    if b.is_empty()
+        || b.len() > 64
+        || !b
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return Vec::new();
+    }
+    let clean_sub = subcmd
+        .map(|s| s.trim())
+        .filter(|s| {
+            !s.is_empty()
+                && s.len() <= 48
+                && s.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+        });
+    let mut cmd = Command::new(b);
+    if let Some(sc) = clean_sub {
+        cmd.arg(sc);
+    }
+    cmd.arg("--help").env("LC_ALL", "C").env("NO_COLOR", "1");
+    let Ok(res) = run_command_bounded(cmd, None, 300, MAX_HELP_BYTES, MAX_HELP_BYTES) else {
+        return Vec::new();
+    };
+    let raw = if res.out.is_empty() { res.err } else { res.out };
+    let text = String::from_utf8_lossy(&raw);
+    let q = query.trim().to_ascii_lowercase();
+    let mut seen = HashSet::new();
+    let mut hints = Vec::new();
+    for line in text.lines() {
+        let t = line.trim();
+        if !t.starts_with('-') || t.starts_with("---") {
+            continue;
+        }
+        // Split flag column from description (2+ spaces or tab)
+        let split_at = t.find("  ").or_else(|| t.find('\t'));
+        let (flag_part, desc_part) = match split_at {
+            Some(idx) => (t[..idx].trim(), t[idx..].trim()),
+            None => continue,
+        };
+        if flag_part.len() > 40 || desc_part.is_empty() {
+            continue;
+        }
+        // Prefer `--long-flag` (with trailing `=` if `<VAL>` expected) or short `-f` when no long exists
+        let mut primary_flag = flag_part
+            .split(',')
+            .map(|p| p.trim())
+            .find(|p| p.starts_with("--"))
+            .or_else(|| flag_part.split(',').next().map(|p| p.trim()))
+            .unwrap_or(flag_part)
+            .split_whitespace()
+            .next()
+            .unwrap_or(flag_part)
+            .trim()
+            .to_string();
+        if let Some((lhs, rhs)) = primary_flag.split_once('=') {
+            if rhs.starts_with('<') || rhs.starts_with('[') || rhs.chars().all(|c| c.is_ascii_uppercase() || c == '_') {
+                primary_flag = format!("{lhs}=");
+            }
+        }
+        if !primary_flag.starts_with('-') || !seen.insert(primary_flag.clone()) {
+            continue;
+        }
+        if !q.is_empty()
+            && !flag_part.to_ascii_lowercase().contains(&q)
+            && !desc_part.to_ascii_lowercase().contains(&q)
+        {
+            continue;
+        }
+        let desc = if desc_part.len() > 72 {
+            format!("{}…", &desc_part[..desc_part.floor_char_boundary(71)])
+        } else {
+            desc_part.to_string()
+        };
+        hints.push(FlagHint {
+            flag: primary_flag,
+            desc: if flag_part.contains(',') {
+                format!("{flag_part} — {desc}")
+            } else {
+                desc
+            },
+        });
+        if hints.len() >= 24 {
+            break;
+        }
+    }
+    hints
+}
+
+
+pub(super) fn read_bounded_file(path: &str, max_bytes: usize) -> Option<(Vec<u8>, usize)> {
+    let p = Path::new(path);
+    if !p.is_file() {
+        return None;
+    }
+    let mut f = std::fs::File::open(p).ok()?;
+    let mut buf = Vec::with_capacity(max_bytes.min(64 * 1024));
+    let mut take = (&mut f).take((max_bytes + 1) as u64);
+    let _ = take.read_to_end(&mut buf);
+    if buf.len() > max_bytes {
+        buf.truncate(max_bytes);
+    }
+    let lines = count_lines(&buf);
+    Some((buf, lines))
+}
+
+/// Read up to `MAX_PREVIEW_BYTES` from a pinned spool file.
+pub fn read_bounded_spool(path: &str) -> Option<(Vec<u8>, usize)> {
+    read_bounded_file(path, MAX_PREVIEW_BYTES)
+}
+
+/// Validate that a captured PTY output file is a regular non-symlink file inside Matrix's
+/// private runtime directories (`matrix-sessions`, `matrix-pty`) or legacy `/tmp/mx_pty_*`.
+pub(super) fn is_allowed_capture_path(path: &str) -> bool {
+    let p = Path::new(path);
+    if p.components().any(|c| matches!(c, std::path::Component::ParentDir)) {
+        return false;
+    }
+    if let Ok(meta) = std::fs::symlink_metadata(p) {
+        if meta.file_type().is_symlink() || !meta.is_file() {
+            return false;
+        }
+    }
+    let sdir = sessions_dir();
+    if p.starts_with(&sdir) {
+        return true;
+    }
+    if let Some(pdir) = sdir.parent().map(|r| r.join("matrix-pty")) {
+        if p.starts_with(&pdir) {
+            return true;
+        }
+    }
+    if let Some(name) = p.file_name().and_then(|s| s.to_str()) {
+        if p.parent() == Some(Path::new("/tmp")) && name.starts_with("mx_pty_") {
+            return true;
+        }
+    }
+    false
+}
+
+pub(super) fn count_lines(bytes: &[u8]) -> usize {
+    if bytes.is_empty() {
+        return 0;
+    }
+    let n = bytes.iter().filter(|&&b| b == b'\n').count();
+    if bytes.last() == Some(&b'\n') {
+        n
+    } else {
+        n + 1
+    }
+}
+
+/// Strip ANSI CSI/OSC/ESC sequences, carriage returns, and stray C0 controls while
+/// expanding tabs to 4 spaces so terminal spools (`ls`, `eza`, `rg`) render cleanly in
+/// `Tap`, Inspector, and Wire Monitors (raw bytes remain untouched for downstream pipes!).
+pub fn strip_ansi_clean(bytes: &[u8]) -> String {
+    let raw = String::from_utf8_lossy(bytes);
+    let b = raw.as_bytes();
+    let len = b.len();
+    let mut out = String::with_capacity(len);
+    let mut i = 0;
+    while i < len {
+        match b[i] {
+            0x1b => {
+                i += 1;
+                if i >= len {
+                    break;
+                }
+                match b[i] {
+                    b'[' => {
+                        // CSI sequence: ESC [ params intermediates final (0x40..=0x7E)
+                        i += 1;
+                        while i < len && !(0x40..=0x7e).contains(&b[i]) {
+                            i += 1;
+                        }
+                        if i < len {
+                            i += 1;
+                        }
+                    }
+                    b']' | b'P' | b'^' | b'_' => {
+                        // OSC / DCS / PM / APC: terminated by BEL (0x07) or ST (ESC \)
+                        i += 1;
+                        while i < len {
+                            if b[i] == 0x07 {
+                                i += 1;
+                                break;
+                            }
+                            if b[i] == 0x1b && i + 1 < len && b[i + 1] == b'\\' {
+                                i += 2;
+                                break;
+                            }
+                            i += 1;
+                        }
+                    }
+                    b'(' | b')' | b'*' | b'+' => {
+                        i = (i + 2).min(len);
+                    }
+                    _ => {
+                        i += 1;
+                    }
+                }
+            }
+            b'\r' => {
+                i += 1;
+            }
+            b'\t' => {
+                out.push_str("    ");
+                i += 1;
+            }
+            b'\n' => {
+                out.push('\n');
+                i += 1;
+            }
+            c if c < 0x20 || c == 0x7f => {
+                i += 1;
+            }
+            _ => {
+                // Copy full UTF-8 char safely
+                let ch = raw[i..].chars().next().unwrap();
+                out.push(ch);
+                i += ch.len_utf8();
+            }
+        }
+    }
+    out
+}
+
+pub(super) fn head_lines(bytes: &[u8], limit: usize) -> Vec<String> {
+    const MAX_LINE_CHARS: usize = 1024;
+    let txt = strip_ansi_clean(bytes);
+    txt.lines()
+        .take(limit)
+        .map(|s| {
+            if s.chars().count() > MAX_LINE_CHARS {
+                let mut t: String = s.chars().take(MAX_LINE_CHARS - 1).collect();
+                t.push('…');
+                t
+            } else {
+                s.to_string()
+            }
+        })
+        .collect()
+}
+
+/// Run a single bash snippet with `input` on stdin under a bounded process-group timeout,
+/// capturing bounded stdout AND stderr with guaranteed RAII grandchild cleanup.
+pub(super) fn run_bash_bounded(cmd: &str, cwd: &str, input: &[u8], timeout_ms: u64) -> Result<BoundedExecOut, (i32, u64, String)> {
+    let mut command = Command::new("bash");
+    command
+        .arg("-c")
+        .arg(cmd)
+        .current_dir(if Path::new(cwd).is_dir() { cwd } else { "." });
+    run_command_bounded(command, Some(input), timeout_ms, MAX_PREVIEW_BYTES, MAX_STDERR_BYTES)
+}
+
+pub(super) fn run_pure_stage(cmd: &str, cwd: &str, input: &[u8]) -> Result<BoundedExecOut, (i32, u64, String)> {
+    run_bash_bounded(cmd, cwd, input, PREVIEW_TIMEOUT_MS)
+}
+
+/// Execute the full emitted bash script directly INSIDE Matrix (without leaving Matrix!),
+/// capturing bounded stdout/stderr, exit code, timing, AND Run-to-Run Diff vs previous run.
+pub fn run_full_graph_in_matrix(
+    bash: &str,
+    cwd: &str,
+    prev: Option<&RunResult>,
+    rev: u64,
+    data_rev: u64,
+    has_out_sink: bool,
+    stdin_spool: Option<&str>,
+) -> RunResult {
+    let trimmed = bash.trim();
+    if trimmed.is_empty() {
+        return RunResult {
+            rev,
+            data_rev,
+            cmd: String::new(),
+            exit_code: 0,
+            duration_ms: 0,
+            stdout_lines: Vec::new(),
+            stderr_lines: vec![if has_out_sink {
+                "Nothing wired to OUT — wire a node into OUT to emit output.".into()
+            } else {
+                "(nothing to run — add a module first)".into()
+            }],
+            total_stdout_lines: 0,
+            total_bytes: 0,
+            diff_added: 0,
+            diff_removed: 0,
+            diff_lines: Vec::new(),
+        };
+    }
+    let stdin_bytes: Vec<u8> = stdin_spool
+        .and_then(read_bounded_spool)
+        .map(|(b, _)| b)
+        .unwrap_or_default();
+    match run_bash_bounded(trimmed, cwd, &stdin_bytes, RUN_IN_MATRIX_TIMEOUT_MS) {
+        Ok(res) => build_run_result_from_bytes(
+            &res.out,
+            &res.err,
+            RunResultMeta {
+                cmd: trimmed,
+                exit_code: res.exit_code,
+                duration_ms: res.duration_ms,
+                prev,
+                rev,
+                data_rev,
+            },
+        ),
+        Err((code, ms, msg)) => RunResult {
+            rev,
+            data_rev,
+            cmd: trimmed.to_string(),
+            exit_code: code,
+            duration_ms: ms,
+            stdout_lines: Vec::new(),
+            stderr_lines: vec![msg],
+            total_stdout_lines: 0,
+            total_bytes: 0,
+            diff_added: 0,
+            diff_removed: 0,
+            diff_lines: Vec::new(),
+        },
+    }
+}
+
+/// Compact bounded LCS diff between previous run and current run (up to 250 lines, flat 1D DP buffer).
+pub(super) fn compute_line_diff(old: &[String], new: &[String]) -> (usize, usize, Vec<String>) {
+    let n = old.len().min(MAX_SCOPE_HEAD_LINES);
+    let m = new.len().min(MAX_SCOPE_HEAD_LINES);
+    let stride = m + 1;
+    let mut dp = vec![0u16; (n + 1) * stride];
+    for i in (0..n).rev() {
+        for j in (0..m).rev() {
+            dp[i * stride + j] = if old[i] == new[j] {
+                dp[(i + 1) * stride + (j + 1)] + 1
+            } else {
+                dp[(i + 1) * stride + j].max(dp[i * stride + (j + 1)])
+            };
+        }
+    }
+    let mut out = Vec::new();
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    let (mut i, mut j) = (0usize, 0usize);
+    while i < n && j < m {
+        if old[i] == new[j] {
+            out.push(format!("  {}", new[j]));
+            i += 1;
+            j += 1;
+        } else if dp[(i + 1) * stride + j] >= dp[i * stride + (j + 1)] {
+            out.push(format!("- {}", old[i]));
+            removed += 1;
+            i += 1;
+        } else {
+            out.push(format!("+ {}", new[j]));
+            added += 1;
+            j += 1;
+        }
+    }
+    while i < n {
+        out.push(format!("- {}", old[i]));
+        removed += 1;
+        i += 1;
+    }
+    while j < m {
+        out.push(format!("+ {}", new[j]));
+        added += 1;
+        j += 1;
+    }
+    (added, removed, out)
+}
+

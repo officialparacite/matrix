@@ -113,14 +113,15 @@ pub fn render_matrix_env_stub(spec: &NodeFileSpec) -> String {
             .replace('$', "\\$")
             .replace('`', "\\`");
         let extra = match &c.flag {
-            Some(fl) => format!(" (flag: {fl})"),
+            Some(fl) => format!(" (flag: {})", fl.replace(['\r', '\n'], " ")),
             None => String::new(),
         };
         let help = if c.help.is_empty() {
             c.label.clone()
         } else {
             format!("{} — {}", c.label, c.help)
-        };
+        }
+        .replace(['\r', '\n'], " ");
         out.push_str(&format!(
             "{}=\"{}\"  # {}: {}{}\n",
             c.field, escaped, c.widget, help, extra
@@ -171,9 +172,12 @@ pub fn generate_fallback_readme(spec: &NodeFileSpec) -> String {
     out
 }
 
-/// Convert a byte offset in `src` into 1-indexed `(line, col)`.
+/// Convert a byte offset in `src` into 1-indexed `(line, col)` safely on UTF-8 char boundaries.
 fn byte_offset_to_line_col(src: &str, offset: usize) -> (usize, usize) {
-    let clamped = offset.min(src.len());
+    let mut clamped = offset.min(src.len());
+    while clamped > 0 && !src.is_char_boundary(clamped) {
+        clamped -= 1;
+    }
     let prefix = &src[..clamped];
     let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
     let col = prefix
@@ -196,17 +200,18 @@ fn format_kdl_error(src: &str, err: &kdl::KdlError) -> String {
     format!("KDL syntax error: {err}")
 }
 
-/// Rewrite bare `=true` / `=false` / `=null` property values (outside strings & `//` comments)
-/// to KDL v2 `#true` / `#false` / `#null` so mixing v2 raw strings (`#"..."#`) with ergonomic
-/// `default=true` / `port=true` always parses cleanly.
+/// Rewrite bare `=true` / `=false` / `=null` property values (outside strings, `"""..."""`,
+/// `//` comments, and `/* ... */` block comments) to KDL v2 `#true` / `#false` / `#null`.
 fn normalize_bare_kdl_keywords(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len + 16);
     let mut i = 0;
     let mut in_str = false;
+    let mut in_triple_str = false;
     let mut raw_hashes: Option<usize> = None;
     let mut in_line_comment = false;
+    let mut block_comment_depth: usize = 0;
 
     while i < len {
         let b = bytes[i];
@@ -219,6 +224,24 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
             i += ch.len_utf8();
             continue;
         }
+        if block_comment_depth > 0 {
+            if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+                block_comment_depth += 1;
+                out.push_str("/*");
+                i += 2;
+                continue;
+            }
+            if b == b'*' && i + 1 < len && bytes[i + 1] == b'/' {
+                block_comment_depth -= 1;
+                out.push_str("*/");
+                i += 2;
+                continue;
+            }
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
         if let Some(h) = raw_hashes {
             if b == b'"' && i + h < len && bytes[i + 1..i + 1 + h].iter().all(|&c| c == b'#') {
                 out.push('"');
@@ -227,6 +250,25 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
                 }
                 i += 1 + h;
                 raw_hashes = None;
+                continue;
+            }
+            let ch = raw[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        if in_triple_str {
+            if b == b'\\' && i + 1 < len {
+                out.push('\\');
+                let next_ch = raw[i + 1..].chars().next().unwrap();
+                out.push(next_ch);
+                i += 1 + next_ch.len_utf8();
+                continue;
+            }
+            if b == b'"' && i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+                out.push_str("\"\"\"");
+                i += 3;
+                in_triple_str = false;
                 continue;
             }
             let ch = raw[i..].chars().next().unwrap();
@@ -256,6 +298,12 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
             i += 2;
             continue;
         }
+        if b == b'/' && i + 1 < len && bytes[i + 1] == b'*' {
+            block_comment_depth = 1;
+            out.push_str("/*");
+            i += 2;
+            continue;
+        }
         if b == b'#' {
             let mut h = 0;
             while i + h < len && bytes[i + h] == b'#' {
@@ -267,6 +315,12 @@ fn normalize_bare_kdl_keywords(raw: &str) -> String {
                 i += h + 1;
                 continue;
             }
+        }
+        if b == b'"' && i + 2 < len && bytes[i + 1] == b'"' && bytes[i + 2] == b'"' {
+            in_triple_str = true;
+            out.push_str("\"\"\"");
+            i += 3;
+            continue;
         }
         if b == b'"' {
             in_str = true;
@@ -331,7 +385,7 @@ fn prop_i64(node: &KdlNode, key: &str) -> Option<i64> {
     node.get(key).and_then(|v| v.as_integer()).and_then(|n| i64::try_from(n).ok())
 }
 
-fn arg_str<'a>(node: &'a KdlNode, idx: usize) -> Option<&'a str> {
+fn arg_str(node: &KdlNode, idx: usize) -> Option<&str> {
     node.entries()
         .iter()
         .filter(|e| e.name().is_none())
@@ -435,11 +489,14 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
     let resizable = prop_bool(root, "resizable").unwrap_or(false);
     let gw_top = prop_i64(root, "gw")
         .or_else(|| prop_i64(root, "width"))
-        .map(|n| n as i32);
+        .and_then(|n| i32::try_from(n).ok());
     let gh_top = prop_i64(root, "gh")
         .or_else(|| prop_i64(root, "height"))
-        .map(|n| n as i32);
-    let version = prop_i64(root, "version").unwrap_or(1) as u32;
+        .and_then(|n| i32::try_from(n).ok());
+    let version = match prop_i64(root, "version") {
+        Some(v) => u32::try_from(v).map_err(|_| format!("invalid node schema version {v} (expected 1)"))?,
+        None => 1,
+    };
 
     let mut words: Vec<String> = Vec::new();
     let mut requires: Vec<String> = Vec::new();
@@ -505,7 +562,24 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                             let pid = arg_str(pn, 0)
                                 .or_else(|| prop_str(pn, "id"))
                                 .ok_or_else(|| format!("port `{dir}` is missing an id"))?
+                                .trim()
                                 .to_string();
+                            if pid.is_empty()
+                                || pid.starts_with("arg:")
+                                || !pid.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-'))
+                            {
+                                return Err(format!(
+                                    "invalid port id '{pid}' on `{dir}` (use [A-Za-z0-9_-], not `arg:*`)"
+                                ));
+                            }
+                            let list = if dir == "in" {
+                                &mut ports.inputs
+                            } else {
+                                &mut ports.outputs
+                            };
+                            if list.iter().any(|p| p.id == pid) {
+                                return Err(format!("duplicate `{dir}` port id '{pid}'"));
+                            }
                             let kind = parse_port_kind(
                                 prop_str(pn, "kind")
                                     .or_else(|| prop_str(pn, "type"))
@@ -517,11 +591,7 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                             };
                             let help = prop_str(pn, "help").unwrap_or("").to_string();
                             let pspec = PortSpec { id: pid, kind, mode, help };
-                            if dir == "in" {
-                                ports.inputs.push(pspec);
-                            } else {
-                                ports.outputs.push(pspec);
-                            }
+                            list.push(pspec);
                         }
                     }
                 }
@@ -529,9 +599,16 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                     return Err("`bash` blocks are not allowed in `node.kdl` — put Bash logic in `run.sh`".to_string());
                 }
                 "read" => {
+                    let cmd = prop_str(child, "command").unwrap_or("").trim().to_string();
+                    if cmd.is_empty() {
+                        return Err("`read` block requires `command=\"...\"`".to_string());
+                    }
+                    let prio = prop_i64(child, "priority")
+                        .unwrap_or(0)
+                        .clamp(i32::MIN as i64, i32::MAX as i64) as i32;
                     let mut rs = ReadSpec {
-                        command: prop_str(child, "command").unwrap_or("").to_string(),
-                        priority: prop_i64(child, "priority").unwrap_or(0) as i32,
+                        command: cmd,
+                        priority: prio,
                         end_of_options: prop_str(child, "end_of_options").map(|s| s.to_string()),
                         ..Default::default()
                     };
@@ -541,6 +618,8 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                                 "flag" => {
                                     if let (Some(fl), Some(field)) = (arg_str(rn, 0), prop_str(rn, "field")) {
                                         rs.flags.insert(fl.to_string(), field.to_string());
+                                    } else {
+                                        return Err("`flag` inside `read` requires a flag string and `field=\"...\"`".to_string());
                                     }
                                 }
                                 "required-flag" | "required_flag" => {
@@ -557,29 +636,26 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                                         }
                                     }
                                 }
-                                _ => {}
+                                other => {
+                                    return Err(format!("unknown child '{other}' inside `read` (expected flag | required-flag | positional)"));
+                                }
                             }
                         }
                     }
-                    if !rs.command.is_empty() {
-                        read_spec = Some(rs);
-                    }
+                    read_spec = Some(rs);
                 }
                 "layout" => {
                     if let Some(b) = prop_str(child, "badge") {
                         ui.badge = Some(b.to_string());
                     }
-                    if let Some(d) = prop_str(child, "display") {
-                        ui.display = Some(d.to_string());
-                    }
                     if let Some(rz) = prop_bool(child, "resizable") {
                         ui.resizable = rz;
                     }
-                    if let Some(w) = prop_i64(child, "gw") {
-                        ui.gw = Some(w as i32);
+                    if let Some(w) = prop_i64(child, "gw").and_then(|n| i32::try_from(n).ok()) {
+                        ui.gw = Some(w);
                     }
-                    if let Some(h) = prop_i64(child, "gh") {
-                        ui.gh = Some(h as i32);
+                    if let Some(h) = prop_i64(child, "gh").and_then(|n| i32::try_from(n).ok()) {
+                        ui.gh = Some(h);
                     }
                     if let Some(ldoc) = child.children() {
                         ui.layout = parse_layout_children(ldoc, &mut ui.controls, 0)?;
@@ -588,8 +664,13 @@ pub fn parse_kdl_node_spec(raw: &str) -> Result<NodeFileSpec, String> {
                 "exit" => {
                     let code_str = arg_i64(child, 0)
                         .map(|n| n.to_string())
-                        .or_else(|| arg_str(child, 0).map(|s| s.to_string()))
-                        .unwrap_or_else(|| "0".to_string());
+                        .or_else(|| arg_str(child, 0).map(|s| s.trim().to_string()))
+                        .ok_or_else(|| "`exit` requires an exit code (e.g. `exit 0`, `exit \"2..255\"`, or `exit \"*\"`)".to_string())?;
+                    if !is_valid_exit_key(&code_str) {
+                        return Err(format!(
+                            "invalid exit code pattern '{code_str}' (expected integer, range like `2..255`, or `*`)"
+                        ));
+                    }
                     let means = prop_str(child, "means").unwrap_or("ok").to_string();
                     let failed = prop_bool(child, "failed").unwrap_or(code_str != "0");
                     exit_map.insert(code_str, ExitSpec { means, failed });
@@ -771,26 +852,27 @@ fn parse_layout_children(
                     option_labels.clear();
                 }
 
-                if !controls.iter().any(|c| c.field == field) {
-                    controls.push(ControlSpec {
-                        field: field.clone(),
-                        label: label.clone(),
-                        widget: widget.clone(),
-                        flag,
-                        default,
-                        min,
-                        max,
-                        step,
-                        options,
-                        option_labels,
-                        port,
-                        mode,
-                        required,
-                        secret,
-                        visible_when: visible_when.clone(),
-                        help,
-                    });
+                if controls.iter().any(|c| c.field == field) {
+                    return Err(format!("duplicate layout control field '{field}'"));
                 }
+                controls.push(ControlSpec {
+                    field: field.clone(),
+                    label: label.clone(),
+                    widget: widget.clone(),
+                    flag,
+                    default,
+                    min,
+                    max,
+                    step,
+                    options,
+                    option_labels,
+                    port,
+                    mode,
+                    required,
+                    secret,
+                    visible_when: visible_when.clone(),
+                    help,
+                });
 
                 items.push(LayoutItemView::Control {
                     field,
@@ -816,15 +898,44 @@ fn parse_layout_children(
     Ok(items)
 }
 
+fn is_valid_exit_key(k: &str) -> bool {
+    let t = k.trim();
+    if t == "*" || t.eq_ignore_ascii_case("default") {
+        return true;
+    }
+    if t.parse::<i32>().is_ok() {
+        return true;
+    }
+    if let Some((a, b)) = t.split_once("..=").or_else(|| t.split_once("..")).or_else(|| t.split_once('-')) {
+        if let (Ok(lo), Ok(hi)) = (a.trim().parse::<i32>(), b.trim().parse::<i32>()) {
+            return lo <= hi;
+        }
+    }
+    false
+}
+
+fn escape_kdl_str(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
+}
+
 /// Format a newly-saved custom bash snippet as a self-contained directory bundle (`node.kdl`, `run.sh`, `README.md`).
 /// Zero Bash lives inside `node.kdl`; all Bash lives in `run.sh`!
 pub fn render_saved_bundle(id: &str, name: &str, family: &str, effect: &str, bash_body: &str) -> (String, String, String) {
-    let clean_name = name.replace('"', "").trim().to_string();
-    let label = if clean_name.is_empty() { id.to_string() } else { clean_name };
+    let clean_name = name.replace(['"', '\\', '\r', '\n'], " ").trim().to_string();
+    let label = if clean_name.is_empty() || sanitize_slug(&clean_name, "").is_empty() {
+        id.to_string()
+    } else {
+        clean_name
+    };
+    let kdl_label = escape_kdl_str(&label);
+    let kdl_family = escape_kdl_str(family);
+    let kdl_id = escape_kdl_str(id);
     let kdl = format!(
         "// Custom Matrix node saved from canvas — pure UI & ports (Bash lives in run.sh)\n\
-         node \"{label}\" family=\"{family}\" effect=\"{effect}\" summary=\"Custom bash node\" {{\n\
-         \x20 words \"{id}\" \"custom\"\n\n\
+         node \"{kdl_label}\" family=\"{kdl_family}\" effect=\"{effect}\" summary=\"Custom bash node\" {{\n\
+         \x20 words \"{kdl_id}\" \"custom\"\n\n\
          \x20 ports {{\n\
          \x20   in \"in\" kind=\"stream\" help=\"stdin\"\n\
          \x20   out \"out\" kind=\"stream\" help=\"stdout\"\n\
@@ -833,9 +944,9 @@ pub fn render_saved_bundle(id: &str, name: &str, family: &str, effect: &str, bas
          \x20 layout {{\n\
          \x20   preview lines=2\n\n\
          \x20   // --- Uncomment to add UI controls (auto-available as $var in run.sh!) ---\n\
-         \x20   // row {{ text-input \"query\" label=\"Query\" default=\"\" port=#true flex=1 }}\n\
+         \x20   // row {{ text \"query\" label=\"Query\" default=\"\" port=#true flex=1 }}\n\
          \x20   // row {{ toggle \"flag\" label=\"Flag\" flag=\"-i\" default=#false }}\n\
-         \x20   // row {{ stepper \"limit\" label=\"Limit\" default=10 min=1 max=500 }}\n\
+         \x20   // row {{ number \"limit\" label=\"Limit\" default=10 min=1 max=500 }}\n\
          \x20 }}\n\
          }}\n"
     );

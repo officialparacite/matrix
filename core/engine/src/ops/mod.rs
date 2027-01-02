@@ -1,0 +1,514 @@
+//! Semantic patching commands and `GraphView` projection for `matrix-engine`.
+mod bundles;
+mod debug;
+mod layout;
+mod patch;
+mod subgrid;
+mod view;
+mod wiring;
+
+pub use subgrid::fold_full_bash;
+pub use view::{build_view, sniff_stream_shape};
+
+use crate::graph::{GraphNode, GraphState, GraphWire};
+use crate::nodes::{materialize_node_bundle, NodeRegistry};
+use crate::protocol::*;
+use crate::quoting::sanitize_slug;
+use crate::session::{
+    delete_session, load_session, lock_session, save_session, write_scratch_script, SessionData,
+};
+use crate::shfmt::parse_bash_to_graph;
+use layout::node_grid_size;
+use serde_json::Value;
+use std::collections::HashMap;
+use view::build_view_and_cache;
+
+fn scratch_stem(sess: &SessionData) -> String {
+    let base = sess.title.trim_end_matches(".sh");
+    let sid = sanitize_slug(&sess.session_id, "s");
+    let short_sid = if sid.len() > 12 { &sid[..12] } else { &sid };
+    format!("{base}-{short_sid}")
+}
+
+
+pub fn dispatch_command(session_id: &str, cmd: MatrixCommand) -> Result<GraphView, String> {
+    let lock_id = match &cmd {
+        MatrixCommand::OpenSession { session_id: sid, .. } => sid.as_str(),
+        _ => session_id,
+    };
+    let _lock = lock_session(lock_id)?;
+    match cmd {
+        MatrixCommand::OpenSession {
+            session_id: sid,
+            mode,
+            cwd,
+            cmd,
+            file,
+            spool_path,
+            edited_stage,
+            start_collapsed,
+            resume,
+            block_id,
+            stage,
+            exit_code,
+            total_lines,
+        } => {
+            let reg = NodeRegistry::load(Some(&cwd));
+            if resume {
+                if let Ok(mut existing) = load_session(&sid) {
+                    let same_origin = existing.mode == mode
+                        && existing.cwd == cwd
+                        && existing.file == file
+                        && (!matches!(mode, SessionMode::Block | SessionMode::Scratch)
+                            || existing.origin_cmd == cmd);
+                    if same_origin {
+                        if let Some(sp) = spool_path {
+                            existing.spool_path = Some(sp);
+                            existing.view_cache = None;
+                        }
+                        let bash = fold_full_bash(&existing, &reg);
+                        if !bash.trim().is_empty() {
+                            existing.scratch =
+                                write_scratch_script(&scratch_stem(&existing), &bash).ok();
+                        }
+                        let view = build_view_and_cache(&mut existing, &reg, Vec::new());
+                        let _ = save_session(&existing);
+                        return Ok(view);
+                    }
+                }
+            }
+            let origin_cmd = cmd.clone();
+            let (title, raw_bash) = if let Some(ref f) = file {
+                let text = std::fs::read_to_string(f)
+                    .map_err(|e| format!("failed to read {f}: {e}"))?;
+                let name = std::path::Path::new(f)
+                    .file_name()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or("script.sh")
+                    .to_string();
+                (name, text)
+            } else {
+                let t = match mode {
+                    SessionMode::Block => "block".to_string(),
+                    SessionMode::Container => format!("container-{}", block_id.unwrap_or(0)),
+                    SessionMode::Scratch => "scratch.sh".to_string(),
+                    SessionMode::File => "script.sh".to_string(),
+                };
+                (t, cmd.unwrap_or_default())
+            };
+
+            let mut problems = Vec::new();
+            let mut graph = if mode == SessionMode::Container {
+                let mut g = GraphState::new();
+                g.dirty_topology = true;
+                let mut cfields = reg.default_fields("container");
+                if let Some(bid) = block_id {
+                    cfields.insert("block_id".into(), Value::Number(bid.into()));
+                }
+                cfields.insert("cmd".into(), Value::String(raw_bash.clone()));
+                cfields.insert("cwd".into(), Value::String(cwd.clone()));
+                cfields.insert("stage".into(), Value::Number((stage as u64).into()));
+                if let Some(rc) = exit_code {
+                    cfields.insert("exit_code".into(), Value::Number(rc.into()));
+                }
+                if let Some(tl) = total_lines {
+                    cfields.insert("total_lines".into(), Value::Number((tl as u64).into()));
+                }
+                if let Some(ref sp) = spool_path {
+                    cfields.insert("spool_path".into(), Value::String(sp.clone()));
+                }
+                let cid = g.alloc_node_id();
+                g.nodes.push(GraphNode {
+                    id: cid,
+                    node_type: "container".into(),
+                    gx: 2,
+                    gy: 4,
+                    gw: Some(20),
+                    gh: Some(10),
+                    fields: cfields,
+                    span: None,
+                    bypassed: false,
+                    ..Default::default()
+                });
+                let oid = g.alloc_node_id();
+                g.nodes.push(GraphNode {
+                    id: oid,
+                    node_type: "out".into(),
+                    gx: 38,
+                    gy: 4,
+                    gw: None,
+                    gh: None,
+                    fields: reg.default_fields("out"),
+                    span: None,
+                    bypassed: false,
+                    ..Default::default()
+                });
+                let wid = g.alloc_wire_id();
+                g.wires.push(GraphWire {
+                    id: wid,
+                    from_node: cid,
+                    from_port: "out".into(),
+                    to_node: oid,
+                    to_port: "stdout".into(),
+                    kind: PortKind::Stream,
+                    role: WireRole::Pipe,
+                });
+                g
+            } else if raw_bash.trim().is_empty() {
+                let mut g = GraphState::new();
+                if mode == SessionMode::Scratch
+                    && reg.get("in").is_some()
+                    && reg.get("out").is_some()
+                {
+                    let sid_n = g.alloc_node_id();
+                    g.nodes.push(GraphNode {
+                        id: sid_n,
+                        node_type: "in".into(),
+                        gx: 2,
+                        gy: 4,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields("in"),
+                        span: None,
+                        bypassed: false,
+                        ..Default::default()
+                    });
+                    let oid_n = g.alloc_node_id();
+                    g.nodes.push(GraphNode {
+                        id: oid_n,
+                        node_type: "out".into(),
+                        gx: 42,
+                        gy: 4,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields("out"),
+                        span: None,
+                        bypassed: false,
+                        ..Default::default()
+                    });
+                }
+                g
+            } else {
+                match parse_bash_to_graph(&raw_bash, &reg, start_collapsed) {
+                    Ok(g) => g,
+                    Err(e) => {
+                        problems.push(Diagnostic {
+                            severity: "error".into(),
+                            message: e,
+                            node_id: None,
+                            help: Some("Opened verbatim inside a Script node".into()),
+                        });
+                        let mut g = GraphState::new();
+                        g.original_source = Some(raw_bash.clone());
+                        let mut fields = reg.default_fields("script");
+                        fields.insert("code".into(), Value::String(raw_bash.clone()));
+                        let nid = g.alloc_node_id();
+                        g.nodes.push(GraphNode {
+                            id: nid,
+                            node_type: "script".into(),
+                            gx: 2,
+                            gy: 2,
+                            gw: None,
+                            gh: None,
+                            fields,
+                            span: Some((0, raw_bash.len())),
+                            bypassed: false,
+                            ..Default::default()
+                        });
+                        g
+                    }
+                }
+            };
+
+            let pinned_node_id = if mode == SessionMode::Container {
+                graph
+                    .nodes
+                    .iter()
+                    .find(|n| n.node_type == "container")
+                    .map(|n| n.id)
+            } else if spool_path.is_some() {
+                graph
+                    .nodes
+                    .iter()
+                    .rev()
+                    .find(|n| !matches!(n.node_type.as_str(), "in" | "container" | "out" | "tap"))
+                    .map(|n| n.id)
+            } else {
+                None
+            };
+
+            // On terminal Block or pre-filled Prompt open, place `IN` on the left and wire the
+            // tail cleanly into `OUT` on the right (keeping Law 1 `dirty_topology = false` verbatim!).
+            if matches!(mode, SessionMode::Block | SessionMode::Scratch) && !graph.nodes.is_empty()
+            {
+                if reg.get("in").is_some() && !graph.nodes.iter().any(|n| n.node_type == "in") {
+                    let min_gx = graph.nodes.iter().map(|n| n.gx).min().unwrap_or(2);
+                    let first_gy = graph
+                        .nodes
+                        .iter()
+                        .min_by_key(|n| (n.gx, n.gy, n.id))
+                        .map(|n| n.gy)
+                        .unwrap_or(4);
+                    let shift_x = (22 - min_gx).max(0);
+                    if shift_x > 0 {
+                        for n in &mut graph.nodes {
+                            n.gx = (n.gx + shift_x).clamp(-10000, 10000);
+                        }
+                    }
+                    let in_gx = (min_gx + shift_x - 20).clamp(-10000, 10000);
+                    let sid_n = graph.alloc_node_id();
+                    graph.nodes.push(GraphNode {
+                        id: sid_n,
+                        node_type: "in".into(),
+                        gx: in_gx,
+                        gy: first_gy,
+                        gw: None,
+                        gh: None,
+                        fields: reg.default_fields("in"),
+                        span: None,
+                        bypassed: false,
+                        ..Default::default()
+                    });
+                }
+                if reg.get("out").is_some() && !graph.nodes.iter().any(|n| n.node_type == "out") {
+                    let tail = graph
+                        .nodes
+                        .iter()
+                        .filter(|n| !matches!(n.node_type.as_str(), "in" | "out" | "tap"))
+                        .filter(|n| {
+                            !graph
+                                .wires
+                                .iter()
+                                .any(|w| w.from_node == n.id && w.role == WireRole::Pipe)
+                        })
+                        .max_by_key(|n| (n.gx, n.id))
+                        .cloned();
+                    if let Some(tn) = tail {
+                        let has_out_port = reg
+                            .get(&tn.node_type)
+                            .map(|r| r.spec.ports.outputs.iter().any(|p| p.id == "out"))
+                            .unwrap_or(false);
+                        if has_out_port {
+                            let (tw, _) = node_grid_size(&tn, &reg);
+                            let oid = graph.alloc_node_id();
+                            graph.nodes.push(GraphNode {
+                                id: oid,
+                                node_type: "out".into(),
+                                gx: (tn.gx + tw + 4).clamp(-10000, 10000),
+                                gy: tn.gy,
+                                gw: None,
+                                gh: None,
+                                fields: reg.default_fields("out"),
+                                span: None,
+                                bypassed: false,
+                                ..Default::default()
+                            });
+                            let wid = graph.alloc_wire_id();
+                            graph.wires.push(GraphWire {
+                                id: wid,
+                                from_node: tn.id,
+                                from_port: "out".into(),
+                                to_node: oid,
+                                to_port: "stdout".into(),
+                                kind: PortKind::Stream,
+                                role: WireRole::Pipe,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let mut sess = SessionData {
+                session_id: sid.clone(),
+                mode,
+                title,
+                orig_cwd: cwd.clone(),
+                cwd,
+                origin_cmd,
+                file,
+                spool_path,
+                edited_stage,
+                pinned_node_id,
+                rev: 1,
+                data_rev: 1,
+                graph,
+                undo: Vec::new(),
+                redo: Vec::new(),
+                undo_pins: Vec::new(),
+                redo_pins: Vec::new(),
+                scratch: None,
+                last_run: None,
+                subgrid_stack: Vec::new(),
+                debug: None,
+                view_cache: None,
+            };
+            let bash = fold_full_bash(&sess, &reg);
+            if !bash.trim().is_empty() {
+                sess.scratch = write_scratch_script(&scratch_stem(&sess), &bash).ok();
+            }
+            let view = build_view_and_cache(&mut sess, &reg, problems);
+            save_session(&sess)?;
+            Ok(view)
+        }
+        MatrixCommand::CloseSession => {
+            if let Ok(sess) = load_session(session_id) {
+                delete_session(session_id);
+                Ok(GraphView {
+                    rev: sess.rev,
+                    data_rev: sess.data_rev,
+                    session_id: sess.session_id,
+                    mode: sess.mode,
+                    title: sess.title,
+                    cwd: sess.cwd,
+                    orig_cwd: sess.orig_cwd,
+                    bash: String::new(),
+                    palette: Vec::new(),
+                    nodes: Vec::new(),
+                    wires: Vec::new(),
+                    snap_rules: SnapRules { forbidden_pairs: Vec::new() },
+                    scopes: HashMap::new(),
+                    problems: Vec::new(),
+                    broken_bundles: Vec::new(),
+                    effects: Vec::new(),
+                    guard_rail: None,
+                    scratch: sess.scratch,
+                    last_run: sess.last_run,
+                    gate_node_id: None,
+                    has_interactive: false,
+                    has_breakpoints: false,
+                    debug: None,
+                    subgrid: None,
+                    starter_kdl: String::new(),
+                    starter_run_sh: String::new(),
+                    starter_readme_md: String::new(),
+                    materialized_bundle: None,
+                    can_undo: false,
+                    can_redo: false,
+                })
+            } else {
+                Err(format!("session '{session_id}' not found"))
+            }
+        }
+        MatrixCommand::MaterializeNodeBundle {
+            node_type,
+            kdl_source,
+            run_sh,
+            readme_md,
+        } => {
+            let mut sess = load_session(session_id)?;
+            let paths = materialize_node_bundle(
+                &node_type,
+                Some(&sess.cwd),
+                kdl_source.as_deref(),
+                run_sh.as_deref(),
+                readme_md.as_deref(),
+            )?;
+            let reg = NodeRegistry::load(Some(&sess.cwd));
+            let mut view = build_view_and_cache(&mut sess, &reg, Vec::new());
+            view.materialized_bundle = Some(paths);
+            Ok(view)
+        }
+        other => {
+            let mut sess = load_session(session_id)?;
+            let mut reg = NodeRegistry::load(Some(&sess.cwd));
+            let mut problems = Vec::new();
+            let layout_only = matches!(
+                &other,
+                MatrixCommand::GetView
+                    | MatrixCommand::MoveNode { .. }
+                    | MatrixCommand::MoveNodes { .. }
+                    | MatrixCommand::ResizeNode { .. }
+                    | MatrixCommand::ToggleBreakpoint { .. }
+                    | MatrixCommand::RunInMatrix { .. }
+                    | MatrixCommand::DebugStep
+                    | MatrixCommand::DebugContinue { .. }
+                    | MatrixCommand::DebugCancelInteractive
+                    | MatrixCommand::DebugReset
+                    | MatrixCommand::RecordDebugStepResult { .. }
+                    | MatrixCommand::RecordRunResult { .. }
+            );
+            let preserve_debug = layout_only
+                || matches!(
+                    &other,
+                    MatrixCommand::WriteScratch { .. }
+                        | MatrixCommand::CreateCategory { .. }
+                        | MatrixCommand::RenameCategory { .. }
+                        | MatrixCommand::DeleteCategory { .. }
+                        | MatrixCommand::ToggleCategoryLock { .. }
+                );
+            if !preserve_debug {
+                sess.clear_debug();
+            }
+            apply_in_memory(&mut sess, &mut reg, other, &mut problems)?;
+            sess.rev += 1;
+            if !layout_only {
+                sess.data_rev = sess.data_rev.saturating_add(1);
+                sess.view_cache = None;
+                let bash = fold_full_bash(&sess, &reg);
+                if !bash.trim().is_empty() {
+                    sess.scratch = write_scratch_script(&scratch_stem(&sess), &bash).ok();
+                }
+            }
+            let view = build_view_and_cache(&mut sess, &reg, problems);
+            save_session(&sess)?;
+            Ok(view)
+        }
+    }
+}
+
+
+pub fn apply_in_memory(
+    sess: &mut SessionData,
+    reg: &mut NodeRegistry,
+    cmd: MatrixCommand,
+    problems: &mut Vec<Diagnostic>,
+) -> Result<(), String> {
+    match cmd {
+        MatrixCommand::GetView => {}
+        MatrixCommand::RunInMatrix { .. }
+        | MatrixCommand::ToggleBreakpoint { .. }
+        | MatrixCommand::DebugReset
+        | MatrixCommand::DebugCancelInteractive
+        | MatrixCommand::DebugStep
+        | MatrixCommand::DebugContinue { .. }
+        | MatrixCommand::RecordDebugStepResult { .. }
+        | MatrixCommand::RecordRunResult { .. } => {
+            debug::apply_debug_cmd(sess, reg, cmd, problems)?;
+        }
+        MatrixCommand::SaveAsNode { .. }
+        | MatrixCommand::SaveNodeBundle { .. }
+        | MatrixCommand::ReloadNodeBundles
+        | MatrixCommand::ImportNodeFolder { .. }
+        | MatrixCommand::MoveNodeToCategory { .. }
+        | MatrixCommand::CopyNodeToCategory { .. }
+        | MatrixCommand::ResetFactoryNode { .. }
+        | MatrixCommand::DeleteUserNode { .. }
+        | MatrixCommand::DeleteBrokenBundle { .. }
+        | MatrixCommand::CreateCategory { .. }
+        | MatrixCommand::RenameCategory { .. }
+        | MatrixCommand::DeleteCategory { .. }
+        | MatrixCommand::ToggleCategoryLock { .. }
+        | MatrixCommand::SwapMatchedNode { .. } => {
+            bundles::apply_bundle_cmd(sess, reg, cmd, problems)?;
+        }
+        MatrixCommand::DiveSubGrid { .. } | MatrixCommand::ExitSubGrid { .. } => {
+            subgrid::apply_subgrid_cmd(sess, reg, cmd, problems)?;
+        }
+        MatrixCommand::WriteScratch { name } => {
+            let bash = fold_full_bash(sess, reg);
+            let hint = match name {
+                Some(ref n) if !n.trim().is_empty() => n.clone(),
+                _ => scratch_stem(sess),
+            };
+            sess.scratch = Some(write_scratch_script(&hint, &bash)?);
+        }
+
+        MatrixCommand::OpenSession { .. }
+        | MatrixCommand::CloseSession
+        | MatrixCommand::MaterializeNodeBundle { .. } => {}
+        other => {
+            patch::apply_patch_cmd(sess, reg, other, problems)?;
+        }
+    }
+    Ok(())
+}

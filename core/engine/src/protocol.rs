@@ -347,7 +347,12 @@ pub enum MatrixCommand {
     /// Execute only the next routed node in topological order (regardless of `effect`).
     DebugStep,
     /// Run routed nodes sequentially until hitting an active breakpoint or interactive node (or end).
-    DebugContinue,
+    DebugContinue {
+        #[serde(default)]
+        force: bool,
+    },
+    /// Cancel a pending interactive step (e.g. user clicked Stop on floating PTY) and clean up `.in` spool.
+    DebugCancelInteractive,
     /// Clear active step-debugger state and clean up temporary step spool files.
     DebugReset,
     /// Record captured output from a floating-PTY interactive step node back into the step debugger.
@@ -544,11 +549,11 @@ pub struct NodeView {
     pub has_factory_default: bool,
     #[serde(default)]
     pub is_factory_override: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kdl_source: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run_sh: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub readme_md: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_dir: Option<String>,
@@ -613,11 +618,11 @@ pub struct PaletteNodeView {
     pub has_factory_default: bool,
     #[serde(default)]
     pub is_factory_override: bool,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub kdl_source: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub run_sh: String,
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "String::is_empty")]
     pub readme_md: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bundle_dir: Option<String>,

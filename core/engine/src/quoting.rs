@@ -8,15 +8,19 @@ fn is_bare_safe(b: u8) -> bool {
     b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'=' | b':' | b',' | b'@' | b'%' | b'+' | b'-')
 }
 
+/// Returns true if `c` is an ASCII/C1 control char or Unicode line separator.
+fn is_control_char(c: char) -> bool {
+    let u = c as u32;
+    u < 0x20 || (0x7f..=0x9f).contains(&u) || u == 0x2028 || u == 0x2029
+}
+
 /// Returns true if `s` contains any ASCII/C1 control char or Unicode line separator.
 pub fn has_control_chars(s: &str) -> bool {
-    s.chars().any(|c| {
-        let u = c as u32;
-        u < 0x20 || (0x7f..=0x9f).contains(&u) || u == 0x2028 || u == 0x2029
-    })
+    s.chars().any(is_control_char)
 }
 
 /// Quote a single bash argument so bash always passes `s` verbatim as one argument.
+/// Strips NUL bytes defensively since POSIX `execve` argv cannot carry `\0`.
 pub fn quote_arg(s: &str) -> String {
     if s.is_empty() {
         return "''".to_string();
@@ -27,6 +31,9 @@ pub fn quote_arg(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for ch in s.chars() {
+        if ch == '\0' {
+            continue;
+        }
         if ch == '\'' {
             out.push_str("'\\''");
         } else {
@@ -82,11 +89,12 @@ fn quote_glob_component(part: &str, out: &mut String) {
             if let Some(rel_close) = part[i + 1..].find(']') {
                 let close = i + 1 + rel_close;
                 let inner = &part[i + 1..close];
-                // Only treat as glob bracket if free of whitespace/quotes/control chars
+                // Strictly allow only safe glob character-class chars inside `[...]`:
+                // rejects whitespace, control chars, quotes, and ALL shell metacharacters (`; | & < > ( ) # { } $ ` \`).
                 if !inner.is_empty()
-                    && !inner
-                        .chars()
-                        .any(|c| c.is_whitespace() || matches!(c, '\'' | '"' | '$' | '`' | '\\'))
+                    && inner.chars().all(|c| {
+                        c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '^' | '!')
+                    })
                 {
                     if i > seg_start {
                         out.push_str(&quote_arg(&part[seg_start..i]));
@@ -145,15 +153,32 @@ pub fn sanitize_slug(s: &str, fallback: &str) -> String {
     }
 }
 
-/// Quote-safe POSIX/Bash splitter for per-node `extra_flags` (e.g. `-n --format="%H %s" -C 3`).
-/// Handles single quotes, double quotes, and backslash escapes; rejects control chars,
-/// unclosed quotes, and unquoted shell operators (`; | & > < ` $()`).
-pub fn split_extra_flags(raw: &str) -> Result<Vec<String>, String> {
+/// Sanitize a session ID into a collision-resistant filename stem `[a-z0-9_-]`.
+/// Appends a deterministic 8-hex FNV-1a suffix whenever `session_id` was normalized or truncated
+/// so distinct long/punctuated session IDs never collide on `.json`/`.lock` files.
+pub fn sanitize_session_stem(session_id: &str) -> String {
+    let base = sanitize_slug(session_id, "default");
+    if base == session_id && session_id.len() <= 40 {
+        return base;
+    }
+    let mut hash: u32 = 0x811c_9dc5;
+    for &b in session_id.as_bytes() {
+        hash ^= b as u32;
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    let prefix: String = base.chars().take(38).collect();
+    format!("{prefix}-{hash:08x}")
+}
+
+/// Raw quote-aware POSIX/Bash tokenizer returning **unquoted** argument strings.
+/// Handles single quotes, double quotes, and backslash escapes; allows `\t` as whitespace;
+/// rejects other control chars, unclosed quotes, >32 tokens, and unquoted shell operators.
+pub fn split_shell_tokens(raw: &str) -> Result<Vec<String>, String> {
     let s = raw.trim();
     if s.is_empty() {
         return Ok(Vec::new());
     }
-    if has_control_chars(s) {
+    if s.chars().any(|c| c != '\t' && is_control_char(c)) {
         return Err("control characters are not allowed in extra flags".into());
     }
     let chars: Vec<char> = s.chars().collect();
@@ -233,86 +258,169 @@ pub fn split_extra_flags(raw: &str) -> Result<Vec<String>, String> {
             }
         }
         if had_token {
-            // Render `--flag=value with spaces` cleanly as `--flag='value with spaces'`
-            let formatted = if let Some(eq) = tok.find('=') {
-                let (k, v) = (&tok[..eq], &tok[eq + 1..]);
-                if k.starts_with('-') && k.bytes().all(is_bare_safe) {
-                    format!("{k}={}", quote_arg(v))
-                } else {
-                    quote_arg(&tok)
-                }
-            } else {
-                quote_arg(&tok)
-            };
-            tokens.push(formatted);
-        }
-        if tokens.len() >= 32 {
-            break;
+            if tokens.len() >= 32 {
+                return Err("too many tokens (max 32)".into());
+            }
+            tokens.push(tok);
         }
     }
     Ok(tokens)
 }
 
-/// Safe read-only glob expansion lister (bounded, never runs shell) for dry-run previews.
-pub fn list_glob_matches(pattern: &str, cwd: &str, max_items: usize) -> Vec<String> {
+/// Quote-safe POSIX/Bash splitter for per-node `extra_flags` (e.g. `-n --format="%H %s" -C 3`).
+/// Returns shell-quoted tokens ready for direct bash emission.
+pub fn split_extra_flags(raw: &str) -> Result<Vec<String>, String> {
+    let raw_toks = split_shell_tokens(raw)?;
+    Ok(raw_toks
+        .into_iter()
+        .map(|tok| {
+            // Render `--flag=value with spaces` cleanly as `--flag='value with spaces'`
+            if let Some(eq) = tok.find('=') {
+                let (k, v) = (&tok[..eq], &tok[eq + 1..]);
+                if k.starts_with('-') && k.bytes().all(is_bare_safe) {
+                    return format!("{k}={}", quote_arg(v));
+                }
+            }
+            quote_arg(&tok)
+        })
+        .collect())
+}
+
+fn has_glob_meta(s: &str) -> bool {
+    s.contains('*') || s.contains('?') || (s.contains('[') && s.contains(']'))
+}
+
+/// Shared bounded read-only glob walker supporting `*`, `?`, `[...]` classes, and
+/// multi-level wildcards (`src/*/*.rs`) up to 4 wildcard segments / 4096 visited entries.
+fn walk_glob_matches(pattern: &str, cwd: &str) -> Option<Vec<String>> {
     let pat = pattern.trim();
     if pat.is_empty() || pat.contains("$(") || pat.contains('`') || has_control_chars(pat) {
-        return Vec::new();
+        return None;
     }
-    let expanded = if let Some(rest) = pat.strip_prefix("~/") {
+    let (expanded, tilde_home) = if let Some(rest) = pat.strip_prefix("~/") {
         if let Ok(home) = std::env::var("HOME") {
-            format!("{home}/{rest}")
+            if !home.is_empty() {
+                (format!("{home}/{rest}"), Some(home))
+            } else {
+                (pat.to_string(), None)
+            }
         } else {
-            pat.to_string()
+            (pat.to_string(), None)
         }
     } else {
-        pat.to_string()
+        (pat.to_string(), None)
     };
-    let path = if Path::new(&expanded).is_absolute() {
-        std::path::PathBuf::from(&expanded)
-    } else {
-        Path::new(cwd).join(&expanded)
-    };
-    if !expanded.contains('*') && !expanded.contains('?') {
-        return if path.exists() {
+    let is_abs = expanded.starts_with('/');
+    if !has_glob_meta(&expanded) {
+        let path = if is_abs {
+            std::path::PathBuf::from(&expanded)
+        } else {
+            Path::new(cwd).join(&expanded)
+        };
+        return Some(if path.exists() {
             vec![pat.to_string()]
         } else {
             Vec::new()
-        };
+        });
     }
-    let Some(parent) = path.parent() else {
-        return Vec::new();
+
+    let raw_segs: Vec<&str> = expanded.split('/').filter(|s| !s.is_empty()).collect();
+    if raw_segs.is_empty() {
+        return Some(Vec::new());
+    }
+    // Split static prefix vs wildcard segments
+    let first_wild = raw_segs.iter().position(|s| has_glob_meta(s)).unwrap_or(raw_segs.len());
+    let mut base_path = if is_abs {
+        std::path::PathBuf::from("/")
+    } else {
+        std::path::PathBuf::from(cwd)
     };
-    let Some(file_pat) = path.file_name().and_then(|s| s.to_str()) else {
-        return Vec::new();
+    let mut disp_parts: Vec<String> = Vec::new();
+    for seg in &raw_segs[..first_wild] {
+        base_path.push(seg);
+        disp_parts.push((*seg).to_string());
+    }
+    if !base_path.is_dir() {
+        return None;
+    }
+    let rem = &raw_segs[first_wild..];
+    if rem.len() > 6 {
+        return Some(Vec::new());
+    }
+
+    let format_display = |parts: &[String]| -> String {
+        let joined = if is_abs {
+            format!("/{}", parts.join("/"))
+        } else {
+            parts.join("/")
+        };
+        if let Some(ref home) = tilde_home {
+            if let Some(rest) = joined.strip_prefix(home.as_str()) {
+                return format!("~{rest}");
+            }
+        }
+        joined
     };
-    let Ok(entries) = std::fs::read_dir(parent) else {
-        return Vec::new();
-    };
-    let dir_prefix = Path::new(pat)
-        .parent()
-        .and_then(|p| p.to_str())
-        .unwrap_or("");
+
     let mut matched = Vec::new();
-    for entry in entries.flatten().take(4096) {
-        if let Some(name) = entry.file_name().to_str() {
-            if name.starts_with('.') && !file_pat.starts_with('.') {
+    let mut visited = 0usize;
+    let mut stack: Vec<(std::path::PathBuf, Vec<String>, usize)> =
+        vec![(base_path, disp_parts, 0)];
+
+    while let Some((cur_dir, cur_disp, seg_idx)) = stack.pop() {
+        if visited >= 4096 || seg_idx >= rem.len() {
+            continue;
+        }
+        let seg_pat = rem[seg_idx];
+        let is_last = seg_idx + 1 == rem.len();
+        if !has_glob_meta(seg_pat) {
+            let next_p = cur_dir.join(seg_pat);
+            let mut next_d = cur_disp;
+            next_d.push(seg_pat.to_string());
+            if is_last {
+                if next_p.exists() {
+                    matched.push(format_display(&next_d));
+                }
+            } else if next_p.is_dir() {
+                stack.push((next_p, next_d, seg_idx + 1));
+            }
+            continue;
+        }
+        let Ok(entries) = std::fs::read_dir(&cur_dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            visited += 1;
+            if visited > 4096 {
+                break;
+            }
+            let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
+                continue;
+            };
+            if name.starts_with('.') && !seg_pat.starts_with('.') {
                 continue;
             }
-            if wildcard_match(file_pat, name) {
-                let display = if dir_prefix.is_empty() {
-                    name.to_string()
-                } else {
-                    format!("{dir_prefix}/{name}")
-                };
-                matched.push(display);
-                if matched.len() >= max_items {
-                    break;
-                }
+            if !wildcard_match(seg_pat, &name) {
+                continue;
+            }
+            let next_p = entry.path();
+            let mut next_d = cur_disp.clone();
+            next_d.push(name);
+            if is_last {
+                matched.push(format_display(&next_d));
+            } else if next_p.is_dir() {
+                stack.push((next_p, next_d, seg_idx + 1));
             }
         }
     }
     matched.sort();
+    Some(matched)
+}
+
+/// Safe read-only glob expansion lister (bounded, deterministic sorted order, never runs shell).
+pub fn list_glob_matches(pattern: &str, cwd: &str, max_items: usize) -> Vec<String> {
+    let mut matched = walk_glob_matches(pattern, cwd).unwrap_or_default();
+    matched.truncate(max_items);
     matched
 }
 
@@ -358,10 +466,21 @@ pub fn suggest_paths(cwd: &str, query: &str, limit: usize) -> Vec<crate::protoco
         return Vec::new();
     };
     let mut scored: Vec<(u8, bool, String)> = Vec::new();
+    let mut subdirs: Vec<(String, std::path::PathBuf)> = Vec::new();
     for entry in rd.flatten().take(400) {
         let Some(name) = entry.file_name().to_str().map(|s| s.to_string()) else {
             continue;
         };
+        let ep = entry.path();
+        let is_dir = ep.is_dir();
+        if display_prefix.is_empty()
+            && is_dir
+            && subdirs.len() < 64
+            && !name.starts_with('.')
+            && !matches!(name.as_str(), "target" | "node_modules")
+        {
+            subdirs.push((name.clone(), ep));
+        }
         if name.starts_with('.') && !show_hidden {
             continue;
         }
@@ -380,7 +499,6 @@ pub fn suggest_paths(cwd: &str, query: &str, limit: usize) -> Vec<crate::protoco
         } else {
             continue;
         };
-        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
         let full = if is_dir {
             format!("{display_prefix}{name}/")
         } else {
@@ -389,48 +507,37 @@ pub fn suggest_paths(cwd: &str, query: &str, limit: usize) -> Vec<crate::protoco
         scored.push((rank, !is_dir, full));
     }
 
-    // If single-token query has few matches in immediate dir, also check 1 level deeper (bounded)!
+    // If single-token query has few matches in immediate dir, also check 1 level deeper (bounded, reusing pass-1 subdirs)!
     if display_prefix.is_empty() && !needle.is_empty() && scored.len() < lim {
-        if let Ok(rd2) = std::fs::read_dir(&base_dir) {
-            let mut visited = 0usize;
-            for entry in rd2.flatten().take(64) {
-                if !entry.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                    continue;
-                }
-                let Some(dname) = entry.file_name().to_str().map(|s| s.to_string()) else {
-                    continue;
-                };
-                if dname.starts_with('.') || matches!(dname.as_str(), "target" | "node_modules") {
-                    continue;
-                }
-                let Ok(sub) = std::fs::read_dir(entry.path()) else {
-                    continue;
-                };
-                for se in sub.flatten().take(80) {
-                    visited += 1;
-                    if visited > 320 {
-                        break;
-                    }
-                    let Some(sname) = se.file_name().to_str().map(|s| s.to_string()) else {
-                        continue;
-                    };
-                    if sname.starts_with('.') && !show_hidden {
-                        continue;
-                    }
-                    let rel = format!("{dname}/{sname}");
-                    let low = rel.to_ascii_lowercase();
-                    if low.contains(&needle) || is_subseq(&needle, &low) {
-                        let is_dir = se.file_type().map(|t| t.is_dir()).unwrap_or(false);
-                        scored.push((
-                            if low.contains(&needle) { 4 } else { 5 },
-                            !is_dir,
-                            if is_dir { format!("{rel}/") } else { rel },
-                        ));
-                    }
-                }
+        let mut visited = 0usize;
+        for (dname, dpath) in subdirs {
+            let Ok(sub) = std::fs::read_dir(&dpath) else {
+                continue;
+            };
+            for se in sub.flatten().take(80) {
+                visited += 1;
                 if visited > 320 {
                     break;
                 }
+                let Some(sname) = se.file_name().to_str().map(|s| s.to_string()) else {
+                    continue;
+                };
+                if sname.starts_with('.') && !show_hidden {
+                    continue;
+                }
+                let rel = format!("{dname}/{sname}");
+                let low = rel.to_ascii_lowercase();
+                if low.contains(&needle) || is_subseq(&needle, &low) {
+                    let is_dir = se.path().is_dir();
+                    scored.push((
+                        if low.contains(&needle) { 4 } else { 5 },
+                        !is_dir,
+                        if is_dir { format!("{rel}/") } else { rel },
+                    ));
+                }
+            }
+            if visited > 320 {
+                break;
             }
         }
     }
@@ -457,71 +564,102 @@ fn is_subseq(needle: &str, hay: &str) -> bool {
 }
 
 /// Simple safe glob expansion counter (never runs shell / `$(...)`) for Read/For-each badges.
-/// Handles common `dir/*.ext`, `*.ext`, or single existing file paths.
+/// Handles `dir/*.ext`, `src/*/*.rs`, `[0-9]*.log`, or single existing file paths.
 pub fn count_glob_matches(pattern: &str, cwd: &str) -> Option<usize> {
-    let pat = pattern.trim();
-    if pat.is_empty() || pat.contains("$(") || pat.contains('`') || has_control_chars(pat) {
-        return None;
+    walk_glob_matches(pattern, cwd).map(|m| m.len())
+}
+
+fn match_char_class(class: &[char], ch: char) -> bool {
+    if class.is_empty() {
+        return false;
     }
-    let expanded = if let Some(rest) = pat.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            format!("{home}/{rest}")
+    let (neg, body) = if matches!(class[0], '!' | '^') {
+        (true, &class[1..])
+    } else {
+        (false, class)
+    };
+    let mut matched = false;
+    let mut i = 0;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == '-' {
+            if ch >= body[i] && ch <= body[i + 2] {
+                matched = true;
+                break;
+            }
+            i += 3;
         } else {
-            pat.to_string()
-        }
-    } else {
-        pat.to_string()
-    };
-    let path = if Path::new(&expanded).is_absolute() {
-        std::path::PathBuf::from(&expanded)
-    } else {
-        Path::new(cwd).join(&expanded)
-    };
-    if !expanded.contains('*') && !expanded.contains('?') {
-        return Some(if path.exists() { 1 } else { 0 });
-    }
-    let parent = path.parent()?;
-    let file_pat = path.file_name()?.to_str()?;
-    let entries = std::fs::read_dir(parent).ok()?;
-    let mut count = 0usize;
-    for entry in entries.flatten().take(4096) {
-        if let Some(name) = entry.file_name().to_str() {
-            if name.starts_with('.') && !file_pat.starts_with('.') {
-                continue;
+            if ch == body[i] {
+                matched = true;
+                break;
             }
-            if wildcard_match(file_pat, name) {
-                count += 1;
-            }
+            i += 1;
         }
     }
-    Some(count)
+    if neg { !matched } else { matched }
 }
 
 fn wildcard_match(pat: &str, text: &str) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    wildcard_match_rec(&p, &t)
+}
+
+fn wildcard_match_rec(p: &[char], t: &[char]) -> bool {
     let (mut pi, mut ti) = (0, 0);
-    let (mut star_p, mut star_t) = (None, 0);
-    while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if pi < p.len() && p[pi] == '*' {
-            star_p = Some(pi);
-            star_t = ti;
-            pi += 1;
-        } else if let Some(sp) = star_p {
-            pi = sp + 1;
-            star_t += 1;
-            ti = star_t;
-        } else {
-            return false;
+    while pi < p.len() {
+        match p[pi] {
+            '*' => {
+                while pi < p.len() && p[pi] == '*' {
+                    pi += 1;
+                }
+                if pi == p.len() {
+                    return true;
+                }
+                for k in ti..=t.len() {
+                    if wildcard_match_rec(&p[pi..], &t[k..]) {
+                        return true;
+                    }
+                }
+                return false;
+            }
+            '?' => {
+                if ti >= t.len() {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            '[' => {
+                if ti >= t.len() {
+                    return false;
+                }
+                if let Some(rel) = p[pi + 1..].iter().position(|&c| c == ']') {
+                    let cls = &p[pi + 1..pi + 1 + rel];
+                    if !cls.is_empty() {
+                        if !match_char_class(cls, t[ti]) {
+                            return false;
+                        }
+                        pi += rel + 2;
+                        ti += 1;
+                        continue;
+                    }
+                }
+                if t[ti] != '[' {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
+            c => {
+                if ti >= t.len() || t[ti] != c {
+                    return false;
+                }
+                pi += 1;
+                ti += 1;
+            }
         }
     }
-    while pi < p.len() && p[pi] == '*' {
-        pi += 1;
-    }
-    pi == p.len()
+    ti == t.len()
 }
 
 #[cfg(test)]
@@ -553,11 +691,39 @@ mod tests {
     }
 
     #[test]
-    fn quote_glob_preserves_wildcards_and_tilde() {
+    fn quote_glob_preserves_wildcards_and_blocks_bracket_injection() {
         assert_eq!(quote_glob("my logs/*.log"), "'my logs'/*.log");
         assert_eq!(quote_glob("~/my logs/a?.txt"), "~/'my logs'/a?.txt");
         assert_eq!(quote_glob("a b/[0-9]*.log"), "'a b'/[0-9]*.log");
         assert_eq!(quote_glob("plain.txt"), "plain.txt");
+        // Security: bracket expressions with shell metacharacters MUST be quoted!
+        let injected = quote_glob("[a;id;#]");
+        assert_eq!(injected, "'[a;id;#]'");
+        let out = Command::new("bash")
+            .arg("-c")
+            .arg(format!("printf '[%s]' {injected}"))
+            .output()
+            .unwrap();
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "[[a;id;#]]");
+        assert_eq!(quote_glob("foo[a|b].log"), "'foo[a|b].log'");
+    }
+
+    #[test]
+    fn split_shell_tokens_allows_tabs_and_preserves_raw_unquoted_tokens() {
+        assert_eq!(
+            split_shell_tokens("*.log\t\"my file.txt\" 'other.log'").unwrap(),
+            vec!["*.log", "my file.txt", "other.log"]
+        );
+        // Rejects >32 tokens instead of silent truncation
+        let too_many = (0..35).map(|i| format!("-f{i}")).collect::<Vec<_>>().join(" ");
+        assert!(split_shell_tokens(&too_many).is_err());
+    }
+
+    #[test]
+    fn sanitize_session_stem_avoids_long_prefix_collisions() {
+        let a = "session-prefix-shared-across-many-tabs-0000000001-alpha";
+        let b = "session-prefix-shared-across-many-tabs-0000000001-beta";
+        assert_ne!(sanitize_session_stem(a), sanitize_session_stem(b));
     }
 
     #[test]

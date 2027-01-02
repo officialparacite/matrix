@@ -7,7 +7,7 @@ node "cat" family="io" effect="reads" summary="Read files" {
     out "status" kind="exit" help="0 if every file was read"
   }
 
-  read command="cat" {
+  read command="cat" end_of_options="--" {
     positional "paths"
   }
 

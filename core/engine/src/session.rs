@@ -2,19 +2,35 @@
 //!
 //! Hard-bounded (max 32 sessions, max 32 scratch scripts, automatic >24h stale sweep).
 use crate::graph::GraphState;
-use crate::protocol::{InteractiveStepSpec, NodeScope, RunResult, ScratchInfo, SessionMode};
-use crate::quoting::sanitize_slug;
+use crate::protocol::{EffectReceipt, InteractiveStepSpec, NodeScope, RunResult, ScratchInfo, SessionMode};
+use crate::quoting::{sanitize_session_stem, sanitize_slug};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::os::unix::fs::PermissionsExt;
+use std::io::Write;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
-pub const MAX_UNDO: usize = 64;
+pub const MAX_UNDO: usize = 48;
+pub const MAX_PARENT_UNDO: usize = 16;
 pub const MAX_SUBGRID_DEPTH: usize = 8;
 pub const MAX_SESSIONS: usize = 32;
 pub const MAX_SCRATCH_FILES: usize = 32;
 const STALE_AGE: Duration = Duration::from_secs(24 * 3600);
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SessionViewCache {
+    pub data_rev: u64,
+    pub cwd: String,
+    #[serde(default)]
+    pub scopes: HashMap<u32, NodeScope>,
+    #[serde(default)]
+    pub effects: Vec<EffectReceipt>,
+    #[serde(default)]
+    pub can_split: HashMap<u32, bool>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SubGridFrame {
@@ -26,11 +42,8 @@ pub struct SubGridFrame {
     pub parent_node_id: u32,
     pub parent_node_type: String,
     pub label: String,
+    #[serde(default)]
     pub lane: String,
-    #[serde(default)]
-    pub extra_vars: Vec<(String, String)>,
-    #[serde(default)]
-    pub pre_edit_parent: Option<GraphState>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +51,8 @@ pub struct DebugStepRecord {
     pub scope: NodeScope,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stdout_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stderr_file: Option<String>,
     pub exit_code: i32,
     pub duration_ms: u64,
     #[serde(default)]
@@ -81,6 +96,10 @@ pub struct SessionData {
     pub undo: Vec<GraphState>,
     #[serde(default)]
     pub redo: Vec<GraphState>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub undo_pins: Vec<Option<u32>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub redo_pins: Vec<Option<u32>>,
     #[serde(default)]
     pub scratch: Option<ScratchInfo>,
     #[serde(default)]
@@ -89,16 +108,22 @@ pub struct SessionData {
     pub subgrid_stack: Vec<SubGridFrame>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub debug: Option<DebugSessionState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub view_cache: Option<SessionViewCache>,
 }
 
 impl SessionData {
     pub fn push_undo(&mut self) {
         self.undo.push(self.graph.clone());
+        self.undo_pins.push(self.pinned_node_id);
         if self.undo.len() > MAX_UNDO {
             let excess = self.undo.len() - MAX_UNDO;
             self.undo.drain(0..excess);
+            let pin_excess = excess.min(self.undo_pins.len());
+            self.undo_pins.drain(0..pin_excess);
         }
         self.redo.clear();
+        self.redo_pins.clear();
     }
 
     pub fn clear_debug(&mut self) {
@@ -106,22 +131,33 @@ impl SessionData {
             cleanup_debug_files(&self.session_id, Some(&dbg));
         }
     }
+}
 
-    /// Collect active Sub-Grid parent context variables (outermost -> innermost)
-    /// for live preview inside nested Sub-Grids.
-    pub fn active_context_vars(&self) -> Vec<(String, String)> {
-        let mut vars: Vec<(String, String)> = Vec::new();
-        for frame in &self.subgrid_stack {
-            for (k, v) in &frame.extra_vars {
-                if let Some(slot) = vars.iter_mut().find(|(ek, _)| ek == k) {
-                    slot.1 = v.clone();
-                } else {
-                    vars.push((k.clone(), v.clone()));
-                }
-            }
-        }
-        vars
+/// Atomic file write with exact permissions at creation (zero TOCTOU window) and cleanup on error.
+pub fn write_atomic_private(path: &Path, bytes: &[u8], mode: u32) -> Result<(), String> {
+    let dir = path.parent().ok_or("invalid atomic target path")?;
+    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file");
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = dir.join(format!(".{name}.tmp.{}.{seq}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(mode)
+            .open(&tmp)?;
+        f.write_all(bytes)?;
+        let _ = f.set_permissions(std::fs::Permissions::from_mode(mode));
+        Ok(())
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("write {} failed: {e}", path.display()));
     }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("rename {} failed: {e}", path.display()));
+    }
+    Ok(())
 }
 
 fn runtime_root() -> PathBuf {
@@ -142,20 +178,57 @@ pub fn scratch_dir() -> PathBuf {
 }
 
 fn ensure_private_dir(dir: &Path) -> Result<(), String> {
-    std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {} failed: {e}", dir.display()))?;
+    if let Ok(meta) = std::fs::symlink_metadata(dir) {
+        if meta.file_type().is_symlink() || !meta.is_dir() {
+            return Err(format!("refusing unsafe runtime dir {}", dir.display()));
+        }
+        let euid = unsafe { libc::geteuid() };
+        if meta.uid() != euid {
+            return Err(format!("runtime dir {} not owned by current user", dir.display()));
+        }
+    } else {
+        std::fs::create_dir_all(dir).map_err(|e| format!("mkdir {} failed: {e}", dir.display()))?;
+    }
     let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
     Ok(())
 }
 
-/// Sweep expired/excess files in `dir`, NEVER touching `.lock` or `.tmp.` files directly
-/// so advisory `flock` mutual exclusion is never broken by unlinking an active lock inode!
+/// Safely unlink a stale `.lock` file ONLY if no process holds `flock` on it AND its companion
+/// `.json` is gone (preserving inode-based `flock` mutual exclusion).
+fn try_unlink_orphan_lock(lock_path: &Path, companion_json: &Path) {
+    use std::os::unix::io::AsRawFd;
+    if companion_json.exists() {
+        return;
+    }
+    let Ok(f) = std::fs::OpenOptions::new().read(true).write(true).open(lock_path) else {
+        return;
+    };
+    let rc = unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+    if rc == 0 && !companion_json.exists() {
+        let same_inode = f
+            .metadata()
+            .ok()
+            .zip(std::fs::metadata(lock_path).ok())
+            .is_some_and(|(a, b)| a.ino() == b.ino() && a.dev() == b.dev());
+        if same_inode {
+            let _ = std::fs::remove_file(lock_path);
+        }
+        unsafe {
+            libc::flock(f.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+}
+
+/// Sweep expired/excess files in `dir`, NEVER blindly unlinking active `.lock` inodes,
+/// and cleaning orphan `dbg-*` spool files for evicted/expired sessions.
 fn sweep_dir(dir: &Path, max_keep: usize, ext: &str) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     let now = SystemTime::now();
     let mut items: Vec<(SystemTime, PathBuf)> = Vec::new();
-    let mut orphan_locks: Vec<PathBuf> = Vec::new();
+    let mut orphan_locks: Vec<(PathBuf, PathBuf)> = Vec::new();
+    let mut debug_spools: Vec<PathBuf> = Vec::new();
     for e in entries.flatten() {
         let p = e.path();
         if !p.is_file() {
@@ -163,14 +236,20 @@ fn sweep_dir(dir: &Path, max_keep: usize, ext: &str) {
         }
         let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
         if fname.ends_with(".lock") {
-            // Only consider sweeping a `.lock` file if its companion `.json` no longer exists and it's stale!
             let mtime = e.metadata().and_then(|m| m.modified()).unwrap_or(SystemTime::UNIX_EPOCH);
             if ext == "json" && now.duration_since(mtime).unwrap_or_default() > STALE_AGE {
                 let stem = fname.trim_start_matches('.').trim_end_matches(".lock");
-                if !dir.join(format!("{stem}.json")).exists() {
-                    orphan_locks.push(p);
+                if !stem.is_empty() {
+                    let comp = dir.join(format!("{stem}.json"));
+                    if !comp.exists() {
+                        orphan_locks.push((p, comp));
+                    }
                 }
             }
+            continue;
+        }
+        if ext == "json" && fname.starts_with("dbg-") {
+            debug_spools.push(p);
             continue;
         }
         if fname.starts_with('.') || !fname.ends_with(&format!(".{ext}")) {
@@ -182,38 +261,49 @@ fn sweep_dir(dir: &Path, max_keep: usize, ext: &str) {
             .unwrap_or(SystemTime::UNIX_EPOCH);
         if now.duration_since(mtime).unwrap_or_default() > STALE_AGE {
             let _ = std::fs::remove_file(&p);
-            if ext == "json" {
-                let stem = fname.trim_end_matches(".json");
-                let _ = std::fs::remove_file(dir.join(format!(".{stem}.lock")));
-            }
         } else {
             items.push((mtime, p));
         }
-    }
-    for lock_p in orphan_locks {
-        let _ = std::fs::remove_file(lock_p);
     }
     if items.len() > max_keep {
         items.sort_by_key(|(t, _)| *t);
         let excess = items.len() - max_keep;
         for (_, old) in items.into_iter().take(excess) {
-            if ext == "json" {
-                if let Some(stem) = old.file_stem().and_then(|s| s.to_str()) {
-                    let _ = std::fs::remove_file(dir.join(format!(".{stem}.lock")));
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    for (lock_p, comp) in orphan_locks {
+        try_unlink_orphan_lock(&lock_p, &comp);
+    }
+    // Remove stale orphan `dbg-{stem}-{node}.{in,out,err}` files whose session `.json` is gone
+    // (only once older than 60s so in-flight or in-memory steps are never raced).
+    let orphan_dbg_age = Duration::from_secs(60);
+    for sp in debug_spools {
+        let mtime = sp
+            .metadata()
+            .and_then(|m| m.modified())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if now.duration_since(mtime).unwrap_or_default() <= orphan_dbg_age {
+            continue;
+        }
+        let fname = sp.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        if let Some(rest) = fname.strip_prefix("dbg-") {
+            if let Some((stem, _)) = rest.rsplit_once('-') {
+                if !dir.join(format!("{stem}.json")).exists() {
+                    let _ = std::fs::remove_file(&sp);
                 }
             }
-            let _ = std::fs::remove_file(old);
         }
     }
 }
 
 fn session_path(session_id: &str) -> PathBuf {
-    let safe = sanitize_slug(session_id, "default");
+    let safe = sanitize_session_stem(session_id);
     sessions_dir().join(format!("{safe}.json"))
 }
 
 fn session_lock_path(session_id: &str) -> PathBuf {
-    let safe = sanitize_slug(session_id, "default");
+    let safe = sanitize_session_stem(session_id);
     sessions_dir().join(format!(".{safe}.lock"))
 }
 
@@ -232,24 +322,48 @@ impl Drop for SessionLock {
     }
 }
 
-pub fn lock_session(session_id: &str) -> Result<SessionLock, String> {
-    use std::os::unix::fs::OpenOptionsExt;
+fn acquire_flock_path(lock_path: &Path) -> Result<SessionLock, String> {
     use std::os::unix::io::AsRawFd;
+    for _attempt in 0..8 {
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(lock_path)
+            .map_err(|e| format!("open lock {}: {e}", lock_path.display()))?;
+        loop {
+            let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
+            if rc == 0 {
+                break;
+            }
+            let err = std::io::Error::last_os_error();
+            if err.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            return Err(format!("failed to lock {}: {err}", lock_path.display()));
+        }
+        // Verify the locked fd still corresponds to the current path inode (guards against unlink race)
+        let fd_meta = file.metadata().map_err(|e| format!("fstat lock: {e}"))?;
+        if let Ok(path_meta) = std::fs::metadata(lock_path) {
+            if fd_meta.ino() == path_meta.ino() && fd_meta.dev() == path_meta.dev() {
+                return Ok(SessionLock { _file: file });
+            }
+        }
+        // Inode was replaced while waiting — drop lock and retry cleanly.
+        unsafe {
+            libc::flock(file.as_raw_fd(), libc::LOCK_UN);
+        }
+    }
+    Err("failed to acquire stable file lock after retries".to_string())
+}
+
+pub fn lock_session(session_id: &str) -> Result<SessionLock, String> {
     let dir = sessions_dir();
     ensure_private_dir(&dir)?;
     let lock_path = session_lock_path(session_id);
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .mode(0o600)
-        .open(&lock_path)
-        .map_err(|e| format!("open session lock: {e}"))?;
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) };
-    if rc != 0 {
-        return Err("failed to lock matrix session".to_string());
-    }
-    Ok(SessionLock { _file: file })
+    acquire_flock_path(&lock_path)
 }
 
 pub fn load_session(session_id: &str) -> Result<SessionData, String> {
@@ -287,25 +401,20 @@ pub fn save_session(sess: &SessionData) -> Result<(), String> {
     ensure_private_dir(&dir)?;
     sweep_dir(&dir, MAX_SESSIONS, "json");
     let p = session_path(&sess.session_id);
-    let tmp = dir.join(format!(".{}.tmp.{}", sanitize_slug(&sess.session_id, "s"), std::process::id()));
     let body = serde_json::to_vec(sess).map_err(|e| format!("serialize session: {e}"))?;
-    std::fs::write(&tmp, &body).map_err(|e| format!("write session: {e}"))?;
-    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o600));
-    std::fs::rename(&tmp, &p).map_err(|e| format!("rename session: {e}"))?;
-    Ok(())
+    write_atomic_private(&p, &body, 0o600)
 }
 
 pub fn debug_spool_path(session_id: &str, node_id: u32, ext: &str) -> Result<PathBuf, String> {
     let dir = sessions_dir();
     ensure_private_dir(&dir)?;
-    let safe = sanitize_slug(session_id, "default");
+    let safe = sanitize_session_stem(session_id);
     Ok(dir.join(format!("dbg-{safe}-{node_id}.{ext}")))
 }
 
 pub fn write_debug_spool(session_id: &str, node_id: u32, ext: &str, bytes: &[u8]) -> Result<String, String> {
     let p = debug_spool_path(session_id, node_id, ext)?;
-    std::fs::write(&p, bytes).map_err(|e| format!("write debug spool: {e}"))?;
-    let _ = std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600));
+    write_atomic_private(&p, bytes, 0o600)?;
     Ok(p.to_string_lossy().to_string())
 }
 
@@ -313,7 +422,7 @@ pub fn cleanup_debug_files(session_id: &str, dbg: Option<&DebugSessionState>) {
     let dir = sessions_dir();
     if let Some(d) = dbg {
         for rec in d.completed.values() {
-            if let Some(ref f) = rec.stdout_file {
+            for f in [&rec.stdout_file, &rec.stderr_file].into_iter().flatten() {
                 let p = PathBuf::from(f);
                 if p.starts_with(&dir) {
                     let _ = std::fs::remove_file(p);
@@ -329,7 +438,7 @@ pub fn cleanup_debug_files(session_id: &str, dbg: Option<&DebugSessionState>) {
             }
         }
     }
-    let prefix = format!("dbg-{}-", sanitize_slug(session_id, "default"));
+    let prefix = format!("dbg-{}-", sanitize_session_stem(session_id));
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for e in entries.flatten() {
             let p = e.path();
@@ -353,19 +462,21 @@ pub fn delete_session(session_id: &str) {
     } else {
         cleanup_debug_files(session_id, None);
     }
-    let _ = std::fs::remove_file(session_path(session_id));
-    let _ = std::fs::remove_file(session_lock_path(session_id));
+    let comp = session_path(session_id);
+    let _ = std::fs::remove_file(&comp);
+    // Only unlink `.lock` if nobody holds `flock` on it; otherwise `sweep_dir` cleans it later.
+    try_unlink_orphan_lock(&session_lock_path(session_id), &comp);
 }
 
 /// Write an executable (`0755`) `.sh` file backed by the current Matrix canvas.
 pub fn write_scratch_script(name_hint: &str, bash: &str) -> Result<ScratchInfo, String> {
     let dir = scratch_dir();
     ensure_private_dir(&dir)?;
+    let _scratch_lock = acquire_flock_path(&dir.join(".scratch.lock"))?;
     sweep_dir(&dir, MAX_SCRATCH_FILES, "sh");
     let stem = sanitize_slug(name_hint.trim_end_matches(".sh"), "matrix-script");
     let filename = format!("{stem}.sh");
     let target = dir.join(&filename);
-    let tmp = dir.join(format!(".{stem}.tmp.{}", std::process::id()));
 
     let mut content = String::new();
     if !bash.trim_start().starts_with("#!") {
@@ -376,10 +487,7 @@ pub fn write_scratch_script(name_hint: &str, bash: &str) -> Result<ScratchInfo, 
         content.push('\n');
     }
 
-    std::fs::write(&tmp, content.as_bytes()).map_err(|e| format!("write scratch .sh: {e}"))?;
-    std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755))
-        .map_err(|e| format!("chmod 0755 scratch .sh: {e}"))?;
-    std::fs::rename(&tmp, &target).map_err(|e| format!("rename scratch .sh: {e}"))?;
+    write_atomic_private(&target, content.as_bytes(), 0o755)?;
 
     Ok(ScratchInfo {
         path: target.to_string_lossy().to_string(),

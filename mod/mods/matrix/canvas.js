@@ -7,7 +7,7 @@
 import { View, div, PathBuilder } from "gpui-kit";
 import { h_flex, v_flex } from "gpui-base";
 import {
-  CANVAS_BG, BORDER, GRID_FINE, GRID_MINOR, GRID_MAJOR,
+  CANVAS_BG, BORDER, GRID_FINE, GRID_MINOR, GRID_MAJOR, MUTE_ACCENT,
   MUTED, DIM, WHITE, CYAN, AMBER, RED, GRID_UNIT,
   sigColor, familyColor, alpha, gridSpecForZoom, nodeWorldRect, nodeScreenRect,
   cardPortMetrics, staticPortsForNode, portScreenPos, wireControlPoints, isFlushDocked,
@@ -18,11 +18,15 @@ import { renderUnifiedNodeCard } from "./nodecard.js";
 
 const MM_W = 204;
 const MM_H = 118;
-const MUTE_ACCENT = "#49544f";
 
 export class CanvasView extends View {
   init(p) {
     this.host = p.host;
+    this._gridCache = null;
+  }
+
+  close() {
+    this._gridCache = null;
   }
 
   render() {
@@ -61,9 +65,8 @@ export class CanvasView extends View {
       for (let i = 0; i < gridEls.length; i++) layers.push(gridEls[i]);
     }
 
-    // 2. Module bodies (cards + clickable Pre-Cord stubs; lifted/resized cards paint above other cards)
+    // 2. Module bodies (lifted/resized cards paint above other cards)
     const liftedCards = [];
-    const preCordStubs = [];
     for (let i = 0; i < effNodes.length; i++) {
       const n = effNodes[i];
       const r = nodeScreenRect(n, cam);
@@ -168,39 +171,40 @@ export class CanvasView extends View {
   buildAdaptiveGrid(w, hPx, cam) {
     const out = [];
     const spec = gridSpecForZoom(cam.zoom);
-    const drawPitch = (units, color) => {
-      if (!units) return;
-      const step = units * GRID_UNIT * cam.zoom;
-      if (step < 10) return;
-      const pb = PathBuilder.stroke(1);
-      let any = false;
-      const startCol = Math.floor(-cam.panX / step) - 1;
-      const endCol = Math.ceil((w - cam.panX) / step) + 1;
-      const startRow = Math.floor(-cam.panY / step) - 1;
-      const endRow = Math.ceil((hPx - cam.panY) / step) + 1;
-      for (let c = startCol; c <= endCol; c++) {
-        const x = c * step + cam.panX;
-        if (x >= 0 && x <= w) {
-          pb.move_to(x, 0).line_to(x, hPx);
+    const cacheKey = `${Math.round(w)}:${Math.round(hPx)}:${cam.zoom.toFixed(4)}`;
+    if (!this._gridCache || this._gridCache.key !== cacheKey) {
+      const tiers = [];
+      const addTier = (units, color) => {
+        if (!units) return;
+        const step = units * GRID_UNIT * cam.zoom;
+        if (step < 10) return;
+        const pw = w + step * 2;
+        const ph = hPx + step * 2;
+        const pb = PathBuilder.stroke(1);
+        let any = false;
+        for (let x = 0; x <= pw; x += step) {
+          pb.move_to(x, 0).line_to(x, ph);
           any = true;
         }
-      }
-      for (let r = startRow; r <= endRow; r++) {
-        const y = r * step + cam.panY;
-        if (y >= 0 && y <= hPx) {
-          pb.move_to(0, y).line_to(w, y);
+        for (let y = 0; y <= ph; y += step) {
+          pb.move_to(0, y).line_to(pw, y);
           any = true;
         }
-      }
-      if (any) {
-        const p = pb.build();
-        if (p) out.push(window.paint_path(p, color).absolute().left(0).top(0).w(w).h(hPx));
-      }
-    };
-
-    if (spec.fineUnits) drawPitch(spec.fineUnits, GRID_FINE);
-    drawPitch(spec.minorUnits, GRID_MINOR);
-    drawPitch(spec.majorUnits, GRID_MAJOR);
+        const path = any ? pb.build() : null;
+        if (path) tiers.push({ step, pw, ph, color, path });
+      };
+      if (spec.fineUnits) addTier(spec.fineUnits, GRID_FINE);
+      addTier(spec.minorUnits, GRID_MINOR);
+      addTier(spec.majorUnits, GRID_MAJOR);
+      this._gridCache = { key: cacheKey, tiers };
+    }
+    const tiers = this._gridCache.tiers;
+    for (let i = 0; i < tiers.length; i++) {
+      const t = tiers[i];
+      const ox = (((cam.panX % t.step) + t.step) % t.step) - t.step;
+      const oy = (((cam.panY % t.step) + t.step) % t.step) - t.step;
+      out.push(window.paint_path(t.path, t.color).absolute().left(ox).top(oy).w(t.pw).h(t.ph));
+    }
     return out;
   }
 
@@ -215,13 +219,19 @@ export class CanvasView extends View {
     const pulseT = h.pulsePhase || 0;
 
     const baseStrokeW = Math.max(1.1, 2.8 * z);
+    const fgStrokeW = baseStrokeW + Math.max(0.6, 1.0 * z);
     const arrowSz = Math.max(2.6, 7.8 * z);
 
     const bgStrokes = new Map();
     const bgFills = new Map();
     const bgCasingPb = PathBuilder.stroke(baseStrokeW + Math.max(2.0, 3.0 * z));
     let hasBgCasing = false;
-    const fgLayers = [];
+    // Batched foreground wire builders (4 shared layers total instead of 4 per wire!)
+    const fgCasingPb = PathBuilder.stroke(fgStrokeW + Math.max(2.4, 3.4 * z));
+    let hasFgCasing = false;
+    const fgHalos = new Map();
+    const fgCores = new Map();
+    const fgFills = new Map();
     const adapterPills = [];
     const flushBridges = [];
     const pulseBeads = [];
@@ -235,11 +245,14 @@ export class CanvasView extends View {
 
       const p0 = portScreenPos(fn, wire.from_port, "out", cam);
       const p1 = portScreenPos(tn, wire.to_port, "in", cam);
+      const flush = isFlushDocked(fn, tn, p0, p1, z);
+      const ctrl = flush ? null : wireControlPoints(p0, p1, z);
 
-      const minX = Math.min(p0.x, p1.x) - 100;
-      const maxX = Math.max(p0.x, p1.x) + 100;
-      const minY = Math.min(p0.y, p1.y) - 100;
-      const maxY = Math.max(p0.y, p1.y) + 100;
+      // Control-point-aware culling so backward-looping wires (`dx < 0`) never falsely cull!
+      const minX = (ctrl ? Math.min(p0.x, p1.x, ctrl.c1x, ctrl.c2x) : Math.min(p0.x, p1.x)) - 48;
+      const maxX = (ctrl ? Math.max(p0.x, p1.x, ctrl.c1x, ctrl.c2x) : Math.max(p0.x, p1.x)) + 48;
+      const minY = (ctrl ? Math.min(p0.y, p1.y, ctrl.c1y, ctrl.c2y) : Math.min(p0.y, p1.y)) - 48;
+      const maxY = (ctrl ? Math.max(p0.y, p1.y, ctrl.c1y, ctrl.c2y) : Math.max(p0.y, p1.y)) + 48;
       if (maxX < 0 || minX > w || maxY < 0 || minY > hPx) continue;
 
       const isKnifeCut = knifeHitIds.includes(wire.id);
@@ -256,7 +269,7 @@ export class CanvasView extends View {
       const ranEmpty = wState === "empty";
       const baseColor = needsRun ? AMBER : sigColor(wire.kind);
 
-      if (isFlushDocked(fn, tn, p0, p1, z)) {
+      if (flush) {
         const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected || isHovered ? WHITE : baseColor;
         const pillAlpha = isSpot || selected || isHovered || isKnifeCut || isInsertTarget
           ? 1.0
@@ -283,84 +296,86 @@ export class CanvasView extends View {
             .border(Math.max(0.75, 1.2 * z))
             .border_color(selected || isHovered || isKnifeCut ? WHITE : alpha(WHITE, pillAlpha * 0.65))
         );
-        continue;
-      }
-
-      const { c1x, c1y, c2x, c2y } = wireControlPoints(p0, p1, z);
-      const isForeground = isKnifeCut || isInsertTarget || selected || isHovered || isSpot;
-
-      if (isForeground) {
-        const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected ? WHITE : baseColor;
-        const fgStrokeW = baseStrokeW + Math.max(0.6, 1.0 * z);
-
-        const casing = PathBuilder.stroke(fgStrokeW + Math.max(2.4, 3.4 * z))
-          .move_to(p0.x, p0.y)
-          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
-          .build();
-        if (casing) fgLayers.push(window.paint_path(casing, alpha("#030604", 0.82)).absolute().left(0).top(0).w(w).h(hPx));
-
-        const halo = PathBuilder.stroke(Math.max(3.0, fgStrokeW * 2.5))
-          .move_to(p0.x, p0.y)
-          .cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y)
-          .build();
-        if (halo) fgLayers.push(window.paint_path(halo, alpha(hiCol, isHovered || selected ? 0.28 : 0.18)).absolute().left(0).top(0).w(w).h(hPx));
-
-        const corePb = PathBuilder.stroke(fgStrokeW);
-        if (needsRun || ranEmpty) {
-          appendDashedBezier(corePb, p0, c1x, c1y, c2x, c2y, p1, 14);
-        } else {
-          corePb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
-        }
-        const core = corePb.build();
-        if (core) fgLayers.push(window.paint_path(core, hiCol).absolute().left(0).top(0).w(w).h(hPx));
-
-        const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
-        const tri = PathBuilder.fill()
-          .add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, Math.max(3.0, arrowSz * 1.12)), true)
-          .build();
-        if (tri) fgLayers.push(window.paint_path(tri, hiCol).absolute().left(0).top(0).w(w).h(hPx));
       } else {
-        const wireAlpha = isDimmed
-          ? 0.15
-          : gatedWire
-            ? 0.16
-            : mutedWire
-              ? 0.28
-              : ranEmpty
-                ? 0.32
-                : needsRun
-                  ? 0.65
-                  : wState === "active"
-                    ? 0.72
-                    : 0.58;
-        const color = alpha(baseColor, wireAlpha);
+        const { c1x, c1y, c2x, c2y } = ctrl;
+        const isForeground = isKnifeCut || isInsertTarget || selected || isHovered || isSpot;
 
-        if (!isDimmed && !gatedWire && !needsRun && !ranEmpty) {
-          bgCasingPb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
-          hasBgCasing = true;
-        }
-        let sb = bgStrokes.get(color);
-        if (!sb) {
-          sb = PathBuilder.stroke(baseStrokeW);
-          bgStrokes.set(color, sb);
-        }
-        if (needsRun || ranEmpty) {
-          appendDashedBezier(sb, p0, c1x, c1y, c2x, c2y, p1, 14);
+        if (isForeground) {
+          const hiCol = isKnifeCut ? RED : isInsertTarget ? CYAN : selected ? WHITE : baseColor;
+          fgCasingPb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+          hasFgCasing = true;
+
+          const haloCol = alpha(hiCol, isHovered || selected ? 0.28 : 0.18);
+          let hb = fgHalos.get(haloCol);
+          if (!hb) {
+            hb = PathBuilder.stroke(Math.max(3.0, fgStrokeW * 2.5));
+            fgHalos.set(haloCol, hb);
+          }
+          hb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+
+          let cb = fgCores.get(hiCol);
+          if (!cb) {
+            cb = PathBuilder.stroke(fgStrokeW);
+            fgCores.set(hiCol, cb);
+          }
+          if (needsRun || ranEmpty) {
+            appendDashedBezier(cb, p0, c1x, c1y, c2x, c2y, p1, 14);
+          } else {
+            cb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+          }
+
+          let fb = fgFills.get(hiCol);
+          if (!fb) {
+            fb = PathBuilder.fill();
+            fgFills.set(hiCol, fb);
+          }
+          const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
+          fb.add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, Math.max(3.0, arrowSz * 1.12)), true);
         } else {
-          sb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
-        }
+          const wireAlpha = isDimmed
+            ? 0.15
+            : gatedWire
+              ? 0.16
+              : mutedWire
+                ? 0.28
+                : ranEmpty
+                  ? 0.32
+                  : needsRun
+                    ? 0.65
+                    : wState === "active"
+                      ? 0.72
+                      : 0.58;
+          const color = alpha(baseColor, wireAlpha);
 
-        let fb = bgFills.get(color);
-        if (!fb) {
-          fb = PathBuilder.fill();
-          bgFills.set(color, fb);
+          if (!isDimmed && !gatedWire && !needsRun && !ranEmpty) {
+            bgCasingPb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+            hasBgCasing = true;
+          }
+          let sb = bgStrokes.get(color);
+          if (!sb) {
+            sb = PathBuilder.stroke(baseStrokeW);
+            bgStrokes.set(color, sb);
+          }
+          if (needsRun || ranEmpty) {
+            appendDashedBezier(sb, p0, c1x, c1y, c2x, c2y, p1, 14);
+          } else {
+            sb.move_to(p0.x, p0.y).cubic_bezier_to(p1.x, p1.y, c1x, c1y, c2x, c2y);
+          }
+
+          let fb = bgFills.get(color);
+          if (!fb) {
+            fb = PathBuilder.fill();
+            bgFills.set(color, fb);
+          }
+          const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
+          fb.add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, arrowSz), true);
         }
-        const mid = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.54);
-        fb.add_polygon(arrowTriangle(mid.x, mid.y, mid.dx, mid.dy, arrowSz), true);
       }
 
       if (pulseT > 0 && pulseT < 1 && wState === "active" && !mutedWire && !gatedWire && !isDimmed) {
-        const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, pulseT);
+        const bp = flush
+          ? { x: p0.x + (p1.x - p0.x) * pulseT, y: p0.y + (p1.y - p0.y) * pulseT }
+          : bezierPointAndTangent(p0.x, p0.y, ctrl.c1x, ctrl.c1y, ctrl.c2x, ctrl.c2y, p1.x, p1.y, pulseT);
         const beadR = Math.max(4, 7.5 * z);
         pulseBeads.push(
           div()
@@ -387,7 +402,9 @@ export class CanvasView extends View {
       }
 
       if (wire.adapter_label && z >= 0.44 && !isDimmed) {
-        const bp = bezierPointAndTangent(p0.x, p0.y, c1x, c1y, c2x, c2y, p1.x, p1.y, 0.36);
+        const bp = flush
+          ? { x: (p0.x + p1.x) / 2, y: (p0.y + p1.y) / 2 - 10 * z }
+          : bezierPointAndTangent(p0.x, p0.y, ctrl.c1x, ctrl.c1y, ctrl.c2x, ctrl.c2y, p1.x, p1.y, 0.36);
         const bFs = Math.max(2.8, 10.5 * z);
         adapterPills.push(
           div()
@@ -420,7 +437,22 @@ export class CanvasView extends View {
       const path = fb.build();
       if (path) out.push(window.paint_path(path, color).absolute().left(0).top(0).w(w).h(hPx));
     }
-    for (let i = 0; i < fgLayers.length; i++) out.push(fgLayers[i]);
+    if (hasFgCasing) {
+      const p = fgCasingPb.build();
+      if (p) out.push(window.paint_path(p, alpha("#030604", 0.82)).absolute().left(0).top(0).w(w).h(hPx));
+    }
+    for (const [color, hb] of fgHalos.entries()) {
+      const p = hb.build();
+      if (p) out.push(window.paint_path(p, color).absolute().left(0).top(0).w(w).h(hPx));
+    }
+    for (const [color, cb] of fgCores.entries()) {
+      const p = cb.build();
+      if (p) out.push(window.paint_path(p, color).absolute().left(0).top(0).w(w).h(hPx));
+    }
+    for (const [color, fb] of fgFills.entries()) {
+      const p = fb.build();
+      if (p) out.push(window.paint_path(p, color).absolute().left(0).top(0).w(w).h(hPx));
+    }
     for (let i = 0; i < flushBridges.length; i++) out.push(flushBridges[i]);
     for (let i = 0; i < pulseBeads.length; i++) out.push(pulseBeads[i]);
     for (let i = 0; i < adapterPills.length; i++) out.push(adapterPills[i]);
@@ -543,6 +575,8 @@ export class CanvasView extends View {
         cx.stop_propagation();
         h.startMinimapDrag(ev, MM_W, MM_H, cx);
       })
+      .on_mouse_down("right", (_ev, cx) => cx.stop_propagation())
+      .on_scroll_wheel((_ev, cx) => cx.stop_propagation())
       .children(items);
 
     return h.drag?.kind === "minimap" ? mmEl.cursor_grabbing() : mmEl.cursor_grab();

@@ -8,7 +8,7 @@ node "script" family="shell" effect="unknown" summary="Raw bash block" visible=#
     out "status" kind="exit" help="exit status of last command"
   }
 
-  layout badge="{script_badge}" {
+  layout {
     row {
       code-input "code" label="Bash" language="bash" lines=2 default="" placeholder="raw bash…" flex=1 help="raw bash text (never auto-runs unless marked pure)"
     }
